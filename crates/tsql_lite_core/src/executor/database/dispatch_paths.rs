@@ -340,6 +340,7 @@ where
             ctx.session.extras.row_locks = None;
             state.table_locks.lock().release_all_for_session(session_id);
             let result = res?;
+            ctx.set_last_rowcount(result.rows.len());
             if !result.columns.is_empty() {
                 if let Some(ref sink) = ctx.frame.result_set_sink {
                     sink.lock().push(result.clone());

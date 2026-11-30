@@ -83,6 +83,7 @@ impl<'a> ScriptExecutor<'a> {
                     return Err(DbError::invalid_identifier(&t.variable));
                 }
             }
+            ctx.set_last_rowcount(1);
             return Ok(None);
         }
 

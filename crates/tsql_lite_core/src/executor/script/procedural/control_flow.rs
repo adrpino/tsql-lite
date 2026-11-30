@@ -45,6 +45,7 @@ impl<'a> ScriptExecutor<'a> {
             self.clock,
         )?;
         let truthy = crate::executor::value_ops::truthy(&cond);
+        ctx.set_last_rowcount(0);
         if truthy {
             self.execute_batch(&stmt.then_body, ctx)
         } else if let Some(ref else_body) = stmt.else_body {
@@ -71,7 +72,9 @@ impl<'a> ScriptExecutor<'a> {
                     self.storage,
                     self.clock,
                 )?;
-                if !crate::executor::value_ops::truthy(&cond) {
+                let truthy = crate::executor::value_ops::truthy(&cond);
+                ctx.set_last_rowcount(0);
+                if !truthy {
                     break;
                 }
 
@@ -118,6 +121,7 @@ impl<'a> ScriptExecutor<'a> {
         } else {
             None
         };
+        ctx.set_last_rowcount(usize::from(value.is_some()));
         Ok(StmtOutcome::Return(value))
     }
 }

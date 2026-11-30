@@ -2099,6 +2099,67 @@ fn generic_parity_matrices() -> DiffSuite {
                       ORDER BY g.GroupId;",
                 ordered: true,
             },
+            // 6. @@ROWCOUNT statement semantics (IF, WHILE, SET, SELECT @v, DECLARE, PRINT, TRAN, TRY/CATCH)
+            DiffStep::Query {
+                label: "rowcount_statement_transitions",
+                sql: "DECLARE @s1 VARCHAR(20) = 'DEL', @rc1 INT, @s2 VARCHAR(20) = 'DEL', @rc2 INT,
+                              @r_decl_noinit INT, @r_decl_init INT, @r_set INT, @r_sel INT,
+                              @r_print INT, @r_tran INT, @r_try INT, @r_catch INT, @r_while_brk INT;
+                      UPDATE dbo.M_Groups SET GroupId = GroupId WHERE GroupId <= 2;
+                      IF @@ROWCOUNT = 0 BEGIN SET @s1 = 'MISS'; END;
+                      SET @rc1 = @@ROWCOUNT;
+
+                      UPDATE dbo.M_Groups SET GroupId = GroupId WHERE GroupId = 999;
+                      IF @@ROWCOUNT = 0 BEGIN SET @s2 = 'MISS'; END;
+                      SET @rc2 = @@ROWCOUNT;
+
+                      UPDATE dbo.M_Groups SET GroupId = GroupId WHERE GroupId <= 2;
+                      DECLARE @p1 INT;
+                      SET @r_decl_noinit = @@ROWCOUNT;
+
+                      UPDATE dbo.M_Groups SET GroupId = GroupId WHERE GroupId <= 2;
+                      DECLARE @p2 INT = 1;
+                      SET @r_decl_init = @@ROWCOUNT;
+
+                      UPDATE dbo.M_Groups SET GroupId = GroupId WHERE GroupId <= 2;
+                      SET @p1 = 2;
+                      SET @r_set = @@ROWCOUNT;
+
+                      UPDATE dbo.M_Groups SET GroupId = GroupId WHERE GroupId <= 2;
+                      SELECT @p1 = 3;
+                      SET @r_sel = @@ROWCOUNT;
+
+                      UPDATE dbo.M_Groups SET GroupId = GroupId WHERE GroupId <= 2;
+                      PRINT 'rc';
+                      SET @r_print = @@ROWCOUNT;
+
+                      UPDATE dbo.M_Groups SET GroupId = GroupId WHERE GroupId <= 2;
+                      BEGIN TRAN;
+                      SET @r_tran = @@ROWCOUNT;
+                      COMMIT TRAN;
+
+                      BEGIN TRY
+                          UPDATE dbo.M_Groups SET GroupId = GroupId WHERE GroupId <= 2;
+                      END TRY
+                      BEGIN CATCH
+                      END CATCH;
+                      SET @r_try = @@ROWCOUNT;
+
+                      BEGIN TRY
+                          UPDATE dbo.M_Groups SET GroupId = GroupId WHERE GroupId <= 2;
+                          RAISERROR('err', 16, 1);
+                      END TRY
+                      BEGIN CATCH
+                          SET @r_catch = @@ROWCOUNT;
+                      END CATCH;
+
+                      WHILE 1 = 1 BEGIN UPDATE dbo.M_Groups SET GroupId = GroupId WHERE GroupId <= 2; BREAK; END;
+                      SET @r_while_brk = @@ROWCOUNT;
+
+                      SELECT @rc1, @s1, @rc2, @s2, @r_decl_noinit, @r_decl_init,
+                             @r_set, @r_sel, @r_print, @r_tran, @r_try, @r_catch, @r_while_brk;",
+                ordered: true,
+            },
         ],
     }
 }

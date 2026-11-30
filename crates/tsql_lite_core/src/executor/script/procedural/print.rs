@@ -12,6 +12,7 @@ impl<'a> ScriptExecutor<'a> {
     ) -> Result<Option<crate::executor::result::QueryResult>, DbError> {
         let val = eval_expr(expr, &[], ctx, self.catalog, self.storage, self.clock)?;
         ctx.session.print_output.push(val.to_string_value());
+        ctx.set_last_rowcount(0);
         Ok(None)
     }
 }

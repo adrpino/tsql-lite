@@ -50,6 +50,7 @@ impl<'a> ScriptExecutor<'a> {
         cursor.query_result = result;
         cursor.current_row = -1;
         ctx.session.cursors.insert(name, cursor);
+        ctx.set_last_rowcount(0);
         Ok(None)
     }
 
@@ -66,6 +67,7 @@ impl<'a> ScriptExecutor<'a> {
             .ok_or_else(|| DbError::cursor_not_declared(&name))?;
         cursor.current_row = -1;
         ctx.session.cursors.insert(name, cursor);
+        ctx.set_last_rowcount(0);
         Ok(None)
     }
 
@@ -75,6 +77,7 @@ impl<'a> ScriptExecutor<'a> {
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<Option<QueryResult>, DbError> {
         ctx.session.cursors.remove(&name);
+        ctx.set_last_rowcount(0);
         Ok(None)
     }
 
@@ -160,8 +163,10 @@ impl<'a> ScriptExecutor<'a> {
                     }
                 }
             }
+            ctx.set_last_rowcount(1);
         } else {
             *ctx.session.fetch_status = -1;
+            ctx.set_last_rowcount(0);
             // Adjust current_row to stay just outside boundaries for subsequent relative/next/prior
             if cursor.current_row < 0 {
                 cursor.current_row = -1;

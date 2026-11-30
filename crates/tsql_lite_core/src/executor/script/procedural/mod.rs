@@ -57,7 +57,9 @@ impl<'a> ScriptExecutor<'a> {
             ProceduralStatement::Goto(label) => Ok(StmtOutcome::Goto(label.clone())),
             ProceduralStatement::Label(_) => Ok(StmtOutcome::Ok(None)),
             ProceduralStatement::WaitFor(stmt) => {
-                self.execute_waitfor((**stmt).clone(), ctx).map(StmtOutcome::Ok)
+                let out = self.execute_waitfor((**stmt).clone(), ctx)?;
+                ctx.set_last_rowcount(0);
+                Ok(StmtOutcome::Ok(out))
             }
             ProceduralStatement::Return(expr) => self.execute_return(expr.as_ref(), ctx),
             ProceduralStatement::ExecDynamic(stmt) => {
@@ -101,6 +103,7 @@ impl<'a> ScriptExecutor<'a> {
                 self.run_with_ddl_triggers(meta, ctx, |this, _ctx| {
                     this.execute_create_procedure(owned)
                 })?;
+                ctx.set_last_rowcount(0);
                 Ok(StmtOutcome::Ok(None))
             }
             ProceduralStatement::CreateFunction(stmt) => {
@@ -123,6 +126,7 @@ impl<'a> ScriptExecutor<'a> {
                 self.run_with_ddl_triggers(meta, ctx, |this, _ctx| {
                     this.execute_create_function(owned)
                 })?;
+                ctx.set_last_rowcount(0);
                 Ok(StmtOutcome::Ok(None))
             }
             ProceduralStatement::CreateView(stmt) => {
@@ -144,6 +148,7 @@ impl<'a> ScriptExecutor<'a> {
                 self.run_with_ddl_triggers(meta, ctx, |this, ctx| {
                     this.execute_create_view(owned, ctx)
                 })?;
+                ctx.set_last_rowcount(0);
                 Ok(StmtOutcome::Ok(None))
             }
             ProceduralStatement::CreateTrigger(stmt) => {
@@ -174,6 +179,7 @@ impl<'a> ScriptExecutor<'a> {
                 self.run_with_ddl_triggers(meta, ctx, |this, _ctx| {
                     this.execute_create_trigger(owned)
                 })?;
+                ctx.set_last_rowcount(0);
                 Ok(StmtOutcome::Ok(None))
             }
         }

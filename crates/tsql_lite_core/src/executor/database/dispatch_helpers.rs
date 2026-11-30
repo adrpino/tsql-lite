@@ -76,6 +76,7 @@ where
                     ))));
                 }
                 ctx.metadata.database = Some(canonical_name);
+                ctx.set_last_rowcount(0);
                 Some(Ok(StmtOutcome::Ok(None)))
             }
             None => Some(Err(DbError::Execution(format!(
@@ -96,6 +97,7 @@ where
                 for warn in apply.warnings {
                     journal.record(JournalEvent::Info { message: warn });
                 }
+                ctx.set_last_rowcount(0);
                 Some(Ok(StmtOutcome::Ok(None)))
             }
             Err(e) => Some(Err(e)),
@@ -125,6 +127,7 @@ where
                 .deadlock_priorities
                 .write()
                 .insert(session_id, session_options.deadlock_priority);
+            ctx.set_last_rowcount(0);
             Some(Ok(StmtOutcome::Ok(None)))
         } else {
             None
@@ -145,6 +148,7 @@ where
             session_options.identity_insert.remove(&table_name);
         }
         ctx.options.identity_insert = session_options.identity_insert.clone();
+        ctx.set_last_rowcount(0);
         Some(Ok(StmtOutcome::Ok(None)))
     } else if let Statement::Session(SessionStatement::SetContextInfo(ref expr)) = stmt {
         let storage_guard = state.storage.read();
@@ -181,6 +185,7 @@ where
                     }
                 };
                 *ctx.session.context_info = bytes;
+                ctx.set_last_rowcount(0);
                 Some(Ok(StmtOutcome::Ok(None)))
             }
             Err(e) => Some(Err(e)),

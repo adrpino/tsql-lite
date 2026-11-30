@@ -16,6 +16,7 @@ impl<'a> ScriptExecutor<'a> {
                 if outcome.is_control_flow() {
                     return Ok(outcome);
                 }
+                ctx.set_last_rowcount(0);
                 Ok(outcome)
             }
             Err(e) => {
@@ -26,9 +27,14 @@ impl<'a> ScriptExecutor<'a> {
                 }
                 // Store error for ERROR_* functions
                 ctx.frame.last_error = Some(e);
+                ctx.set_last_rowcount(0);
 
                 // Execute CATCH block
-                self.execute_batch(&stmt.catch_body, ctx)
+                let catch_res = self.execute_batch(&stmt.catch_body, ctx)?;
+                if !catch_res.is_control_flow() {
+                    ctx.set_last_rowcount(0);
+                }
+                Ok(catch_res)
             }
         }
     }

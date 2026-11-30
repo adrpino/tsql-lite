@@ -80,6 +80,7 @@ impl<'a> ScriptExecutor<'a> {
         } else {
             // Informational severity prints without aborting execution.
             ctx.session.print_output.push(msg);
+            ctx.set_last_rowcount(0);
             Ok(None)
         }
     }

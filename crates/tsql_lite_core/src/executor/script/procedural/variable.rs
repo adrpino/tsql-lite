@@ -71,6 +71,9 @@ impl<'a> ScriptExecutor<'a> {
         };
         ctx.session.variables.insert(stmt.name.clone(), (ty, value));
         ctx.register_declared_var(&declared_name);
+        if stmt.default.is_some() {
+            ctx.set_last_rowcount(1);
+        }
         Ok(None)
     }
 
@@ -129,6 +132,7 @@ impl<'a> ScriptExecutor<'a> {
         } else {
             return Err(DbError::invalid_identifier(&stmt.name));
         }
+        ctx.set_last_rowcount(1);
         Ok(None)
     }
 }

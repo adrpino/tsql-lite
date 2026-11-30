@@ -222,6 +222,7 @@ impl<'a> StatementVisitor<ExecutionContext<'_>> for ScriptExecutor<'a> {
                 }
                 ctx.frame.trancount += 1;
                 ctx.frame.xact_state = 1;
+                ctx.set_last_rowcount(0);
                 Ok(StmtOutcome::Ok(None))
             }
             TransactionStatement::Save(name) => {
@@ -235,6 +236,7 @@ impl<'a> StatementVisitor<ExecutionContext<'_>> for ScriptExecutor<'a> {
                     .script_tx
                     .savepoints
                     .push((name.to_ascii_lowercase(), snap));
+                ctx.set_last_rowcount(0);
                 Ok(StmtOutcome::Ok(None))
             }
             TransactionStatement::Commit(_) => {
@@ -258,12 +260,14 @@ impl<'a> StatementVisitor<ExecutionContext<'_>> for ScriptExecutor<'a> {
                         ctx.session.extras.app_locks.release_transaction_locks(sid);
                     }
                 }
+                ctx.set_last_rowcount(0);
                 Ok(StmtOutcome::Ok(None))
             }
             TransactionStatement::Rollback(savepoint) => {
                 if ctx.frame.trancount == 0 {
                     if ctx.frame.ddl_event_xml.is_some() && savepoint.is_none() {
                         ctx.frame.script_tx.rolled_back = true;
+                        ctx.set_last_rowcount(0);
                         return Ok(StmtOutcome::Ok(None));
                     }
                     return Err(DbError::Execution(
@@ -287,6 +291,7 @@ impl<'a> StatementVisitor<ExecutionContext<'_>> for ScriptExecutor<'a> {
                         let snap = ctx.frame.script_tx.savepoints[pos].1.clone();
                         self.restore_transactional_tables(&snap, ctx)?;
                         ctx.frame.script_tx.savepoints.truncate(pos + 1);
+                        ctx.set_last_rowcount(0);
                         return Ok(StmtOutcome::Ok(None));
                     }
                 }
@@ -304,6 +309,7 @@ impl<'a> StatementVisitor<ExecutionContext<'_>> for ScriptExecutor<'a> {
                     let sid = ctx.session_id();
                     ctx.session.extras.app_locks.release_transaction_locks(sid);
                 }
+                ctx.set_last_rowcount(0);
                 Ok(StmtOutcome::Ok(None))
             }
         }
@@ -340,6 +346,7 @@ impl<'a> StatementVisitor<ExecutionContext<'_>> for ScriptExecutor<'a> {
                 crate::executor::tooling::apply_set_option(&opt, &mut ctx.options)?;
                 ctx.metadata.ansi_nulls = ctx.options.ansi_nulls;
                 ctx.metadata.datefirst = ctx.options.datefirst;
+                ctx.set_last_rowcount(0);
                 Ok(StmtOutcome::Ok(None))
             }
             SessionStatement::SetIdentityInsert(stmt) => {
@@ -351,24 +358,33 @@ impl<'a> StatementVisitor<ExecutionContext<'_>> for ScriptExecutor<'a> {
                     ctx.options.identity_insert.remove(&table_upper);
                 }
                 ctx.session.identity_insert = ctx.options.identity_insert.clone();
+                ctx.set_last_rowcount(0);
                 Ok(StmtOutcome::Ok(None))
             }
             SessionStatement::UseDatabase(_) => {
                 Err(DbError::Execution("USE is handled at engine level".into()))
             }
-            SessionStatement::SetTransactionIsolationLevel(_) => Ok(StmtOutcome::Ok(None)),
+            SessionStatement::SetTransactionIsolationLevel(_) => {
+                ctx.set_last_rowcount(0);
+                Ok(StmtOutcome::Ok(None))
+            }
             SessionStatement::SetContextInfo(_) => Err(DbError::Execution(
                 "session option statements are handled at engine level".into(),
             )),
             SessionStatement::ExecuteAs(principal) => {
                 crate::executor::security::execute_as(&principal, self.catalog, ctx)?;
+                ctx.set_last_rowcount(0);
                 Ok(StmtOutcome::Ok(None))
             }
             SessionStatement::Revert => {
                 crate::executor::security::revert(ctx)?;
+                ctx.set_last_rowcount(0);
                 Ok(StmtOutcome::Ok(None))
             }
-            SessionStatement::Checkpoint => Ok(StmtOutcome::Ok(None)),
+            SessionStatement::Checkpoint => {
+                ctx.set_last_rowcount(0);
+                Ok(StmtOutcome::Ok(None))
+            }
         }
     }
 
@@ -385,7 +401,9 @@ impl<'a> StatementVisitor<ExecutionContext<'_>> for ScriptExecutor<'a> {
         stmt: DdlStatement,
         ctx: &mut ExecutionContext<'_>,
     ) -> StmtResult<Option<QueryResult>> {
-        self.execute_ddl(stmt, ctx).map(StmtOutcome::Ok)
+        let res = self.execute_ddl(stmt, ctx)?;
+        ctx.set_last_rowcount(0);
+        Ok(StmtOutcome::Ok(res))
     }
 
     fn visit_procedural(

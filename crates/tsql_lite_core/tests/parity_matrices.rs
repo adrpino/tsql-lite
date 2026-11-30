@@ -1502,3 +1502,379 @@ fn matrix_05_routine_composition_default_apply_and_multi_rs() {
     assert_eq!(results[2].rows[1][1], Value::VarChar("G-2".into()));
     assert!(results[2].rows[2][1].is_null());
 }
+
+// ============================================================================
+// Matrix 6: @@ROWCOUNT Statement Semantics Matrix
+//
+// Verifies SQL Server's exact @@ROWCOUNT transitions across every statement
+// category:
+//   - DML / SELECT (including top-level read-only fast path) -> rows affected/read
+//   - Simple assignment (`SET @v = ...`, `SELECT @v = expr` without FROM,
+//     `DECLARE @v <ty> = expr`, `RETURN <expr>`, successful `FETCH`) -> 1
+//   - Control-flow / non-row statements (`IF`, `WHILE`, bare `RETURN`, `PRINT`,
+//     `SET <option>`, `SET IDENTITY_INSERT`, `USE`, `RAISERROR` severity <= 10,
+//     `BEGIN/SAVE/COMMIT/ROLLBACK TRAN`, `END TRY`, entering/exiting `CATCH`,
+//     DDL / `TRUNCATE`, `OPEN`/`CLOSE`/`DEALLOCATE` cursor, EOF `FETCH`) -> 0
+//   - Preserving statements (`DECLARE @v <ty>` without initializer,
+//     `DECLARE @tv TABLE`, `DECLARE CURSOR`, `BEGIN...END` wrapper, `GOTO`,
+//     labels, `BREAK`, `EXEC` when callee leaves @@ROWCOUNT untouched)
+// ============================================================================
+
+#[test]
+fn matrix_rowcount_statement_semantics() {
+    let engine = Engine::new();
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.RcItems (Id INT PRIMARY KEY, Status VARCHAR(20));
+         INSERT INTO dbo.RcItems VALUES (1, 'ACTIVE'), (2, 'ACTIVE'), (3, 'OTHER');",
+    )
+    .unwrap();
+
+    for proc_sql in [
+        "CREATE PROCEDURE dbo.usp_DeleteItemsByStatus
+             @targetStatus VARCHAR(20)
+         AS
+         BEGIN
+             SET NOCOUNT ON;
+             DECLARE @status VARCHAR(20) = 'DELETED';
+
+             UPDATE dbo.RcItems
+             SET Status = 'REMOVED'
+             WHERE Status = @targetStatus;
+
+             IF @@ROWCOUNT = 0
+             BEGIN
+                 SET @status = 'NOT_FOUND';
+             END;
+
+             SELECT @@ROWCOUNT AS AffectedCount, @status AS OpStatus;
+         END;",
+        "CREATE PROCEDURE dbo.usp_RetExpr AS
+         BEGIN
+             SELECT Id FROM dbo.RcItems;
+             RETURN 5;
+         END;",
+        "CREATE PROCEDURE dbo.usp_RetRowcount AS
+         BEGIN
+             SELECT Id FROM dbo.RcItems;
+             RETURN @@ROWCOUNT;
+         END;",
+        "CREATE PROCEDURE dbo.usp_RetBare AS
+         BEGIN
+             SELECT Id FROM dbo.RcItems;
+             RETURN;
+         END;",
+        "CREATE PROCEDURE dbo.usp_NoReturn AS
+         BEGIN
+             SELECT Id FROM dbo.RcItems;
+         END;",
+        "CREATE PROCEDURE dbo.usp_EmptyProc AS
+         BEGIN
+             DECLARE @unused INT;
+         END;",
+    ] {
+        exec_batch(&engine, proc_sql).unwrap();
+    }
+
+    // 1. Canonical IF @@ROWCOUNT = 0 pattern without saving @@ROWCOUNT first:
+    //    - UPDATE hits 2 rows -> IF evaluates false and resets @@ROWCOUNT = 0 -> (0, 'DELETED')
+    //    - UPDATE hits 0 rows -> IF evaluates true, SET @status sets @@ROWCOUNT = 1 -> (1, 'NOT_FOUND')
+    let qr_hit = engine
+        .query("EXEC dbo.usp_DeleteItemsByStatus @targetStatus = 'ACTIVE';")
+        .unwrap();
+    assert_eq!(qr_hit.rows[0][0].to_integer_i64(), Some(0));
+    assert_eq!(qr_hit.rows[0][1], Value::VarChar("DELETED".into()));
+
+    let qr_miss = engine
+        .query("EXEC dbo.usp_DeleteItemsByStatus @targetStatus = 'MISSING';")
+        .unwrap();
+    assert_eq!(qr_miss.rows[0][0].to_integer_i64(), Some(1));
+    assert_eq!(qr_miss.rows[0][1], Value::VarChar("NOT_FOUND".into()));
+
+    // 2. Top-level read-only SELECT fast path updates @@ROWCOUNT
+    let qr = exec_batch(
+        &engine,
+        "SELECT Id FROM dbo.RcItems;
+         SELECT @@ROWCOUNT AS rc;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(qr.rows[0][0].to_integer_i64(), Some(3));
+
+    // 3. Full statement-category transition matrix in a single batch
+    let qr = exec_batch(
+        &engine,
+        "DECLARE @inside_if INT, @cap_decl INT, @cap_set INT, @cap_sel INT,
+                     @inside_while INT, @inside_try INT, @inside_catch INT,
+                     @after_if_false INT, @after_decl_noinit INT, @after_decl_init INT,
+                     @after_decl_mixed INT, @after_decl_init_then_noinit INT,
+                     @after_decl_tv INT, @after_set INT, @after_sel_nofrom INT,
+                     @after_print INT, @after_set_opt INT, @after_begin_tran INT,
+                     @after_save_tran INT, @after_rollback_sp INT, @after_commit_tran INT,
+                     @after_rollback_tran INT, @after_while_done INT, @after_while_false INT,
+                     @after_while_break INT, @after_begin_end INT, @after_ddl_create INT,
+                     @after_ddl_drop INT, @after_goto INT, @after_raiserror_warn INT,
+                     @after_try_ok INT, @after_catch_done INT, @after_ret_bare INT,
+                     @after_ret_expr INT, @ret_code_expr INT, @ret_code_rc INT,
+                     @after_ret_rc INT, @after_noret INT, @after_empty_proc INT,
+                     @after_decl_cur INT, @after_open_cur INT, @after_fetch_hit INT,
+                     @after_fetch_eof INT, @after_close_cur INT, @after_dealloc_cur INT;
+
+             -- IF (true branch sees 0 because IF condition evaluation already reset @@ROWCOUNT)
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             IF @@ROWCOUNT = 2 BEGIN SET @inside_if = @@ROWCOUNT; END;
+
+             -- IF (false branch leaves 0)
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             IF @@ROWCOUNT = 0 BEGIN PRINT 'nope'; END;
+             SET @after_if_false = @@ROWCOUNT;
+
+             -- DECLARE without initializer preserves @@ROWCOUNT
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             DECLARE @plain INT;
+             SET @after_decl_noinit = @@ROWCOUNT;
+
+             -- DECLARE with initializer evaluates RHS first, then sets @@ROWCOUNT = 1
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             DECLARE @with_init INT = @@ROWCOUNT;
+             SET @cap_decl = @with_init;
+             SET @after_decl_init = @@ROWCOUNT;
+
+             -- Multi-variable DECLARE (mixed) -> 1
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             DECLARE @m1 INT, @m2 INT = 7;
+             SET @after_decl_mixed = @@ROWCOUNT;
+
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             DECLARE @m3 INT = 7, @m4 INT;
+             SET @after_decl_init_then_noinit = @@ROWCOUNT;
+
+             -- DECLARE table variable preserves @@ROWCOUNT
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             DECLARE @tv TABLE (x INT);
+             SET @after_decl_tv = @@ROWCOUNT;
+
+             -- SET @var evaluates RHS first, then sets @@ROWCOUNT = 1
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             SET @cap_set = @@ROWCOUNT;
+             SET @after_set = @@ROWCOUNT;
+
+             -- SELECT @var = expr (no FROM) evaluates RHS first, then sets @@ROWCOUNT = 1
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             SELECT @cap_sel = @@ROWCOUNT;
+             SET @after_sel_nofrom = @@ROWCOUNT;
+
+             -- PRINT resets @@ROWCOUNT = 0
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             PRINT 'msg';
+             SET @after_print = @@ROWCOUNT;
+
+             -- SET <option> resets @@ROWCOUNT = 0
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             SET NOCOUNT ON;
+             SET @after_set_opt = @@ROWCOUNT;
+
+             -- Transaction statements reset @@ROWCOUNT = 0
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             BEGIN TRAN;
+             SET @after_begin_tran = @@ROWCOUNT;
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             SAVE TRAN sp_rc;
+             SET @after_save_tran = @@ROWCOUNT;
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             COMMIT TRAN;
+             SET @after_commit_tran = @@ROWCOUNT;
+
+             BEGIN TRAN;
+             SAVE TRAN sp_rc2;
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             ROLLBACK TRAN sp_rc2;
+             SET @after_rollback_sp = @@ROWCOUNT;
+             COMMIT TRAN;
+
+             BEGIN TRAN;
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             ROLLBACK TRAN;
+             SET @after_rollback_tran = @@ROWCOUNT;
+
+             -- WHILE resets @@ROWCOUNT = 0 on every condition check; BREAK preserves body @@ROWCOUNT
+             DECLARE @i INT = 0;
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             WHILE @i < 1 BEGIN SET @inside_while = @@ROWCOUNT; SET @i = 1; END;
+             SET @after_while_done = @@ROWCOUNT;
+
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             WHILE 1 = 0 BEGIN SET @i = 2; END;
+             SET @after_while_false = @@ROWCOUNT;
+
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             WHILE 1 = 1 BEGIN UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2; BREAK; END;
+             SET @after_while_break = @@ROWCOUNT;
+
+             -- BEGIN ... END wrapper preserves inner @@ROWCOUNT
+             BEGIN
+                 UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             END;
+             SET @after_begin_end = @@ROWCOUNT;
+
+             -- DDL resets @@ROWCOUNT = 0
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             CREATE TABLE #rc_tmp (k INT);
+             SET @after_ddl_create = @@ROWCOUNT;
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             DROP TABLE #rc_tmp;
+             SET @after_ddl_drop = @@ROWCOUNT;
+
+             -- GOTO / Label preserves @@ROWCOUNT
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             GOTO lbl_rc;
+             lbl_rc:
+             SET @after_goto = @@ROWCOUNT;
+
+             -- RAISERROR warning (severity <= 10) resets @@ROWCOUNT = 0
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             RAISERROR('info', 10, 1);
+             SET @after_raiserror_warn = @@ROWCOUNT;
+
+             -- TRY/CATCH: inside TRY keeps rowcount; END TRY resets to 0; entering & exiting CATCH resets to 0
+             BEGIN TRY
+                 UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+                 SET @inside_try = @@ROWCOUNT;
+                 UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             END TRY
+             BEGIN CATCH
+                 SET @inside_try = -1;
+             END CATCH;
+             SET @after_try_ok = @@ROWCOUNT;
+
+             BEGIN TRY
+                 UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+                 RAISERROR('boom', 16, 1);
+             END TRY
+             BEGIN CATCH
+                 SET @inside_catch = @@ROWCOUNT;
+                 UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             END CATCH;
+             SET @after_catch_done = @@ROWCOUNT;
+
+             -- EXEC & RETURN semantics
+             EXEC dbo.usp_RetBare;
+             SET @after_ret_bare = @@ROWCOUNT;
+
+             EXEC @ret_code_expr = dbo.usp_RetExpr;
+             SET @after_ret_expr = @@ROWCOUNT;
+
+             EXEC @ret_code_rc = dbo.usp_RetRowcount;
+             SET @after_ret_rc = @@ROWCOUNT;
+
+             EXEC dbo.usp_NoReturn;
+             SET @after_noret = @@ROWCOUNT;
+
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             EXEC dbo.usp_EmptyProc;
+             SET @after_empty_proc = @@ROWCOUNT;
+
+             -- Cursor statements
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             DECLARE rc_cur CURSOR FOR SELECT Id FROM dbo.RcItems WHERE Id = 1;
+             SET @after_decl_cur = @@ROWCOUNT;
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             OPEN rc_cur;
+             SET @after_open_cur = @@ROWCOUNT;
+             DECLARE @cid INT;
+             FETCH NEXT FROM rc_cur INTO @cid;
+             SET @after_fetch_hit = @@ROWCOUNT;
+             FETCH NEXT FROM rc_cur INTO @cid;
+             SET @after_fetch_eof = @@ROWCOUNT;
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             CLOSE rc_cur;
+             SET @after_close_cur = @@ROWCOUNT;
+             UPDATE dbo.RcItems SET Status = Status WHERE Id <= 2;
+             DEALLOCATE rc_cur;
+             SET @after_dealloc_cur = @@ROWCOUNT;
+
+             SELECT
+                 @inside_if, @after_if_false,
+                 @after_decl_noinit, @cap_decl, @after_decl_init,
+                 @after_decl_mixed, @after_decl_init_then_noinit, @after_decl_tv,
+                 @cap_set, @after_set, @cap_sel, @after_sel_nofrom,
+                 @after_print, @after_set_opt,
+                 @after_begin_tran, @after_save_tran, @after_rollback_sp,
+                 @after_commit_tran, @after_rollback_tran,
+                 @inside_while, @after_while_done, @after_while_false, @after_while_break,
+                 @after_begin_end, @after_ddl_create, @after_ddl_drop, @after_goto,
+                 @after_raiserror_warn, @inside_try, @after_try_ok,
+                 @inside_catch, @after_catch_done,
+                 @after_ret_bare, @ret_code_expr, @after_ret_expr,
+                 @ret_code_rc, @after_ret_rc, @after_noret, @after_empty_proc,
+                 @after_decl_cur, @after_open_cur, @after_fetch_hit, @after_fetch_eof,
+                 @after_close_cur, @after_dealloc_cur;",
+    )
+    .unwrap()
+    .unwrap();
+
+    let actual: Vec<i64> = qr.rows[0]
+        .iter()
+        .map(|v| v.to_integer_i64().unwrap_or(-999))
+        .collect();
+    let expected: Vec<(&str, i64)> = vec![
+        ("inside_if", 0),
+        ("after_if_false", 0),
+        ("after_decl_noinit", 2),
+        ("cap_decl", 2),
+        ("after_decl_init", 1),
+        ("after_decl_mixed", 1),
+        ("after_decl_init_then_noinit", 1),
+        ("after_decl_tv", 2),
+        ("cap_set", 2),
+        ("after_set", 1),
+        ("cap_sel", 2),
+        ("after_sel_nofrom", 1),
+        ("after_print", 0),
+        ("after_set_opt", 0),
+        ("after_begin_tran", 0),
+        ("after_save_tran", 0),
+        ("after_rollback_sp", 0),
+        ("after_commit_tran", 0),
+        ("after_rollback_tran", 0),
+        ("inside_while", 0),
+        ("after_while_done", 0),
+        ("after_while_false", 0),
+        ("after_while_break", 2),
+        ("after_begin_end", 2),
+        ("after_ddl_create", 0),
+        ("after_ddl_drop", 0),
+        ("after_goto", 2),
+        ("after_raiserror_warn", 0),
+        ("inside_try", 2),
+        ("after_try_ok", 0),
+        ("inside_catch", 0),
+        ("after_catch_done", 0),
+        ("after_ret_bare", 0),
+        ("ret_code_expr", 5),
+        ("after_ret_expr", 1),
+        ("ret_code_rc", 3),
+        ("after_ret_rc", 1),
+        ("after_noret", 3),
+        ("after_empty_proc", 2),
+        ("after_decl_cur", 2),
+        ("after_open_cur", 0),
+        ("after_fetch_hit", 1),
+        ("after_fetch_eof", 0),
+        ("after_close_cur", 0),
+        ("after_dealloc_cur", 0),
+    ];
+
+    let mut mismatches = Vec::new();
+    for (idx, (label, exp)) in expected.iter().enumerate() {
+        if actual[idx] != *exp {
+            mismatches.push(format!("{label}: expected {exp}, got {}", actual[idx]));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "@@ROWCOUNT statement semantics mismatches ({}):\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+}

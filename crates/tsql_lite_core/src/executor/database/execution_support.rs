@@ -179,6 +179,7 @@ where
                 stmt.clone(),
             ) {
                 Ok(r) => {
+                    ctx.set_last_rowcount(0);
                     on_result(BatchResultItem {
                         result: r,
                         rows_affected: None,

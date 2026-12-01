@@ -1,4 +1,4 @@
-use super::datetime::parse_date_string;
+use super::datetime::{parse_date_string, round_smalldatetime};
 use super::numeric::{parse_decimal_string, parse_money_string};
 use super::xml::canonicalize_xml_fragment;
 use crate::error::DbError;
@@ -9,7 +9,18 @@ use uuid::Uuid;
 
 pub(crate) fn coerce_string(v: &str, ty: &DataType, dateformat: &str) -> Result<Value, DbError> {
     match ty {
-        DataType::Bit => Ok(Value::Bit(v != "0" && !v.is_empty())),
+        DataType::Bit => {
+            let t = v.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("FALSE") {
+                Ok(Value::Bit(false))
+            } else if t.eq_ignore_ascii_case("TRUE") {
+                Ok(Value::Bit(true))
+            } else if let Ok(n) = t.parse::<i64>() {
+                Ok(Value::Bit(n != 0))
+            } else {
+                Err(DbError::conversion_failed("varchar", v, "bit"))
+            }
+        }
         DataType::TinyInt => {
             let t = v.trim();
             if t.is_empty() {
@@ -50,17 +61,23 @@ pub(crate) fn coerce_string(v: &str, ty: &DataType, dateformat: &str) -> Result<
                     .map_err(|_| DbError::conversion_failed("varchar", v, "bigint"))
             }
         }
-        DataType::Float => v
-            .parse::<f64>()
-            .map(|f| Value::Float(f.to_bits()))
-            .map_err(|_| DbError::conversion_failed("varchar", v, "float")),
+        DataType::Float => {
+            let t = v.trim();
+            if t.is_empty() {
+                Ok(Value::Float(0.0_f64.to_bits()))
+            } else {
+                t.parse::<f64>()
+                    .map(|f| Value::Float(f.to_bits()))
+                    .map_err(|_| DbError::conversion_failed("varchar", v, "float"))
+            }
+        }
         DataType::Decimal { scale, .. } => parse_decimal_string(v, *scale),
         DataType::Money => parse_money_string(v),
         DataType::SmallMoney => {
             let m = parse_money_string(v)?;
             match m {
                 Value::Money(raw) => {
-                    if raw < i64::MIN as i128 || raw > i64::MAX as i128 {
+                    if raw < i32::MIN as i128 || raw > i32::MAX as i128 {
                         Err(DbError::Execution(
                             "Arithmetic overflow error converting to SMALLMONEY".into(),
                         ))
@@ -90,12 +107,15 @@ pub(crate) fn coerce_string(v: &str, ty: &DataType, dateformat: &str) -> Result<
             let padded = pad_binary_right(&bytes, *len as usize);
             Ok(Value::Binary(padded))
         }
-        DataType::VarBinary { .. } => {
-            let bytes = if v.starts_with("0x") || v.starts_with("0X") {
+        DataType::VarBinary { max_len } => {
+            let mut bytes = if v.starts_with("0x") || v.starts_with("0X") {
                 parse_hex_string(&v[2..])?
             } else {
                 v.as_bytes().to_vec()
             };
+            if *max_len > 0 && *max_len != u16::MAX && bytes.len() > *max_len as usize {
+                bytes.truncate(*max_len as usize);
+            }
             Ok(Value::VarBinary(bytes))
         }
         DataType::Vector { dimensions } => {
@@ -118,10 +138,25 @@ pub(crate) fn coerce_string(v: &str, ty: &DataType, dateformat: &str) -> Result<
             }
         }
         DataType::Time => {
-            let parsed = chrono::NaiveTime::parse_from_str(v, "%H:%M:%S")
-                .or_else(|_| chrono::NaiveTime::parse_from_str(v, "%H:%M:%S%.f"));
+            let t = v.trim();
+            if t.is_empty() {
+                return Ok(Value::Time(
+                    chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
+                ));
+            }
+            let parsed = chrono::NaiveTime::parse_from_str(t, "%H:%M:%S")
+                .or_else(|_| chrono::NaiveTime::parse_from_str(t, "%H:%M:%S%.f"))
+                .or_else(|_| {
+                    parse_datetime_string(t, dateformat)
+                        .map(|dt| dt.time())
+                        .map_err(|_| ())
+                })
+                .or_else(|_| {
+                    parse_date_string(t, dateformat)
+                        .map(|_| chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap())
+                });
             match parsed {
-                Ok(t) => Ok(Value::Time(t)),
+                Ok(tm) => Ok(Value::Time(tm)),
                 Err(_) => Err(DbError::Execution(format!("invalid time: {}", v))),
             }
         }
@@ -133,7 +168,7 @@ pub(crate) fn coerce_string(v: &str, ty: &DataType, dateformat: &str) -> Result<
             match parsed {
                 Ok(dt) => Ok(match ty {
                     DataType::DateTimeOffset => Value::DateTimeOffset(v.to_string()),
-                    DataType::SmallDateTime => Value::SmallDateTime(dt),
+                    DataType::SmallDateTime => Value::SmallDateTime(round_smalldatetime(dt)),
                     _ => Value::DateTime(dt),
                 }),
                 Err(_) => Err(DbError::Execution(format!("invalid datetime: {}", v))),

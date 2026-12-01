@@ -4,7 +4,39 @@ use crate::executor::value_helpers::rescale_raw;
 use crate::types::{DataType, Value};
 use std::fmt::Debug;
 
+/// Fits a fixed-width numeric big-endian byte slice into `BINARY(len)` (right-aligned,
+/// left-zero-padded or rightmost `len` bytes) or `VARBINARY(max_len)` (native width, or
+/// rightmost `max_len` bytes when narrower), matching SQL Server's binary layout.
+pub(crate) fn fit_numeric_be_bytes(native_be: &[u8], ty: &DataType) -> Value {
+    match ty {
+        DataType::Binary { len } => {
+            let target = *len as usize;
+            let mut out = vec![0u8; target];
+            let take = native_be.len().min(target);
+            out[target - take..].copy_from_slice(&native_be[native_be.len() - take..]);
+            Value::Binary(out)
+        }
+        DataType::VarBinary { max_len } => {
+            let limit = if *max_len == 0 || *max_len == u16::MAX {
+                native_be.len()
+            } else {
+                (*max_len as usize).min(native_be.len())
+            };
+            Value::VarBinary(native_be[native_be.len() - limit..].to_vec())
+        }
+        _ => unreachable!("fit_numeric_be_bytes only handles Binary/VarBinary"),
+    }
+}
+
 pub(crate) fn coerce_int(v: i64, ty: &DataType) -> Result<Value, DbError> {
+    coerce_int_with_width(v, 8, ty)
+}
+
+pub(crate) fn coerce_int_with_width(
+    v: i64,
+    src_width: usize,
+    ty: &DataType,
+) -> Result<Value, DbError> {
     match ty {
         DataType::Bit => Ok(Value::Bit(v != 0)),
         DataType::TinyInt => check_int_range::<u8>(v, "TINYINT").map(Value::TinyInt),
@@ -12,22 +44,85 @@ pub(crate) fn coerce_int(v: i64, ty: &DataType) -> Result<Value, DbError> {
         DataType::Int => check_int_range::<i32>(v, "INT").map(Value::Int),
         DataType::BigInt => Ok(Value::BigInt(v)),
         DataType::Float => Ok(Value::Float((v as f64).to_bits())),
-        DataType::Decimal { scale, .. } => {
-            let raw = v as i128 * 10i128.pow(*scale as u32);
+        DataType::Decimal { precision, scale } => {
+            let factor = 10i128.checked_pow(*scale as u32).ok_or_else(|| {
+                DbError::Execution("Arithmetic overflow error converting integer to DECIMAL".into())
+            })?;
+            let raw = (v as i128).checked_mul(factor).ok_or_else(|| {
+                DbError::Execution("Arithmetic overflow error converting integer to DECIMAL".into())
+            })?;
+            if *precision > 0 && *precision < 38 {
+                if let Some(limit) = 10i128.checked_pow(*precision as u32) {
+                    if raw.unsigned_abs() >= limit as u128 {
+                        return Err(DbError::Execution(format!(
+                            "Arithmetic overflow error converting integer to data type numeric({}, {}).",
+                            precision, scale
+                        )));
+                    }
+                }
+            }
             Ok(Value::Decimal(raw, *scale))
         }
-        DataType::Money => Ok(Value::Money(v as i128 * 10000)),
-        DataType::SmallMoney => Ok(Value::SmallMoney(v * 10000)),
+        DataType::Money => {
+            let raw = v.checked_mul(10_000).ok_or_else(|| {
+                DbError::Execution(
+                    "Arithmetic overflow error converting expression to data type money.".into(),
+                )
+            })?;
+            Ok(Value::Money(raw as i128))
+        }
+        DataType::SmallMoney => {
+            let raw = v.checked_mul(10_000).ok_or_else(|| {
+                DbError::Execution(
+                    "Arithmetic overflow error converting expression to data type smallmoney."
+                        .into(),
+                )
+            })?;
+            if raw < i32::MIN as i64 || raw > i32::MAX as i64 {
+                return Err(DbError::Execution(
+                    "Arithmetic overflow error converting expression to data type smallmoney."
+                        .into(),
+                ));
+            }
+            Ok(Value::SmallMoney(raw))
+        }
         DataType::Char { .. } | DataType::VarChar { .. } => Ok(Value::VarChar(v.to_string())),
         DataType::NChar { .. } | DataType::NVarChar { .. } => Ok(Value::NVarChar(v.to_string())),
-        DataType::Binary { .. } => Ok(Value::Binary(v.to_le_bytes().to_vec())),
-        DataType::VarBinary { .. } => Ok(Value::VarBinary(v.to_le_bytes().to_vec())),
+        DataType::Binary { .. } | DataType::VarBinary { .. } => {
+            let full_be = v.to_be_bytes();
+            let width = src_width.clamp(1, 8);
+            Ok(fit_numeric_be_bytes(&full_be[8 - width..], ty))
+        }
         DataType::DateTime | DataType::DateTime2 | DataType::SmallDateTime => {
             let epoch = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
                 .unwrap()
                 .and_hms_opt(0, 0, 0)
                 .unwrap();
-            let shifted = epoch + chrono::Duration::days(v);
+            // Validate day bounds before adding to avoid chrono::TimeDelta panics:
+            // SQL Server DATETIME: 1753-01-01 (-53690) ..= 9999-12-31 (2958463)
+            // SQL Server SMALLDATETIME: 1900-01-01 (0) ..= 2079-06-06 (65535)
+            let (min_days, max_days, label) = match ty {
+                DataType::SmallDateTime => (0i64, 65_535i64, "smalldatetime"),
+                _ => (-53_690i64, 2_958_463i64, "datetime"),
+            };
+            if v < min_days || v > max_days {
+                return Err(DbError::Execution(format!(
+                    "Arithmetic overflow error converting expression to data type {}.",
+                    label
+                )));
+            }
+            let delta = chrono::Duration::try_days(v).ok_or_else(|| {
+                DbError::Execution(format!(
+                    "Arithmetic overflow error converting expression to data type {}.",
+                    label
+                ))
+            })?;
+            let shifted = epoch.checked_add_signed(delta).ok_or_else(|| {
+                DbError::Execution(format!(
+                    "Arithmetic overflow error converting expression to data type {}.",
+                    label
+                ))
+            })?;
             match ty {
                 DataType::DateTime => Ok(Value::DateTime(shifted)),
                 DataType::DateTime2 => Ok(Value::DateTime2(shifted)),
@@ -37,7 +132,22 @@ pub(crate) fn coerce_int(v: i64, ty: &DataType) -> Result<Value, DbError> {
         }
         DataType::Date => {
             let epoch = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
-            Ok(Value::Date(epoch + chrono::Duration::days(v)))
+            if !(-693_595..=2_958_463).contains(&v) {
+                return Err(DbError::Execution(
+                    "Arithmetic overflow error converting expression to data type date.".into(),
+                ));
+            }
+            let delta = chrono::Duration::try_days(v).ok_or_else(|| {
+                DbError::Execution(
+                    "Arithmetic overflow error converting expression to data type date.".into(),
+                )
+            })?;
+            let shifted = epoch.checked_add_signed(delta).ok_or_else(|| {
+                DbError::Execution(
+                    "Arithmetic overflow error converting expression to data type date.".into(),
+                )
+            })?;
+            Ok(Value::Date(shifted))
         }
         DataType::DateTimeOffset | DataType::Time => Err(DbError::Execution(format!(
             "cannot convert integer to {:?}",
@@ -216,8 +326,9 @@ pub(crate) fn coerce_float(bits: u64, ty: &DataType) -> Result<Value, DbError> {
         DataType::NChar { .. } | DataType::NVarChar { .. } => {
             Ok(Value::NVarChar(crate::types::format_float(f)))
         }
-        DataType::Binary { .. } => Ok(Value::Binary((f as i64).to_le_bytes().to_vec())),
-        DataType::VarBinary { .. } => Ok(Value::VarBinary((f as i64).to_le_bytes().to_vec())),
+        DataType::Binary { .. } | DataType::VarBinary { .. } => {
+            Ok(fit_numeric_be_bytes(&f.to_be_bytes(), ty))
+        }
         DataType::SqlVariant => Ok(Value::SqlVariant(Box::new(Value::Float(bits)))),
         DataType::Xml => Err(xml_conversion_not_allowed("float")),
         _ => Err(DbError::Execution(format!(
@@ -227,11 +338,15 @@ pub(crate) fn coerce_float(bits: u64, ty: &DataType) -> Result<Value, DbError> {
     }
 }
 
-pub(crate) fn coerce_money(raw: i128, ty: &DataType) -> Result<Value, DbError> {
+pub(crate) fn coerce_money_with_width(
+    raw: i128,
+    src_width: usize,
+    ty: &DataType,
+) -> Result<Value, DbError> {
     match ty {
         DataType::Money => Ok(Value::Money(raw)),
         DataType::SmallMoney => {
-            if raw < i64::MIN as i128 || raw > i64::MAX as i128 {
+            if raw < i32::MIN as i128 || raw > i32::MAX as i128 {
                 Err(DbError::Execution(
                     "Arithmetic overflow error converting MONEY to SMALLMONEY".into(),
                 ))
@@ -241,7 +356,7 @@ pub(crate) fn coerce_money(raw: i128, ty: &DataType) -> Result<Value, DbError> {
         }
         DataType::Bit => Ok(Value::Bit(raw != 0)),
         DataType::TinyInt => {
-            let v = raw / 10000;
+            let v = rescale_raw(raw, 4, 0);
             if !(0..=255).contains(&v) {
                 Err(DbError::Execution(
                     "Arithmetic overflow error converting MONEY to TINYINT".into(),
@@ -251,7 +366,7 @@ pub(crate) fn coerce_money(raw: i128, ty: &DataType) -> Result<Value, DbError> {
             }
         }
         DataType::SmallInt => {
-            let v = raw / 10000;
+            let v = rescale_raw(raw, 4, 0);
             if v < i16::MIN as i128 || v > i16::MAX as i128 {
                 Err(DbError::Execution(
                     "Arithmetic overflow error converting MONEY to SMALLINT".into(),
@@ -261,7 +376,7 @@ pub(crate) fn coerce_money(raw: i128, ty: &DataType) -> Result<Value, DbError> {
             }
         }
         DataType::Int => {
-            let v = raw / 10000;
+            let v = rescale_raw(raw, 4, 0);
             if v < i32::MIN as i128 || v > i32::MAX as i128 {
                 Err(DbError::Execution(
                     "Arithmetic overflow error converting MONEY to INT".into(),
@@ -271,7 +386,7 @@ pub(crate) fn coerce_money(raw: i128, ty: &DataType) -> Result<Value, DbError> {
             }
         }
         DataType::BigInt => {
-            let v = raw / 10000;
+            let v = rescale_raw(raw, 4, 0);
             if v < i64::MIN as i128 || v > i64::MAX as i128 {
                 Err(DbError::Execution(
                     "Arithmetic overflow error converting MONEY to BIGINT".into(),
@@ -292,8 +407,11 @@ pub(crate) fn coerce_money(raw: i128, ty: &DataType) -> Result<Value, DbError> {
         DataType::NChar { .. } | DataType::NVarChar { .. } => {
             Ok(Value::NVarChar(crate::types::format_money_varchar(raw)))
         }
-        DataType::Binary { .. } => Ok(Value::Binary(raw.to_le_bytes().to_vec())),
-        DataType::VarBinary { .. } => Ok(Value::VarBinary(raw.to_le_bytes().to_vec())),
+        DataType::Binary { .. } | DataType::VarBinary { .. } => {
+            let full_be = (raw as i64).to_be_bytes();
+            let width = src_width.clamp(4, 8);
+            Ok(fit_numeric_be_bytes(&full_be[8 - width..], ty))
+        }
         DataType::SqlVariant => Ok(Value::SqlVariant(Box::new(Value::Money(raw)))),
         DataType::Xml => Err(xml_conversion_not_allowed("money")),
         _ => Err(DbError::Execution(format!(
@@ -321,6 +439,13 @@ pub fn parse_decimal_string(s: &str, scale: u8) -> Result<Value, DbError> {
     let whole_str = parts[0];
     let frac_str = parts.get(1).copied().unwrap_or("");
 
+    if !frac_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(DbError::Execution(format!(
+            "cannot convert '{}' to DECIMAL",
+            s
+        )));
+    }
+
     let whole: i128 = if whole_str.is_empty() && !frac_str.is_empty() {
         0
     } else {
@@ -329,22 +454,40 @@ pub fn parse_decimal_string(s: &str, scale: u8) -> Result<Value, DbError> {
             .map_err(|_| DbError::Execution(format!("cannot convert '{}' to DECIMAL", s)))?
     };
 
+    let scale_usize = scale as usize;
     let mut frac: i128 = 0;
-    if scale > 0 && !frac_str.is_empty() {
-        let truncated = if frac_str.len() > scale as usize {
-            &frac_str[..scale as usize]
-        } else {
-            frac_str
-        };
-        frac = truncated
-            .parse()
-            .map_err(|_| DbError::Execution(format!("cannot convert '{}' to DECIMAL", s)))?;
-        if frac_str.len() < scale as usize {
-            frac *= 10i128.pow((scale as usize - frac_str.len()) as u32);
+    let mut round_up = false;
+    if !frac_str.is_empty() {
+        if frac_str.len() > scale_usize {
+            if frac_str.as_bytes()[scale_usize] >= b'5' {
+                round_up = true;
+            }
+            if scale_usize > 0 {
+                frac = frac_str[..scale_usize].parse().map_err(|_| {
+                    DbError::Execution(format!("cannot convert '{}' to DECIMAL", s))
+                })?;
+            }
+        } else if scale_usize > 0 {
+            frac = frac_str
+                .parse()
+                .map_err(|_| DbError::Execution(format!("cannot convert '{}' to DECIMAL", s)))?;
+            if frac_str.len() < scale_usize {
+                frac *= 10i128.pow((scale_usize - frac_str.len()) as u32);
+            }
         }
     }
 
-    let raw = whole * 10i128.pow(scale as u32) + frac;
+    let mut raw = whole
+        .checked_mul(10i128.pow(scale as u32))
+        .and_then(|w| w.checked_add(frac))
+        .ok_or_else(|| {
+            DbError::Execution(format!("Arithmetic overflow converting '{}' to DECIMAL", s))
+        })?;
+    if round_up {
+        raw = raw.checked_add(1).ok_or_else(|| {
+            DbError::Execution(format!("Arithmetic overflow converting '{}' to DECIMAL", s))
+        })?;
+    }
     let raw = if negative { -raw } else { raw };
     Ok(Value::Decimal(raw, scale))
 }
@@ -376,9 +519,7 @@ pub fn parse_numeric_literal(s: &str) -> Result<Value, DbError> {
 pub fn parse_money_string(s: &str) -> Result<Value, DbError> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
-        return Err(DbError::Execution(
-            "cannot convert empty string to MONEY".into(),
-        ));
+        return Ok(Value::Money(0));
     }
     let scale = 4u8;
     // Allow optional currency sign before or after leading +/- sign (e.g. '-$25.50', '$-25.50', '$1,234.56')

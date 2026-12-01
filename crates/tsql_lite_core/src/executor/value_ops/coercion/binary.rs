@@ -30,7 +30,14 @@ pub(crate) fn coerce_binary(data: &[u8], ty: &DataType) -> Result<Value, DbError
             let padded = pad_binary_right(data, *len as usize);
             Ok(Value::Binary(padded))
         }
-        DataType::VarBinary { .. } => Ok(Value::VarBinary(data.to_vec())),
+        DataType::VarBinary { max_len } => {
+            let bytes = if *max_len > 0 && *max_len != u16::MAX && data.len() > *max_len as usize {
+                data[..*max_len as usize].to_vec()
+            } else {
+                data.to_vec()
+            };
+            Ok(Value::VarBinary(bytes))
+        }
         DataType::Char { .. } | DataType::VarChar { .. } => {
             Ok(Value::VarChar(String::from_utf8_lossy(data).into_owned()))
         }
@@ -95,8 +102,25 @@ pub(crate) fn parse_binary_to_i64(data: &[u8]) -> Result<i64, DbError> {
 
 pub(crate) fn coerce_uuid_value(v: Uuid, ty: &DataType) -> Result<Value, DbError> {
     match ty {
-        DataType::Char { .. } | DataType::VarChar { .. } => Ok(Value::VarChar(v.to_string())),
-        DataType::NChar { .. } | DataType::NVarChar { .. } => Ok(Value::NVarChar(v.to_string())),
+        DataType::Char { .. } | DataType::VarChar { .. } => {
+            Ok(Value::VarChar(v.to_string().to_ascii_uppercase()))
+        }
+        DataType::NChar { .. } | DataType::NVarChar { .. } => {
+            Ok(Value::NVarChar(v.to_string().to_ascii_uppercase()))
+        }
+        DataType::Binary { len } => {
+            let bytes = v.to_bytes_le();
+            Ok(Value::Binary(pad_binary_right(&bytes, *len as usize)))
+        }
+        DataType::VarBinary { max_len } => {
+            let bytes = v.to_bytes_le();
+            let out = if *max_len > 0 && *max_len != u16::MAX && bytes.len() > *max_len as usize {
+                bytes[..*max_len as usize].to_vec()
+            } else {
+                bytes.to_vec()
+            };
+            Ok(Value::VarBinary(out))
+        }
         DataType::UniqueIdentifier => Ok(Value::UniqueIdentifier(v)),
         DataType::SqlVariant => Ok(Value::SqlVariant(Box::new(Value::UniqueIdentifier(v)))),
         DataType::Xml => Err(xml_conversion_not_allowed("uniqueidentifier")),

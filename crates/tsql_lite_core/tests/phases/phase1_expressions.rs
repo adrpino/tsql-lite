@@ -663,9 +663,20 @@ fn test_convert_style_alias() {
         &mut e,
         "SELECT CONVERT(VARCHAR, CAST('2026-03-21' AS DATETIME), 101) AS result",
     );
+    assert_eq!(r.rows[0][0].to_string_value(), "03/21/26");
+    assert_eq!(r2.rows[0][0].to_string_value(), "03/21/2026");
+
+    let r20 = query(
+        &mut e,
+        "SELECT CONVERT(VARCHAR, CAST('2026-03-21 14:30:00' AS DATETIME), 20) AS result",
+    );
+    let r120 = query(
+        &mut e,
+        "SELECT CONVERT(VARCHAR, CAST('2026-03-21 14:30:00' AS DATETIME), 120) AS result",
+    );
     assert_eq!(
-        r.rows[0][0].to_string_value(),
-        r2.rows[0][0].to_string_value()
+        r20.rows[0][0].to_string_value(),
+        r120.rows[0][0].to_string_value()
     );
 }
 

@@ -1,5 +1,6 @@
-use super::super::value_helpers::pad_right;
+use super::super::value_helpers::{pad_binary_right, pad_right};
 use super::coercion::coerce_value_to_type;
+use super::coercion::string::parse_hex_string;
 use crate::error::DbError;
 use crate::types::{DataType, Value};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
@@ -17,12 +18,151 @@ pub fn convert_with_style(
         Value::DateTime(v) | Value::DateTime2(v) | Value::SmallDateTime(v) => {
             convert_datetime_to_string(v, ty, style)
         }
+        Value::Binary(ref b) | Value::VarBinary(ref b)
+            if matches!(
+                ty,
+                DataType::Char { .. }
+                    | DataType::VarChar { .. }
+                    | DataType::NChar { .. }
+                    | DataType::NVarChar { .. }
+            ) && (style == 1 || style == 2) =>
+        {
+            let mut hex = String::with_capacity(b.len() * 2 + if style == 1 { 2 } else { 0 });
+            if style == 1 {
+                hex.push_str("0x");
+            }
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            for &byte in b {
+                hex.push(HEX[(byte >> 4) as usize] as char);
+                hex.push(HEX[(byte & 0x0F) as usize] as char);
+            }
+            match ty {
+                DataType::Char { len } => Ok(Value::Char(pad_right(&hex, *len as usize))),
+                DataType::VarChar { max_len } => {
+                    Ok(Value::VarChar(truncate_to_max_len(hex, *max_len)))
+                }
+                DataType::NChar { len } => Ok(Value::NChar(pad_right(&hex, *len as usize))),
+                DataType::NVarChar { max_len } => {
+                    Ok(Value::NVarChar(truncate_to_max_len(hex, *max_len)))
+                }
+                _ => unreachable!(),
+            }
+        }
+        Value::Money(raw)
+            if matches!(
+                ty,
+                DataType::Char { .. }
+                    | DataType::VarChar { .. }
+                    | DataType::NChar { .. }
+                    | DataType::NVarChar { .. }
+            ) =>
+        {
+            format_money_with_style(raw, ty, style)
+        }
+        Value::SmallMoney(raw)
+            if matches!(
+                ty,
+                DataType::Char { .. }
+                    | DataType::VarChar { .. }
+                    | DataType::NChar { .. }
+                    | DataType::NVarChar { .. }
+            ) =>
+        {
+            format_money_with_style(raw as i128, ty, style)
+        }
         Value::DateTimeOffset(ref s) => convert_string_to_datetime(s, ty, style, dateformat),
         Value::VarChar(ref s)
         | Value::NVarChar(ref s)
         | Value::Char(ref s)
-        | Value::NChar(ref s) => convert_string_to_datetime(s, ty, style, dateformat),
+        | Value::NChar(ref s) => {
+            if matches!(ty, DataType::Binary { .. } | DataType::VarBinary { .. }) {
+                return convert_string_to_binary_with_style(s, ty, style);
+            }
+            convert_string_to_datetime(s, ty, style, dateformat)
+        }
         _ => coerce_value_to_type(value, ty),
+    }
+}
+
+fn format_money_with_style(raw: i128, ty: &DataType, style: i32) -> Result<Value, DbError> {
+    let formatted = match style {
+        1 => {
+            // 2 decimal places with thousands separator commas (e.g. 1,234,567.89)
+            let plain = crate::types::format_money_varchar(raw);
+            let (sign, rest) = if let Some(stripped) = plain.strip_prefix('-') {
+                ("-", stripped)
+            } else {
+                ("", plain.as_str())
+            };
+            let (whole, frac) = rest.split_once('.').unwrap_or((rest, "00"));
+            let mut with_commas = String::with_capacity(whole.len() + whole.len() / 3);
+            for (idx, ch) in whole.chars().rev().enumerate() {
+                if idx > 0 && idx % 3 == 0 {
+                    with_commas.push(',');
+                }
+                with_commas.push(ch);
+            }
+            let whole_fmt: String = with_commas.chars().rev().collect();
+            format!("{}{}.{}", sign, whole_fmt, frac)
+        }
+        2 => {
+            // 4 decimal places, no commas (e.g. 1234567.8900)
+            let neg = raw < 0;
+            let abs = raw.unsigned_abs();
+            let whole = abs / 10_000;
+            let frac = abs % 10_000;
+            if neg {
+                format!("-{}.{:04}", whole, frac)
+            } else {
+                format!("{}.{:04}", whole, frac)
+            }
+        }
+        _ => crate::types::format_money_varchar(raw),
+    };
+    match ty {
+        DataType::Char { len } => Ok(Value::Char(pad_right(&formatted, *len as usize))),
+        DataType::VarChar { max_len } => {
+            Ok(Value::VarChar(truncate_to_max_len(formatted, *max_len)))
+        }
+        DataType::NChar { len } => Ok(Value::NChar(pad_right(&formatted, *len as usize))),
+        DataType::NVarChar { max_len } => {
+            Ok(Value::NVarChar(truncate_to_max_len(formatted, *max_len)))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn convert_string_to_binary_with_style(
+    s: &str,
+    ty: &DataType,
+    style: i32,
+) -> Result<Value, DbError> {
+    let mut bytes = match style {
+        1 => {
+            let trimmed = s.trim();
+            let hex = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .ok_or_else(|| {
+                    DbError::Execution(format!(
+                        "Error converting data type varchar to varbinary (style 1 requires 0x prefix): '{}'",
+                        s
+                    ))
+                })?;
+            parse_hex_string(hex)?
+        }
+        2 => parse_hex_string(s)?,
+        _ => s.as_bytes().to_vec(),
+    };
+    match ty {
+        DataType::Binary { len } => Ok(Value::Binary(pad_binary_right(&bytes, *len as usize))),
+        DataType::VarBinary { max_len } => {
+            if *max_len > 0 && *max_len != u16::MAX && bytes.len() > *max_len as usize {
+                bytes.truncate(*max_len as usize);
+            }
+            Ok(Value::VarBinary(bytes))
+        }
+        _ => unreachable!(),
     }
 }
 
@@ -95,13 +235,14 @@ fn convert_datetime_to_string(
 
 pub fn format_date(d: &NaiveDate, style: i32) -> String {
     match style {
-        1 | 101 => d.format("%m/%d/%Y").to_string(),
+        1 => d.format("%m/%d/%y").to_string(),
+        101 => d.format("%m/%d/%Y").to_string(),
         102 => d.format("%Y.%m.%d").to_string(),
         103 => d.format("%d/%m/%Y").to_string(),
         110 => d.format("%m-%d-%Y").to_string(),
         111 => d.format("%Y/%m/%d").to_string(),
         112 => d.format("%Y%m%d").to_string(),
-        20 | 21 | 120 | 121 => d.format("%Y-%m-%d").to_string(),
+        20 | 21 | 23 | 120 | 121 => d.format("%Y-%m-%d").to_string(),
         _ => d.format("%Y-%m-%d").to_string(),
     }
 }
@@ -115,8 +256,8 @@ pub fn format_time(t: &NaiveTime, style: i32) -> String {
 
 pub fn format_datetime(dt: &NaiveDateTime, style: i32) -> String {
     match style {
-        0 => dt.format("%b %d %Y %I:%M%p").to_string(),
-        1 => dt.format("%m/%d/%Y").to_string(),
+        0 | 100 => dt.format("%b %e %Y %l:%M%p").to_string(),
+        1 => dt.format("%m/%d/%y").to_string(),
         2 => dt.format("%y.%m.%d").to_string(),
         3 => dt.format("%d/%m/%y").to_string(),
         4 => dt.format("%d.%m.%y").to_string(),
@@ -124,7 +265,7 @@ pub fn format_datetime(dt: &NaiveDateTime, style: i32) -> String {
         6 => dt.format("%d %b %y").to_string(),
         7 => dt.format("%b %d, %y").to_string(),
         8 | 108 => dt.format("%H:%M:%S").to_string(),
-        9 => dt.format("%b %d %Y %I:%M:%S:%f%p").to_string(),
+        9 => dt.format("%b %e %Y %l:%M:%S:%f%p").to_string(),
         10 => dt.format("%m-%d-%y").to_string(),
         11 => dt.format("%y/%m/%d").to_string(),
         12 => dt.format("%y%m%d").to_string(),
@@ -142,6 +283,7 @@ pub fn format_datetime(dt: &NaiveDateTime, style: i32) -> String {
                 dt.format("%Y-%m-%d %H:%M:%S%.f").to_string()
             }
         }
+        23 => dt.format("%Y-%m-%d").to_string(),
         101 => dt.format("%m/%d/%Y").to_string(),
         102 => dt.format("%Y.%m.%d").to_string(),
         103 => dt.format("%d/%m/%Y").to_string(),

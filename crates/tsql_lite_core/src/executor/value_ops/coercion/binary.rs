@@ -7,15 +7,22 @@ use uuid::Uuid;
 
 pub(crate) fn coerce_binary(data: &[u8], ty: &DataType) -> Result<Value, DbError> {
     match ty {
-        DataType::Bit
-        | DataType::TinyInt
-        | DataType::SmallInt
-        | DataType::Int
-        | DataType::BigInt
-        | DataType::Float
-        | DataType::Decimal { .. }
-        | DataType::Money
-        | DataType::SmallMoney => {
+        DataType::Bit => Ok(Value::Bit(rightmost_bytes::<1>(data)[0] != 0)),
+        DataType::TinyInt => Ok(Value::TinyInt(rightmost_bytes::<1>(data)[0])),
+        DataType::SmallInt => Ok(Value::SmallInt(i16::from_be_bytes(rightmost_bytes::<2>(
+            data,
+        )))),
+        DataType::Int => Ok(Value::Int(i32::from_be_bytes(rightmost_bytes::<4>(data)))),
+        DataType::BigInt => Ok(Value::BigInt(i64::from_be_bytes(rightmost_bytes::<8>(
+            data,
+        )))),
+        DataType::Money => Ok(Value::Money(
+            i64::from_be_bytes(rightmost_bytes::<8>(data)) as i128
+        )),
+        DataType::SmallMoney => Ok(Value::SmallMoney(
+            i32::from_be_bytes(rightmost_bytes::<4>(data)) as i64,
+        )),
+        DataType::Float | DataType::Decimal { .. } => {
             let i = parse_binary_to_i64(data)?;
             coerce_int(i, ty)
         }
@@ -73,29 +80,17 @@ pub(crate) fn coerce_binary(data: &[u8], ty: &DataType) -> Result<Value, DbError
     }
 }
 
+/// Takes the rightmost `min(data.len(), N)` bytes of `data`, left-padded with `0x00`
+/// to `N` bytes, matching SQL Server's big-endian binary-to-integer/money cast layout.
+fn rightmost_bytes<const N: usize>(data: &[u8]) -> [u8; N] {
+    let mut buf = [0u8; N];
+    let take = data.len().min(N);
+    buf[N - take..].copy_from_slice(&data[data.len() - take..]);
+    buf
+}
+
 pub(crate) fn parse_binary_to_i64(data: &[u8]) -> Result<i64, DbError> {
-    if data.is_empty() {
-        return Ok(0);
-    }
-    if data.len() > 8 {
-        return Err(DbError::Execution(
-            "cannot convert BINARY longer than 8 bytes to integer".into(),
-        ));
-    }
-
-    let mut n: u64 = 0;
-    for b in data {
-        n = (n << 8) | (*b as u64);
-    }
-
-    // Sign-extend according to payload width (SQL Server-style binary-to-int casts).
-    let bit_width = (data.len() * 8) as u32;
-    if bit_width < 64 && (n & (1u64 << (bit_width - 1))) != 0 {
-        let mask = (!0u64) << bit_width;
-        n |= mask;
-    }
-
-    Ok(n as i64)
+    Ok(i64::from_be_bytes(rightmost_bytes::<8>(data)))
 }
 
 pub(crate) fn coerce_uuid_value(v: Uuid, ty: &DataType) -> Result<Value, DbError> {

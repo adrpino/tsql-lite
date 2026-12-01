@@ -2160,6 +2160,33 @@ fn generic_parity_matrices() -> DiffSuite {
                              @r_set, @r_sel, @r_print, @r_tran, @r_try, @r_catch, @r_while_brk;",
                 ordered: true,
             },
+            // 7. BINARY / VARBINARY to integer, BIT, and MONEY casts (rightmost-N-byte truncation + zero-padding)
+            DiffStep::Query {
+                label: "binary_to_integer_bit_and_money_casts",
+                sql: "SELECT
+                          CAST(HASHBYTES('SHA2_256', 'hello') AS BIGINT) AS sha256_bigint,
+                          CAST(HASHBYTES('SHA2_256', 'hello') AS INT) AS sha256_int,
+                          CAST(HASHBYTES('SHA2_256', 'hello') AS SMALLINT) AS sha256_smallint,
+                          CAST(HASHBYTES('SHA2_256', 'hello') AS TINYINT) AS sha256_tinyint,
+                          CAST(HASHBYTES('SHA2_256', '') AS BIGINT) AS sha256_empty_bigint,
+                          CAST(0x0102030405060708090A AS BIGINT) AS ten_byte_bigint,
+                          CAST(0x0102030405 AS INT) AS five_byte_int,
+                          CAST(0x010203 AS SMALLINT) AS three_byte_smallint,
+                          CAST(0x01FF AS TINYINT) AS two_byte_tinyint,
+                          CAST(0xFF AS SMALLINT) AS ff_smallint,
+                          CAST(0xFF AS INT) AS ff_int,
+                          CAST(0xFF AS BIGINT) AS ff_bigint,
+                          CAST(0xFFFF AS INT) AS ffff_int,
+                          CAST(0xFFFFFFFF AS BIGINT) AS ffffffff_bigint,
+                          CAST(0xFFFFFFFFFFFFFFFF AS BIGINT) AS ff8_bigint,
+                          CAST(0x8000000000000000 AS BIGINT) AS min_i64,
+                          CAST(0x AS BIGINT) AS empty_bigint,
+                          CAST(0x0100 AS BIT) AS bit_high_only,
+                          CAST(0x0001 AS BIT) AS bit_low_one,
+                          CAST(0x010000000000002710 AS MONEY) AS money_9byte,
+                          CAST(0x0100002710 AS SMALLMONEY) AS smallmoney_5byte;",
+                ordered: true,
+            },
         ],
     }
 }

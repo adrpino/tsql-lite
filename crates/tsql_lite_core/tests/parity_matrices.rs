@@ -1878,3 +1878,160 @@ fn matrix_rowcount_statement_semantics() {
         mismatches.join("\n")
     );
 }
+
+// ============================================================================
+// Matrix 7: BINARY / VARBINARY to Integer, BIT, and MONEY Cast Semantics
+//
+// Verifies SQL Server's exact big-endian rightmost-N-byte semantics:
+//   - Payloads longer than the target width N silently truncate leading bytes
+//     (e.g. 32-byte SHA2_256 HASHBYTES cast to BIGINT/INT/SMALLINT/TINYINT).
+//   - Payloads shorter than N are left-zero-padded (no premature sign-extension:
+//     CAST(0xFF AS INT) = 255, CAST(0xFFFFFFFF AS BIGINT) = 4294967295).
+//   - Exact-width payloads reinterpret the rightmost N bytes directly as
+//     u8 (TINYINT), i16 (SMALLINT), i32 (INT), i64 (BIGINT), scaled MONEY /
+//     SMALLMONEY, and rightmost-1-byte != 0 (BIT).
+//   - Empty 0x evaluates to 0 across all target types.
+// ============================================================================
+
+#[test]
+fn matrix_binary_to_integer_and_money_casts() {
+    let engine = Engine::new();
+
+    // Scalar UDF hashing composite key with SHA2_256 and casting 32-byte digest to BIGINT.
+    exec_batch(
+        &engine,
+        "CREATE FUNCTION dbo.udf_HashCompositeKey(@k1 NVARCHAR(50), @k2 NVARCHAR(50))
+         RETURNS BIGINT
+         AS
+         BEGIN
+             RETURN CAST(HASHBYTES('SHA2_256', LOWER(CONCAT(@k1, '|', @k2))) AS BIGINT);
+         END;",
+    )
+    .unwrap();
+
+    // 1. Wide SHA2_256 digests (>8 bytes) cast to all integer widths + scalar UDF invocation
+    let qr = exec_batch(
+        &engine,
+        "SELECT
+             CAST(HASHBYTES('SHA2_256', 'hello') AS BIGINT) AS sha256_hello_bigint,
+             CAST(HASHBYTES('SHA2_256', 'hello') AS INT) AS sha256_hello_int,
+             CAST(HASHBYTES('SHA2_256', 'hello') AS SMALLINT) AS sha256_hello_smallint,
+             CAST(HASHBYTES('SHA2_256', 'hello') AS TINYINT) AS sha256_hello_tinyint,
+             CAST(HASHBYTES('SHA2_256', '') AS BIGINT) AS sha256_empty_bigint,
+             dbo.udf_HashCompositeKey(N'ALPHA', N'BETA') AS udf_hash_upper,
+             dbo.udf_HashCompositeKey(N'alpha', N'beta') AS udf_hash_lower;",
+    )
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(qr.rows[0][0], Value::BigInt(8_287_805_712_743_766_052));
+    assert_eq!(qr.rows[0][1], Value::Int(-1_819_568_092));
+    assert_eq!(qr.rows[0][2], Value::SmallInt(-26_588));
+    assert_eq!(qr.rows[0][3], Value::TinyInt(36));
+    assert_eq!(qr.rows[0][4], Value::BigInt(-6_587_190_536_697_628_587));
+    // Case-insensitive composite key produces identical deterministic BIGINT hash.
+    assert_eq!(qr.rows[0][5], qr.rows[0][6]);
+    assert!(matches!(qr.rows[0][5], Value::BigInt(_)));
+
+    // 2. Truncation (>N bytes), left-zero-padding (<N bytes), exact-width sign bits, and empty 0x
+    let qr = exec_batch(
+        &engine,
+        "SELECT
+             -- Truncation takes rightmost N bytes
+             CAST(0x0102030405060708090A AS BIGINT),
+             CAST(0x030405060708090A AS BIGINT),
+             CAST(0x0102030405 AS INT),
+             CAST(0x02030405 AS INT),
+             CAST(0x010203 AS SMALLINT),
+             CAST(0x0203 AS SMALLINT),
+             CAST(0x01FF AS TINYINT),
+             CAST(0xFF AS TINYINT),
+             -- Short payloads are left-zero-padded (no sign-extension)
+             CAST(0xFF AS SMALLINT),
+             CAST(0xFF AS INT),
+             CAST(0xFF AS BIGINT),
+             CAST(0xFFFF AS INT),
+             CAST(0xFFFF AS BIGINT),
+             CAST(0xFFFFFFFF AS BIGINT),
+             -- Exact-width negative/min values and high unsigned byte
+             CAST(0xFFFFFFFFFFFFFFFF AS BIGINT),
+             CAST(0x8000000000000000 AS BIGINT),
+             CAST(0xFFFFFFFF AS INT),
+             CAST(0x80000000 AS INT),
+             CAST(0xFFFF AS SMALLINT),
+             CAST(0x8000 AS SMALLINT),
+             CAST(0x80 AS TINYINT),
+             -- Empty 0x -> 0
+             CAST(0x AS BIGINT),
+             CAST(0x AS INT),
+             CAST(0x AS SMALLINT),
+             CAST(0x AS TINYINT);",
+    )
+    .unwrap()
+    .unwrap();
+
+    let expected: &[Value] = &[
+        Value::BigInt(217_304_205_466_536_202),
+        Value::BigInt(217_304_205_466_536_202),
+        Value::Int(33_752_069),
+        Value::Int(33_752_069),
+        Value::SmallInt(515),
+        Value::SmallInt(515),
+        Value::TinyInt(255),
+        Value::TinyInt(255),
+        Value::SmallInt(255),
+        Value::Int(255),
+        Value::BigInt(255),
+        Value::Int(65_535),
+        Value::BigInt(65_535),
+        Value::BigInt(4_294_967_295),
+        Value::BigInt(-1),
+        Value::BigInt(i64::MIN),
+        Value::Int(-1),
+        Value::Int(i32::MIN),
+        Value::SmallInt(-1),
+        Value::SmallInt(i16::MIN),
+        Value::TinyInt(128),
+        Value::BigInt(0),
+        Value::Int(0),
+        Value::SmallInt(0),
+        Value::TinyInt(0),
+    ];
+    assert_eq!(qr.rows[0].as_slice(), expected);
+
+    // 3. BIT (rightmost 1 byte != 0), MONEY (rightmost 8 bytes scaled 10^-4), SMALLMONEY (rightmost 4 bytes)
+    let qr = exec_batch(
+        &engine,
+        "SELECT
+             CAST(0x AS BIT),
+             CAST(0x00 AS BIT),
+             CAST(0x01 AS BIT),
+             CAST(0xFF AS BIT),
+             CAST(0x0100 AS BIT),
+             CAST(0x0001 AS BIT),
+             CAST(0x0100000000 AS BIT),
+             CAST(0x000000000000000001 AS BIT),
+             CAST(0x0000000000002710 AS MONEY),
+             CAST(0x010000000000002710 AS MONEY),
+             CAST(0x00002710 AS SMALLMONEY),
+             CAST(0x0100002710 AS SMALLMONEY);",
+    )
+    .unwrap()
+    .unwrap();
+
+    let expected_misc: &[Value] = &[
+        Value::Bit(false),
+        Value::Bit(false),
+        Value::Bit(true),
+        Value::Bit(true),
+        Value::Bit(false),
+        Value::Bit(true),
+        Value::Bit(false),
+        Value::Bit(true),
+        Value::Money(10_000),
+        Value::Money(10_000),
+        Value::SmallMoney(10_000),
+        Value::SmallMoney(10_000),
+    ];
+    assert_eq!(qr.rows[0].as_slice(), expected_misc);
+}

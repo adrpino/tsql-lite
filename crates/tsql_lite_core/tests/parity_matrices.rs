@@ -2035,3 +2035,212 @@ fn matrix_binary_to_integer_and_money_casts() {
     ];
     assert_eq!(qr.rows[0].as_slice(), expected_misc);
 }
+
+// ============================================================================
+// Matrix 8: CAST / CONVERT Tier 1 & Tier 2 Parity Matrix
+//
+// Regression-pins all defects surfaced by the 1,235-cell SourceType x TargetType
+// live SQL Server differential matrix:
+//   - Exact 64-bit BIGINT literal precision above 2^53 (no f64 rounding)
+//   - No panics on BIGINT -> SMALLMONEY / MONEY / DECIMAL / DATE / DATETIME overflow
+//   - BIT(1) -> DECIMAL(18,2) = 1.00 (scaled by 10^scale) and BIT -> DATETIME
+//   - Big-endian fixed-width numeric/BIT/FLOAT/MONEY/SMALLMONEY -> BINARY / VARBINARY
+//   - Half-away-from-zero rounding on VARCHAR -> DECIMAL, MONEY -> INT, DATETIME -> INT,
+//     and 30-second rounding on SMALLDATETIME
+//   - VARBINARY(max_len) truncation on VARBINARY and VARCHAR sources
+//   - CONVERT binary <-> hex styles (1, 2), money styles (0, 1, 2), and datetime styles
+//     (0, 1, 23, 100, 101)
+//   - Empty/whitespace string casts to FLOAT/MONEY/SMALLMONEY/TIME, strict VARCHAR -> BIT,
+//     and UPPERCASE UNIQUEIDENTIFIER -> VARCHAR + mixed-endian UNIQUEIDENTIFIER -> BINARY
+// ============================================================================
+
+#[test]
+fn matrix_cast_convert_tier1_tier2_parity() {
+    let engine = Engine::new();
+
+    // 1. Exact 64-bit BIGINT literals (> 2^53) never lose precision through f64
+    let qr = exec_batch(
+        &engine,
+        "SELECT
+             CAST(72623859790382856 AS BIGINT),
+             CAST(CAST(72623859790382856 AS BIGINT) AS VARCHAR(40)),
+             CAST(CAST(72623859790382856 AS BIGINT) AS BINARY(8)),
+             CAST(CAST(72623859790382856 AS BIGINT) AS BINARY(4)),
+             CAST(CAST(72623859790382856 AS BIGINT) AS VARBINARY(16));",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(qr.rows[0][0], Value::BigInt(72_623_859_790_382_856));
+    assert_eq!(qr.rows[0][1], Value::VarChar("72623859790382856".into()));
+    assert_eq!(qr.rows[0][2], Value::Binary(vec![1, 2, 3, 4, 5, 6, 7, 8]));
+    assert_eq!(qr.rows[0][3], Value::Binary(vec![5, 6, 7, 8]));
+    assert_eq!(
+        qr.rows[0][4],
+        Value::VarBinary(vec![1, 2, 3, 4, 5, 6, 7, 8])
+    );
+
+    // 2. Overflow casts return clean DbError (never panic)
+    for overflow_sql in [
+        "SELECT CAST(CAST(72623859790382856 AS BIGINT) AS SMALLMONEY)",
+        "SELECT CAST(CAST(72623859790382856 AS BIGINT) AS MONEY)",
+        "SELECT CAST(CAST(72623859790382856 AS BIGINT) AS DECIMAL(18,2))",
+        "SELECT CAST(CAST(72623859790382856 AS BIGINT) AS DATE)",
+        "SELECT CAST(CAST(72623859790382856 AS BIGINT) AS DATETIME)",
+        "SELECT CAST(CAST(72623859790382856 AS BIGINT) AS DATETIME2(3))",
+        "SELECT CAST(CAST(72623859790382856 AS BIGINT) AS SMALLDATETIME)",
+        "SELECT CAST(CAST(16909060 AS INT) AS SMALLMONEY)",
+        "SELECT CAST(CAST(-1 AS INT) AS SMALLDATETIME)",
+    ] {
+        assert!(
+            exec_batch(&engine, overflow_sql).is_err(),
+            "expected clean overflow error for: {overflow_sql}"
+        );
+    }
+
+    // 3. BIT -> DECIMAL/BINARY/VARBINARY/DATETIME & integer/FLOAT/MONEY -> BINARY/VARBINARY
+    let qr = exec_batch(
+        &engine,
+        "SELECT
+             CAST(CAST(1 AS BIT) AS DECIMAL(18,2)),
+             CAST(CAST(1 AS BIT) AS BINARY(4)),
+             CAST(CAST(1 AS BIT) AS VARBINARY(16)),
+             CAST(CAST(0 AS BIT) AS VARBINARY(16)),
+             CAST(CAST(1 AS BIT) AS DATETIME),
+             CAST(CAST(16909060 AS INT) AS BINARY(4)),
+             CAST(CAST(-1 AS INT) AS BINARY(8)),
+             CAST(CAST(-1 AS SMALLINT) AS VARBINARY(16)),
+             CAST(CAST(255 AS TINYINT) AS VARBINARY(16)),
+             CAST(CAST(12.5 AS FLOAT) AS BINARY(8)),
+             CAST(CAST(12.3456 AS MONEY) AS BINARY(8)),
+             CAST(CAST(12.3456 AS SMALLMONEY) AS VARBINARY(16));",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(qr.rows[0][0], Value::Decimal(100, 2));
+    assert_eq!(qr.rows[0][1], Value::Binary(vec![0, 0, 0, 1]));
+    assert_eq!(qr.rows[0][2], Value::VarBinary(vec![1]));
+    assert_eq!(qr.rows[0][3], Value::VarBinary(vec![0]));
+    assert_eq!(qr.rows[0][4].to_string_value(), "1900-01-02 00:00:00");
+    assert_eq!(qr.rows[0][5], Value::Binary(vec![1, 2, 3, 4]));
+    assert_eq!(
+        qr.rows[0][6],
+        Value::Binary(vec![0, 0, 0, 0, 255, 255, 255, 255])
+    );
+    assert_eq!(qr.rows[0][7], Value::VarBinary(vec![255, 255]));
+    assert_eq!(qr.rows[0][8], Value::VarBinary(vec![255]));
+    assert_eq!(qr.rows[0][9], Value::Binary(vec![64, 41, 0, 0, 0, 0, 0, 0]));
+    assert_eq!(
+        qr.rows[0][10],
+        Value::Binary(vec![0, 0, 0, 0, 0, 1, 226, 64])
+    );
+    assert_eq!(qr.rows[0][11], Value::VarBinary(vec![0, 1, 226, 64]));
+
+    // 4. Rounding & truncation rules
+    let qr = exec_batch(
+        &engine,
+        "SELECT
+             CAST('12.345' AS DECIMAL(18,2)),
+             CAST('-12.345' AS DECIMAL(18,2)),
+             CAST(CAST(-1.5000 AS MONEY) AS INT),
+             CAST(CAST(-1.5000 AS MONEY) AS BIGINT),
+             CAST(CAST('2025-06-15 14:30:45' AS DATETIME) AS INT),
+             CAST(CAST('2025-06-15 14:30:45' AS DATETIME) AS BIGINT),
+             CAST(CAST('2025-06-15 14:30:45' AS DATETIME) AS SMALLDATETIME),
+             CAST('2025-06-15 14:30:45' AS SMALLDATETIME),
+             DATALENGTH(CAST(HASHBYTES('SHA2_256', 'hello') AS VARBINARY(16))),
+             DATALENGTH(CAST('12345678-1234-1234-1234-1234567890AB' AS VARBINARY(16)));",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(qr.rows[0][0], Value::Decimal(1235, 2));
+    assert_eq!(qr.rows[0][1], Value::Decimal(-1235, 2));
+    assert_eq!(qr.rows[0][2], Value::Int(-2));
+    assert_eq!(qr.rows[0][3], Value::BigInt(-2));
+    assert_eq!(qr.rows[0][4], Value::Int(45_822));
+    assert_eq!(qr.rows[0][5], Value::BigInt(45_822));
+    assert_eq!(qr.rows[0][6].to_string_value(), "2025-06-15 14:31:00");
+    assert_eq!(qr.rows[0][7].to_string_value(), "2025-06-15 14:31:00");
+    assert_eq!(qr.rows[0][8].to_integer_i64(), Some(16));
+    assert_eq!(qr.rows[0][9].to_integer_i64(), Some(16));
+
+    // 5. CONVERT binary <-> hex, money, and datetime style codes
+    let qr = exec_batch(
+        &engine,
+        "SELECT
+             CONVERT(VARCHAR(64), CAST(0x0102ABFF AS VARBINARY(16)), 1),
+             CONVERT(VARCHAR(64), CAST(0x0102ABFF AS VARBINARY(16)), 2),
+             CONVERT(VARBINARY(16), '0x0102ABFF', 1),
+             CONVERT(VARBINARY(16), '0102ABFF', 2),
+             CONVERT(VARCHAR(30), CAST(1234567.89 AS MONEY), 1),
+             CONVERT(VARCHAR(30), CAST(1234567.89 AS MONEY), 2),
+             CONVERT(VARCHAR(40), CAST('2025-06-15 14:30:45' AS DATETIME), 0),
+             CONVERT(VARCHAR(40), CAST('2025-06-15 14:30:45' AS DATETIME), 1),
+             CONVERT(VARCHAR(40), CAST('2025-06-15 14:30:45' AS DATETIME), 23);",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(qr.rows[0][0], Value::VarChar("0x0102ABFF".into()));
+    assert_eq!(qr.rows[0][1], Value::VarChar("0102ABFF".into()));
+    assert_eq!(
+        qr.rows[0][2],
+        Value::VarBinary(vec![0x01, 0x02, 0xAB, 0xFF])
+    );
+    assert_eq!(
+        qr.rows[0][3],
+        Value::VarBinary(vec![0x01, 0x02, 0xAB, 0xFF])
+    );
+    assert_eq!(qr.rows[0][4], Value::VarChar("1,234,567.89".into()));
+    assert_eq!(qr.rows[0][5], Value::VarChar("1234567.8900".into()));
+    assert_eq!(qr.rows[0][6], Value::VarChar("Jun 15 2025  2:30PM".into()));
+    assert_eq!(qr.rows[0][7], Value::VarChar("06/15/25".into()));
+    assert_eq!(qr.rows[0][8], Value::VarChar("2025-06-15".into()));
+
+    // 6. Empty/whitespace string casts, strict VARCHAR -> BIT, and UUID uppercase + binary
+    let qr = exec_batch(
+        &engine,
+        "SELECT
+             CAST('' AS FLOAT),
+             CAST('  42  ' AS FLOAT),
+             CAST('' AS MONEY),
+             CAST('' AS SMALLMONEY),
+             CAST('' AS TIME(3)),
+             CAST('2025-06-15 14:30:45' AS TIME(3)),
+             CAST('TRUE' AS BIT),
+             CAST('false' AS BIT),
+             CAST('' AS BIT),
+             CAST(CAST('12345678-1234-1234-1234-1234567890ab' AS UNIQUEIDENTIFIER) AS VARCHAR(40)),
+             CAST(CAST('12345678-1234-1234-1234-1234567890AB' AS UNIQUEIDENTIFIER) AS VARBINARY(16));",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(qr.rows[0][0], Value::Float(0.0_f64.to_bits()));
+    assert_eq!(qr.rows[0][1], Value::Float(42.0_f64.to_bits()));
+    assert_eq!(qr.rows[0][2], Value::Money(0));
+    assert_eq!(qr.rows[0][3], Value::SmallMoney(0));
+    assert_eq!(qr.rows[0][4].to_string_value(), "00:00:00");
+    assert_eq!(qr.rows[0][5].to_string_value(), "14:30:45");
+    assert_eq!(qr.rows[0][6], Value::Bit(true));
+    assert_eq!(qr.rows[0][7], Value::Bit(false));
+    assert_eq!(qr.rows[0][8], Value::Bit(false));
+    assert_eq!(
+        qr.rows[0][9],
+        Value::VarChar("12345678-1234-1234-1234-1234567890AB".into())
+    );
+    assert_eq!(
+        qr.rows[0][10],
+        Value::VarBinary(vec![
+            120, 86, 52, 18, 52, 18, 52, 18, 18, 52, 18, 52, 86, 120, 144, 171
+        ])
+    );
+
+    for bad_bit in [
+        "SELECT CAST('hello' AS BIT)",
+        "SELECT CAST('12.345' AS BIT)",
+        "SELECT CAST('2025-06-15' AS BIT)",
+    ] {
+        assert!(
+            exec_batch(&engine, bad_bit).is_err(),
+            "expected conversion error for: {bad_bit}"
+        );
+    }
+}

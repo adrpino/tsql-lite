@@ -1,11 +1,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tsql_lite_core::executor::result::QueryResult;
-use tsql_lite_core::types::Value;
-use tsql_lite_core::{parse_batch, Engine};
 use tiberius::{Client, ColumnData, Config};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+use tsql_lite_core::executor::result::QueryResult;
+use tsql_lite_core::types::Value;
+use tsql_lite_core::{parse_batch, Engine};
 
 #[derive(Debug, Clone)]
 pub struct BatchError {
@@ -210,7 +210,25 @@ impl DiffValue {
             ColumnData::Guid(Some(u)) => DiffValue::Uuid(u.to_string().to_ascii_lowercase()),
             ColumnData::Binary(Some(b)) => DiffValue::Bytes(b.to_vec()),
             ColumnData::Numeric(Some(num)) => {
-                DiffValue::Decimal(Self::normalize_decimal_str(&num.to_string()))
+                // Avoid tiberius 0.12's `Numeric::to_string()` bug that formats negative
+                // decimals with a minus sign on the fractional part (e.g. "-12.-75").
+                let raw = num.value();
+                let scale = num.scale() as u32;
+                let s = if scale == 0 {
+                    raw.to_string()
+                } else {
+                    let divisor = 10_i128.pow(scale);
+                    let neg = raw < 0;
+                    let abs = raw.unsigned_abs();
+                    let whole = abs / (divisor as u128);
+                    let frac = abs % (divisor as u128);
+                    if neg {
+                        format!("-{}.{:0width$}", whole, frac, width = scale as usize)
+                    } else {
+                        format!("{}.{:0width$}", whole, frac, width = scale as usize)
+                    }
+                };
+                DiffValue::Decimal(Self::normalize_decimal_str(&s))
             }
             ColumnData::Xml(Some(xml)) => DiffValue::Str(xml.as_ref().to_string()),
             ColumnData::Date(Some(d)) => {
@@ -416,12 +434,13 @@ pub fn run_tsql_lite_session_batch_detailed(
     session_id: tsql_lite_core::SessionId,
     sql: &str,
 ) -> Result<Vec<Vec<DiffValue>>, BatchError> {
-    let res: Option<QueryResult> = engine
-        .execute_session_batch_sql(session_id, sql)
-        .map_err(|e| BatchError {
-            code: Some(e.number()),
-            message: e.to_string(),
-        })?;
+    let res: Option<QueryResult> =
+        engine
+            .execute_session_batch_sql(session_id, sql)
+            .map_err(|e| BatchError {
+                code: Some(e.number()),
+                message: e.to_string(),
+            })?;
     Ok(res
         .map(|qr| {
             qr.rows

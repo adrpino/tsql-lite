@@ -10,20 +10,16 @@ use super::window::parse_window_over;
 
 pub fn parse_primary(parser: &mut Parser) -> ParseResult<Expr> {
     match parser.peek() {
-        Some(Token::Number {
-            value: n,
-            is_float,
-            raw,
-        }) => {
-            let n = *n;
+        Some(Token::Number { is_float, raw, .. }) => {
             let is_float = *is_float;
             let raw = raw.clone();
             let _ = parser.next();
-            if !is_float && n.fract() == 0.0 {
-                Ok(Expr::Integer(n as i64))
-            } else {
-                Ok(Expr::Float(raw))
+            if !is_float {
+                if let Ok(iv) = raw.parse::<i64>() {
+                    return Ok(Expr::Integer(iv));
+                }
             }
+            Ok(Expr::Float(raw))
         }
         Some(Token::String(s)) => {
             let s = s.clone();

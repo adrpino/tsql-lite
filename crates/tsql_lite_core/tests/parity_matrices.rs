@@ -2244,3 +2244,282 @@ fn matrix_cast_convert_tier1_tier2_parity() {
         );
     }
 }
+
+// ============================================================================
+// Matrix 9: CREATE PROCEDURE Compile-Time Computed-Column Validation (Msg 271/213)
+//           & OBJECT_ID(name, type) Strict Type Discrimination
+// ============================================================================
+
+#[test]
+fn matrix_proc_computed_column_validation_and_object_id_type() {
+    let engine = Engine::new();
+
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.CompItems (
+             Id INT PRIMARY KEY,
+             BaseVal INT NOT NULL,
+             DerivedKey AS (BaseVal * 2) PERSISTED NOT NULL
+         );",
+    )
+    .unwrap();
+    exec_batch(
+        &engine,
+        "CREATE VIEW dbo.VwCompItems AS SELECT Id, DerivedKey FROM dbo.CompItems;",
+    )
+    .unwrap();
+    exec_batch(
+        &engine,
+        "CREATE FUNCTION dbo.FnScalarSb(@x INT)
+         RETURNS INT WITH SCHEMABINDING
+         AS BEGIN RETURN @x * 2; END;",
+    )
+    .unwrap();
+    exec_batch(
+        &engine,
+        "CREATE FUNCTION dbo.FnInlineSb(@id INT)
+         RETURNS TABLE WITH SCHEMABINDING
+         AS RETURN (SELECT Id, BaseVal FROM dbo.CompItems WHERE Id = @id);",
+    )
+    .unwrap();
+    exec_batch(
+        &engine,
+        "CREATE FUNCTION dbo.FnInlineCte(@id INT)
+         RETURNS TABLE
+         AS RETURN (
+             WITH Scoped AS (SELECT Id FROM dbo.CompItems WHERE Id = @id)
+             SELECT Id FROM Scoped
+         );",
+    )
+    .unwrap();
+    exec_batch(
+        &engine,
+        "CREATE FUNCTION dbo.FnMultiTvf(@id INT)
+         RETURNS @out TABLE (Id INT)
+         AS BEGIN
+             INSERT INTO @out SELECT Id FROM dbo.CompItems WHERE Id = @id;
+             RETURN;
+         END;",
+    )
+    .unwrap();
+    exec_batch(
+        &engine,
+        "CREATE PROCEDURE dbo.usp_ValidRead AS
+         BEGIN
+             SELECT Id, DerivedKey FROM dbo.CompItems WHERE DerivedKey > 0;
+             INSERT INTO dbo.CompItems (Id, BaseVal) VALUES (1, 10);
+             INSERT INTO dbo.CompItems VALUES (2, 20);
+         END;",
+    )
+    .unwrap();
+    exec_batch(
+        &engine,
+        "CREATE TRIGGER dbo.trg_CompItems ON dbo.CompItems AFTER INSERT AS
+         BEGIN SET NOCOUNT ON; END;",
+    )
+    .unwrap();
+    exec_batch(&engine, "CREATE SEQUENCE dbo.SeqComp AS INT START WITH 1;").unwrap();
+    exec_batch(&engine, "CREATE SYNONYM dbo.SynComp FOR dbo.CompItems;").unwrap();
+
+    // 1. OBJECT_ID(name, type) strict type discrimination matrix
+    let qr = exec_batch(
+        &engine,
+        "SELECT
+             CASE WHEN OBJECT_ID('dbo.CompItems', 'U') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.CompItems', 'V') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.VwCompItems', 'V') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.VwCompItems', 'U') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.usp_ValidRead', 'P') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.usp_ValidRead', 'FN') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.FnScalarSb', 'FN') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.FnScalarSb', 'IF') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.FnScalarSb', 'TF') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.FnInlineSb', 'FN') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.FnInlineSb', 'IF') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.FnInlineSb', 'TF') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.FnInlineCte', 'IF') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.FnInlineCte', 'FN') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.FnMultiTvf', 'TF') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.FnMultiTvf', 'FN') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.FnMultiTvf', 'IF') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.trg_CompItems', 'TR') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.trg_CompItems', 'P') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.SeqComp', 'SO') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.SynComp', 'SN') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.FnInlineSb') IS NOT NULL THEN 1 ELSE 0 END,
+             CASE WHEN OBJECT_ID('dbo.FnInlineSb', 'if ') IS NOT NULL THEN 1 ELSE 0 END;",
+    )
+    .unwrap()
+    .unwrap();
+
+    let expected_flags: Vec<i64> = vec![
+        1, 0, // table U / V
+        1, 0, // view V / U
+        1, 0, // proc P / FN
+        1, 0, 0, // scalar FN / IF / TF
+        0, 1, 0, // inline TVF FN / IF / TF
+        1, 0, // inline CTE TVF IF / FN
+        1, 0, 0, // multi-stmt TVF TF / FN / IF
+        1, 0, // trigger TR / P
+        1, // sequence SO
+        1, // synonym SN
+        1, // omitted type matches
+        1, // lowercase + trailing space matches
+    ];
+    let actual_flags: Vec<i64> = qr.rows[0]
+        .iter()
+        .map(|v| v.to_integer_i64().unwrap())
+        .collect();
+    assert_eq!(actual_flags, expected_flags);
+
+    // 2. sys.objects accurately reports FN / IF / TF
+    let qr = exec_batch(
+        &engine,
+        "SELECT name, RTRIM(type) FROM sys.objects
+         WHERE name IN ('FnScalarSb', 'FnInlineSb', 'FnInlineCte', 'FnMultiTvf')
+         ORDER BY name;",
+    )
+    .unwrap()
+    .unwrap();
+    let sys_types: Vec<(String, String)> = qr
+        .rows
+        .iter()
+        .map(|r| (r[0].to_string_value(), r[1].to_string_value()))
+        .collect();
+    assert_eq!(
+        sys_types,
+        vec![
+            ("FnInlineCte".to_string(), "IF".to_string()),
+            ("FnInlineSb".to_string(), "IF".to_string()),
+            ("FnMultiTvf".to_string(), "TF".to_string()),
+            ("FnScalarSb".to_string(), "FN".to_string()),
+        ]
+    );
+
+    // 3. Wrong OBJECT_ID type ('FN' for inline TVF) skips DROP FUNCTION, keeping SCHEMABINDING lock active
+    exec_batch(
+        &engine,
+        "IF OBJECT_ID('dbo.FnInlineSb', 'FN') IS NOT NULL
+             DROP FUNCTION dbo.FnInlineSb;",
+    )
+    .unwrap();
+    assert!(
+        exec_batch(&engine, "DROP TABLE dbo.CompItems;").is_err(),
+        "DROP TABLE must still fail while schema-bound inline TVF dbo.FnInlineSb exists"
+    );
+
+    // 4. CREATE PROCEDURE compile-time computed-column validation (Msg 271 & Msg 213)
+    for (label, sql) in [
+        (
+            "static_insert_computed",
+            "CREATE PROCEDURE dbo.usp_Bad1 AS BEGIN
+                 INSERT INTO dbo.CompItems (Id, BaseVal, DerivedKey) VALUES (1, 2, 4);
+             END;",
+        ),
+        (
+            "static_update_computed_direct",
+            "CREATE PROCEDURE dbo.usp_Bad2 AS BEGIN
+                 UPDATE dbo.CompItems SET DerivedKey = 4 WHERE Id = 1;
+             END;",
+        ),
+        (
+            "static_update_computed_aliased",
+            "CREATE PROCEDURE dbo.usp_Bad3 AS BEGIN
+                 UPDATE c SET c.DerivedKey = 4 FROM dbo.CompItems c WHERE c.Id = 1;
+             END;",
+        ),
+        (
+            "nested_if_try_computed",
+            "CREATE PROCEDURE dbo.usp_Bad4 AS BEGIN
+                 BEGIN TRY
+                     IF 1 = 0
+                         INSERT INTO dbo.CompItems (Id, BaseVal, DerivedKey) VALUES (1, 2, 4);
+                 END TRY
+                 BEGIN CATCH
+                 END CATCH;
+             END;",
+        ),
+        (
+            "cte_insert_computed",
+            "CREATE PROCEDURE dbo.usp_Bad5 AS BEGIN
+                 WITH Src AS (SELECT 1 AS Id, 2 AS BaseVal, 4 AS DerivedKey)
+                 INSERT INTO dbo.CompItems (Id, BaseVal, DerivedKey) SELECT Id, BaseVal, DerivedKey FROM Src;
+             END;",
+        ),
+        (
+            "merge_update_computed",
+            "CREATE PROCEDURE dbo.usp_Bad6 AS BEGIN
+                 MERGE INTO dbo.CompItems AS tgt
+                 USING (SELECT 1 AS Id, 2 AS BaseVal) AS src ON tgt.Id = src.Id
+                 WHEN MATCHED THEN UPDATE SET tgt.DerivedKey = 4;
+             END;",
+        ),
+        (
+            "merge_insert_computed",
+            "CREATE PROCEDURE dbo.usp_Bad7 AS BEGIN
+                 MERGE INTO dbo.CompItems AS tgt
+                 USING (SELECT 1 AS Id, 2 AS BaseVal) AS src ON tgt.Id = src.Id
+                 WHEN NOT MATCHED THEN INSERT (Id, BaseVal, DerivedKey) VALUES (src.Id, src.BaseVal, 4);
+             END;",
+        ),
+    ] {
+        let stmts = parse_batch(sql).unwrap();
+        let err = engine
+            .execute_batch(stmts)
+            .expect_err(&format!("expected Msg 271 failure for {label}"));
+        assert_eq!(
+            err.number(),
+            271,
+            "{label}: expected error 271, got {}: {err}",
+            err.number()
+        );
+        assert!(
+            err.to_string()
+                .contains("cannot be modified because it is either a computed column"),
+            "{label}: unexpected message: {err}"
+        );
+    }
+
+    // Positional INSERT supplying value for computed column fails with Msg 213
+    let stmts = parse_batch(
+        "CREATE PROCEDURE dbo.usp_BadPositional AS BEGIN
+             INSERT INTO dbo.CompItems VALUES (1, 2, 4);
+         END;",
+    )
+    .unwrap();
+    let err = engine
+        .execute_batch(stmts)
+        .expect_err("expected Msg 213 failure for positional insert supplying computed column");
+    assert_eq!(
+        err.number(),
+        213,
+        "expected error 213, got {}: {err}",
+        err.number()
+    );
+
+    // 5. Valid dynamic SQL, deferred table, and temp table / table var procedures MUST succeed
+    for valid_sql in [
+        "CREATE PROCEDURE dbo.usp_DynSql AS BEGIN
+             EXEC('INSERT INTO dbo.CompItems (Id, BaseVal, DerivedKey) VALUES (1, 2, 4)');
+             EXEC sp_executesql N'UPDATE dbo.CompItems SET DerivedKey = 4 WHERE Id = 1';
+         END;",
+        "CREATE PROCEDURE dbo.usp_DeferredTable AS BEGIN
+             INSERT INTO dbo.NotYetCreated (Id, DerivedKey) VALUES (1, 4);
+         END;",
+        "CREATE PROCEDURE dbo.usp_TempTable AS BEGIN
+             CREATE TABLE #Local (Id INT, DerivedKey INT);
+             INSERT INTO #Local (Id, DerivedKey) VALUES (1, 4);
+         END;",
+    ] {
+        exec_batch(&engine, valid_sql).unwrap();
+    }
+
+    // 6. Dropping the inline TVF using the right OBJECT_ID type ('IF') unlocks DROP TABLE
+    exec_batch(
+        &engine,
+        "IF OBJECT_ID('dbo.FnInlineSb', 'IF') IS NOT NULL
+             DROP FUNCTION dbo.FnInlineSb;
+         DROP TABLE dbo.CompItems;",
+    )
+    .unwrap();
+}

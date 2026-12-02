@@ -33,22 +33,8 @@ impl VirtualTable for SysRoutines {
                 continue;
             }
             let schema_id = catalog.get_schema_id(&r.schema).unwrap_or(1);
-            let (ty, desc) = match &r.kind {
-                crate::catalog::RoutineKind::Procedure { .. } => {
-                    ("P ".to_string(), "SQL_STORED_PROCEDURE".to_string())
-                }
-                crate::catalog::RoutineKind::Function { body, .. }
-                    if matches!(body.as_ref(), crate::ast::FunctionBody::InlineTable(_)) =>
-                {
-                    (
-                        "IF".to_string(),
-                        "SQL_INLINE_TABLE_VALUED_FUNCTION".to_string(),
-                    )
-                }
-                crate::catalog::RoutineKind::Function { .. } => {
-                    ("FN".to_string(), "SQL_SCALAR_FUNCTION".to_string())
-                }
-            };
+            let ty = r.kind.sql_type_char2().to_string();
+            let desc = r.kind.sql_type_desc().to_string();
             rows.push(StoredRow {
                 values: vec![
                     Value::Int(r.object_id),
@@ -145,17 +131,8 @@ impl VirtualTable for SysFunctions {
             })
             .map(|r| {
                 let schema_id = catalog.get_schema_id(&r.schema).unwrap_or(1);
-                let (ty, desc) = match &r.kind {
-                    crate::catalog::RoutineKind::Function { body, .. }
-                        if matches!(body.as_ref(), crate::ast::FunctionBody::InlineTable(_)) =>
-                    {
-                        (
-                            "IF".to_string(),
-                            "SQL_INLINE_TABLE_VALUED_FUNCTION".to_string(),
-                        )
-                    }
-                    _ => ("FN".to_string(), "SQL_SCALAR_FUNCTION".to_string()),
-                };
+                let ty = r.kind.sql_type_char2().to_string();
+                let desc = r.kind.sql_type_desc().to_string();
                 StoredRow {
                     values: vec![
                         Value::VarChar(r.name.clone()),

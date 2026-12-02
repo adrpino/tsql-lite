@@ -2222,6 +2222,40 @@ fn generic_parity_matrices() -> DiffSuite {
                           CAST(CAST('12345678-1234-1234-1234-1234567890AB' AS UNIQUEIDENTIFIER) AS VARBINARY(16)) AS uuid_bin;",
                 ordered: true,
             },
+            // 9. OBJECT_ID(name, type) discrimination & CREATE PROCEDURE computed-column compile-time check (Msg 271)
+            DiffStep::Query {
+                label: "object_id_type_discrimination_matrix",
+                sql: "SELECT
+                          CASE WHEN OBJECT_ID('dbo.M_Groups', 'U') IS NOT NULL THEN 1 ELSE 0 END AS tbl_u,
+                          CASE WHEN OBJECT_ID('dbo.M_Groups', 'V') IS NOT NULL THEN 1 ELSE 0 END AS tbl_v,
+                          CASE WHEN OBJECT_ID('dbo.M_FnScale', 'FN') IS NOT NULL THEN 1 ELSE 0 END AS sc_fn,
+                          CASE WHEN OBJECT_ID('dbo.M_FnScale', 'IF') IS NOT NULL THEN 1 ELSE 0 END AS sc_if,
+                          CASE WHEN OBJECT_ID('dbo.M_FnInlineCte', 'FN') IS NOT NULL THEN 1 ELSE 0 END AS in_fn,
+                          CASE WHEN OBJECT_ID('dbo.M_FnInlineCte', 'IF') IS NOT NULL THEN 1 ELSE 0 END AS in_if,
+                          CASE WHEN OBJECT_ID('dbo.M_FnMultiStmt', 'FN') IS NOT NULL THEN 1 ELSE 0 END AS ms_fn,
+                          CASE WHEN OBJECT_ID('dbo.M_FnMultiStmt', 'TF') IS NOT NULL THEN 1 ELSE 0 END AS ms_tf,
+                          CASE WHEN OBJECT_ID('dbo.M_EmitSrc', 'P') IS NOT NULL THEN 1 ELSE 0 END AS pr_p,
+                          CASE WHEN OBJECT_ID('dbo.M_EmitSrc', 'FN') IS NOT NULL THEN 1 ELSE 0 END AS pr_fn;",
+                ordered: true,
+            },
+            DiffStep::ExecOk {
+                label: "create_computed_column_table_for_proc_check",
+                sql: "CREATE TABLE dbo.M_CompTbl (Id INT, BaseVal INT, CalcVal AS (BaseVal * 2) PERSISTED);",
+            },
+            DiffStep::ExpectErrCode {
+                label: "create_proc_rejects_static_insert_computed_col_271",
+                sql: "CREATE PROCEDURE dbo.M_BadInsert AS BEGIN INSERT INTO dbo.M_CompTbl (Id, BaseVal, CalcVal) VALUES (1, 2, 4); END;",
+                expected_code: Some(271),
+            },
+            DiffStep::ExpectErrCode {
+                label: "create_proc_rejects_static_update_computed_col_271",
+                sql: "CREATE PROCEDURE dbo.M_BadUpdate AS BEGIN UPDATE t SET t.CalcVal = 4 FROM dbo.M_CompTbl t WHERE t.Id = 1; END;",
+                expected_code: Some(271),
+            },
+            DiffStep::ExecOk {
+                label: "create_proc_allows_dynamic_sql_targeting_computed_col",
+                sql: "CREATE PROCEDURE dbo.M_DynOk AS BEGIN EXEC('INSERT INTO dbo.M_CompTbl (Id, BaseVal, CalcVal) VALUES (1, 2, 4)'); END;",
+            },
         ],
     }
 }

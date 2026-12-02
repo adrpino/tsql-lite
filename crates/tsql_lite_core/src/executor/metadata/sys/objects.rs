@@ -265,22 +265,8 @@ impl VirtualTable for SysObjects {
             ) {
                 continue;
             }
-            let (ty, desc) = match &routine.kind {
-                crate::catalog::RoutineKind::Procedure { .. } => {
-                    ("P ".to_string(), "SQL_STORED_PROCEDURE".to_string())
-                }
-                crate::catalog::RoutineKind::Function { body, .. }
-                    if matches!(body.as_ref(), crate::ast::FunctionBody::InlineTable(_)) =>
-                {
-                    (
-                        "IF".to_string(),
-                        "SQL_INLINE_TABLE_VALUED_FUNCTION".to_string(),
-                    )
-                }
-                crate::catalog::RoutineKind::Function { .. } => {
-                    ("FN".to_string(), "SQL_SCALAR_FUNCTION".to_string())
-                }
-            };
+            let ty = routine.kind.sql_type_char2().to_string();
+            let desc = routine.kind.sql_type_desc().to_string();
             rows.push(StoredRow {
                 values: vec![
                     Value::Int(routine.object_id),

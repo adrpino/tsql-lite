@@ -34,28 +34,84 @@ pub enum DbError {
     },
 
     // -- Strongly-typed semantic errors --
-    SchemaNotFound { schema: String },
-    TableNotFound { schema: String, table: String },
-    ColumnNotFound { column: String },
-    ColumnNotFoundQualified { table: String, column: String },
-    TypeMismatch { expected: String, found: String },
-    IndexNotFound { table: String, index: String },
-    PrimaryKeyNotFound { table: String },
-    ConstraintNotFound { table: String, constraint: String },
-    DatabaseNotFound { database: String },
-    ObjectNotFound { object: String },
-    DuplicateColumn { column: String },
-    DuplicateTable { schema: String, table: String },
-    InvalidIdentifier { identifier: String },
-    TriggerNotFound { schema: String, trigger: String },
-    DuplicateTrigger { schema: String, trigger: String },
-    ViewNotFound { schema: String, view: String },
-    DuplicateView { schema: String, view: String },
-    TypeNotFound { schema: String, type_name: String },
-    DuplicateType { schema: String, type_name: String },
-    DuplicateSchema { schema: String },
-    CursorNotDeclared { cursor: String },
-    CursorHasNoQuery { cursor: String },
+    SchemaNotFound {
+        schema: String,
+    },
+    TableNotFound {
+        schema: String,
+        table: String,
+    },
+    ColumnNotFound {
+        column: String,
+    },
+    ColumnNotFoundQualified {
+        table: String,
+        column: String,
+    },
+    TypeMismatch {
+        expected: String,
+        found: String,
+    },
+    IndexNotFound {
+        table: String,
+        index: String,
+    },
+    PrimaryKeyNotFound {
+        table: String,
+    },
+    ConstraintNotFound {
+        table: String,
+        constraint: String,
+    },
+    DatabaseNotFound {
+        database: String,
+    },
+    ObjectNotFound {
+        object: String,
+    },
+    DuplicateColumn {
+        column: String,
+    },
+    DuplicateTable {
+        schema: String,
+        table: String,
+    },
+    InvalidIdentifier {
+        identifier: String,
+    },
+    TriggerNotFound {
+        schema: String,
+        trigger: String,
+    },
+    DuplicateTrigger {
+        schema: String,
+        trigger: String,
+    },
+    ViewNotFound {
+        schema: String,
+        view: String,
+    },
+    DuplicateView {
+        schema: String,
+        view: String,
+    },
+    TypeNotFound {
+        schema: String,
+        type_name: String,
+    },
+    DuplicateType {
+        schema: String,
+        type_name: String,
+    },
+    DuplicateSchema {
+        schema: String,
+    },
+    CursorNotDeclared {
+        cursor: String,
+    },
+    CursorHasNoQuery {
+        cursor: String,
+    },
     DivideByZero,
     ConversionFailed {
         from_type: String,
@@ -272,6 +328,14 @@ impl DbError {
                     3952
                 } else if lower.contains("because the database is read-only") {
                     3906
+                } else if lower
+                    .contains("cannot be modified because it is either a computed column")
+                {
+                    271
+                } else if lower.contains(
+                    "column name or number of supplied values does not match table definition",
+                ) {
+                    213
                 } else if lower.contains("because it is currently in use") {
                     3702
                 } else {

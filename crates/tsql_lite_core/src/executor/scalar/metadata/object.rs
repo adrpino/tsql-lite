@@ -203,7 +203,7 @@ pub(crate) fn eval_object_id(
         if ty.is_null() {
             None
         } else {
-            Some(ty.to_string_value().to_ascii_uppercase())
+            Some(ty.to_string_value().trim().to_ascii_uppercase())
         }
     } else {
         None
@@ -218,19 +218,24 @@ pub(crate) fn eval_object_id(
     }
 
     if name.starts_with('#') {
-        if let Some(physical) = ctx.resolve_table_name(name) {
-            if let Some(id) = catalog.object_id("dbo", &physical) {
-                return Ok(Value::Int(id));
+        if object_type.is_none() || object_type.as_deref() == Some("U") {
+            if let Some(physical) = ctx.resolve_table_name(name) {
+                if let Some(id) = catalog.object_id_of_type("dbo", &physical, Some("U")) {
+                    return Ok(Value::Int(id));
+                }
             }
         }
+        return Ok(Value::Null);
     }
 
-    if let Some(id) = catalog.object_id(schema, name) {
+    if let Some(id) = catalog.object_id_of_type(schema, name, object_type.as_deref()) {
         return Ok(Value::Int(id));
     }
 
     // Check system procedures
-    if crate::executor::script::procedural::system_procedures::is_system_procedure(name) {
+    if (object_type.is_none() || matches!(object_type.as_deref(), Some("P" | "X")))
+        && crate::executor::script::procedural::system_procedures::is_system_procedure(name)
+    {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         use std::hash::{Hash, Hasher};
         "sys".hash(&mut hasher);
@@ -239,8 +244,8 @@ pub(crate) fn eval_object_id(
     }
 
     // Check virtual tables (system views)
-    if let Some((_table, _)) =
-        crate::executor::metadata::resolve_virtual_table(schema, name, catalog, ctx)
+    if (object_type.is_none() || matches!(object_type.as_deref(), Some("V" | "S" | "U")))
+        && crate::executor::metadata::resolve_virtual_table(schema, name, catalog, ctx).is_some()
     {
         // Assign a stable but fake ID for system objects if needed, or use a hashing scheme.
         // For now, let's use a simple deterministic hash of the name for virtual tables.

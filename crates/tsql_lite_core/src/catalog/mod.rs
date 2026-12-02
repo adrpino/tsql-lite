@@ -198,6 +198,38 @@ pub enum RoutineKind {
     },
 }
 
+impl RoutineKind {
+    /// Returns the trimmed SQL Server `sys.objects.type` code (`"P"`, `"FN"`, `"IF"`, `"TF"`).
+    pub fn sql_type_code(&self) -> &'static str {
+        match self {
+            RoutineKind::Procedure { .. } => "P",
+            RoutineKind::Function { body, .. } => match body.as_ref() {
+                FunctionBody::InlineTable(_) | FunctionBody::InlineTableWithCte(_) => "IF",
+                FunctionBody::MultiStatementTable { .. } => "TF",
+                FunctionBody::Scalar(_) | FunctionBody::ScalarReturn(_) => "FN",
+            },
+        }
+    }
+
+    /// Returns the CHAR(2)-padded `sys.objects.type` value (`"P "`, `"FN"`, `"IF"`, `"TF"`).
+    pub fn sql_type_char2(&self) -> &'static str {
+        match self.sql_type_code() {
+            "P" => "P ",
+            other => other,
+        }
+    }
+
+    /// Returns the `sys.objects.type_desc` string for this routine.
+    pub fn sql_type_desc(&self) -> &'static str {
+        match self.sql_type_code() {
+            "P" => "SQL_STORED_PROCEDURE",
+            "IF" => "SQL_INLINE_TABLE_VALUED_FUNCTION",
+            "TF" => "SQL_TABLE_VALUED_FUNCTION",
+            _ => "SQL_SCALAR_FUNCTION",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "checkpoint", derive(Serialize, Deserialize))]
 pub struct RoutineDef {
@@ -537,6 +569,16 @@ pub trait SequenceRegistry {
 
 pub trait ObjectResolver {
     fn object_id(&self, schema: &str, name: &str) -> Option<i32>;
+
+    fn object_id_of_type(
+        &self,
+        schema: &str,
+        name: &str,
+        object_type: Option<&str>,
+    ) -> Option<i32> {
+        let _ = object_type;
+        self.object_id(schema, name)
+    }
 }
 
 /// Aggregate convenience trait that composes 9 focused sub-traits: [`IdAllocator`],
@@ -889,9 +931,15 @@ pub struct CatalogImpl {
     next_column_id: Arc<AtomicU32>,
     #[cfg_attr(feature = "checkpoint", serde(with = "atomic_u32_serde"))]
     next_index_id: Arc<AtomicU32>,
-    #[cfg_attr(feature = "checkpoint", serde(default = "default_next_object_id", with = "atomic_i32_serde"))]
+    #[cfg_attr(
+        feature = "checkpoint",
+        serde(default = "default_next_object_id", with = "atomic_i32_serde")
+    )]
     next_object_id: Arc<AtomicI32>,
-    #[cfg_attr(feature = "checkpoint", serde(default = "default_next_rowversion", with = "atomic_u64_serde"))]
+    #[cfg_attr(
+        feature = "checkpoint",
+        serde(default = "default_next_rowversion", with = "atomic_u64_serde")
+    )]
     next_rowversion: Arc<AtomicU64>,
 
     #[cfg_attr(feature = "checkpoint", serde(skip))]
@@ -1525,20 +1573,19 @@ impl Catalog for CatalogImpl {
         db_name: &str,
         opt: &crate::ast::DatabaseOptionChange,
     ) -> Result<(), DbError> {
-        let apply_opt = |db: &mut UserDatabaseDef, opt: &crate::ast::DatabaseOptionChange| {
-            match opt {
-                crate::ast::DatabaseOptionChange::UserAccess(v) => db.user_access = *v,
-                crate::ast::DatabaseOptionChange::ReadOnly(v) => db.is_read_only = *v,
-                crate::ast::DatabaseOptionChange::ReadCommittedSnapshot(v) => {
-                    db.read_committed_snapshot = *v
-                }
-                crate::ast::DatabaseOptionChange::AllowSnapshotIsolation(v) => {
-                    db.allow_snapshot_isolation = *v
-                }
-                crate::ast::DatabaseOptionChange::RecoveryModel(m) => db.recovery_model = m.clone(),
-                crate::ast::DatabaseOptionChange::CompatibilityLevel(lvl) => {
-                    db.compatibility_level = *lvl
-                }
+        let apply_opt = |db: &mut UserDatabaseDef, opt: &crate::ast::DatabaseOptionChange| match opt
+        {
+            crate::ast::DatabaseOptionChange::UserAccess(v) => db.user_access = *v,
+            crate::ast::DatabaseOptionChange::ReadOnly(v) => db.is_read_only = *v,
+            crate::ast::DatabaseOptionChange::ReadCommittedSnapshot(v) => {
+                db.read_committed_snapshot = *v
+            }
+            crate::ast::DatabaseOptionChange::AllowSnapshotIsolation(v) => {
+                db.allow_snapshot_isolation = *v
+            }
+            crate::ast::DatabaseOptionChange::RecoveryModel(m) => db.recovery_model = m.clone(),
+            crate::ast::DatabaseOptionChange::CompatibilityLevel(lvl) => {
+                db.compatibility_level = *lvl
             }
         };
         if self
@@ -1726,9 +1773,7 @@ impl Catalog for CatalogImpl {
             fn walk(v: &mut serde_json::Value, src_p: &str, tgt_p: &str) {
                 match v {
                     serde_json::Value::String(s) => {
-                        if s.len() >= src_p.len()
-                            && s[..src_p.len()].eq_ignore_ascii_case(src_p)
-                        {
+                        if s.len() >= src_p.len() && s[..src_p.len()].eq_ignore_ascii_case(src_p) {
                             *s = format!("{}{}", tgt_p, &s[src_p.len()..]);
                         }
                     }

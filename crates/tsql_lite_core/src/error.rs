@@ -328,6 +328,8 @@ impl DbError {
                     3952
                 } else if lower.contains("because the database is read-only") {
                     3906
+                } else if lower.contains("procedure expects parameter") {
+                    214
                 } else if lower
                     .contains("cannot be modified because it is either a computed column")
                 {

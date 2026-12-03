@@ -1,4 +1,7 @@
-use super::datetime::{parse_date_string, round_smalldatetime};
+use super::datetime::{
+    format_datetimeoffset_parts, parse_date_string, parse_datetimeoffset_string,
+    round_datetime_to_scale, round_smalldatetime,
+};
 use super::numeric::{parse_decimal_string, parse_money_string};
 use super::xml::canonicalize_xml_fragment;
 use crate::error::DbError;
@@ -7,7 +10,13 @@ use crate::executor::value_ops::formatting::parse_datetime_string;
 use crate::types::{parse_vector_literal, DataType, Value};
 use uuid::Uuid;
 
-pub(crate) fn coerce_string(v: &str, ty: &DataType, dateformat: &str) -> Result<Value, DbError> {
+pub(crate) fn coerce_string_with_options(
+    v: &str,
+    is_unicode: bool,
+    ty: &DataType,
+    dateformat: &str,
+    target_temporal_scale: Option<u8>,
+) -> Result<Value, DbError> {
     match ty {
         DataType::Bit => {
             let t = v.trim();
@@ -99,7 +108,9 @@ pub(crate) fn coerce_string(v: &str, ty: &DataType, dateformat: &str) -> Result<
         }
         DataType::NVarChar { .. } => Ok(Value::NVarChar(v.to_string())),
         DataType::Binary { len } => {
-            let bytes = if v.starts_with("0x") || v.starts_with("0X") {
+            let bytes = if is_unicode {
+                v.encode_utf16().flat_map(u16::to_le_bytes).collect()
+            } else if v.starts_with("0x") || v.starts_with("0X") {
                 parse_hex_string(&v[2..])?
             } else {
                 v.as_bytes().to_vec()
@@ -108,7 +119,9 @@ pub(crate) fn coerce_string(v: &str, ty: &DataType, dateformat: &str) -> Result<
             Ok(Value::Binary(padded))
         }
         DataType::VarBinary { max_len } => {
-            let mut bytes = if v.starts_with("0x") || v.starts_with("0X") {
+            let mut bytes = if is_unicode {
+                v.encode_utf16().flat_map(u16::to_le_bytes).collect()
+            } else if v.starts_with("0x") || v.starts_with("0X") {
                 parse_hex_string(&v[2..])?
             } else {
                 v.as_bytes().to_vec()
@@ -160,19 +173,27 @@ pub(crate) fn coerce_string(v: &str, ty: &DataType, dateformat: &str) -> Result<
                 Err(_) => Err(DbError::Execution(format!("invalid time: {}", v))),
             }
         }
-        DataType::DateTime
-        | DataType::DateTime2
-        | DataType::SmallDateTime
-        | DataType::DateTimeOffset => {
+        DataType::DateTime | DataType::DateTime2 | DataType::SmallDateTime => {
             let parsed = parse_datetime_string(v, dateformat);
             match parsed {
                 Ok(dt) => Ok(match ty {
-                    DataType::DateTimeOffset => Value::DateTimeOffset(v.to_string()),
                     DataType::SmallDateTime => Value::SmallDateTime(round_smalldatetime(dt)),
+                    DataType::DateTime2 => Value::DateTime2(match target_temporal_scale {
+                        Some(s) => round_datetime_to_scale(dt, s),
+                        None => dt,
+                    }),
                     _ => Value::DateTime(dt),
                 }),
                 Err(_) => Err(DbError::Execution(format!("invalid datetime: {}", v))),
             }
+        }
+        DataType::DateTimeOffset => {
+            let (dt, offset_mins) = parse_datetimeoffset_string(v, dateformat)?;
+            Ok(Value::DateTimeOffset(format_datetimeoffset_parts(
+                dt,
+                offset_mins,
+                target_temporal_scale,
+            )))
         }
         DataType::UniqueIdentifier => {
             let uuid = Uuid::parse_str(v)

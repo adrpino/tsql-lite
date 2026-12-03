@@ -1,8 +1,94 @@
+use super::datetime::round_smalldatetime;
+use super::format_string_for_char_target;
 use super::xml::xml_conversion_not_allowed;
 use crate::error::DbError;
-use crate::executor::value_helpers::rescale_raw;
+use crate::executor::value_helpers::{pad_binary_right, rescale_raw};
 use crate::types::{DataType, Value};
 use std::fmt::Debug;
+
+/// Converts fractional days since `1900-01-01 00:00:00` to `DATETIME` or `SMALLDATETIME`.
+pub(crate) fn fractional_days_to_datetime(days: f64, is_smalldatetime: bool) -> Result<Value, DbError> {
+    if !days.is_finite() {
+        return Err(DbError::Custom {
+            class: 16,
+            number: 8115,
+            message: "Arithmetic overflow error converting expression to data type datetime.".into(),
+        });
+    }
+    let epoch = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap();
+    if is_smalldatetime {
+        let total_mins = (days * 1440.0).round();
+        if !(0.0..=(65_535.0 * 1440.0 + 1439.0)).contains(&total_mins) {
+            return Err(DbError::Custom {
+                class: 16,
+                number: 296,
+                message: "The conversion of a numeric data type to a smalldatetime data type resulted in an out-of-range value.".into(),
+            });
+        }
+        let dt = epoch + chrono::Duration::minutes(total_mins as i64);
+        return Ok(Value::SmallDateTime(dt));
+    }
+    // DATETIME: 1753-01-01 (-53690) ..= 9999-12-31 23:59:59.997 (2958463 + 25919999/25920000)
+    if !(-53_690.0..2_958_464.0).contains(&days) {
+        return Err(DbError::Custom {
+            class: 16,
+            number: 8115,
+            message: "Arithmetic overflow error converting expression to data type datetime.".into(),
+        });
+    }
+    let whole_days = days.floor() as i64;
+    let frac_day = days - (whole_days as f64);
+    let mut ticks = (frac_day * 25_920_000.0).round() as i64;
+    let mut adj_days = whole_days;
+    if ticks >= 25_920_000 {
+        ticks -= 25_920_000;
+        adj_days += 1;
+    }
+    if !(-53_690..=2_958_463).contains(&adj_days) {
+        return Err(DbError::Custom {
+            class: 16,
+            number: 8115,
+            message: "Arithmetic overflow error converting expression to data type datetime.".into(),
+        });
+    }
+    let millis = (ticks * 1000 + 150) / 300;
+    let dt = epoch + chrono::Duration::days(adj_days) + chrono::Duration::milliseconds(millis);
+    Ok(Value::DateTime(dt))
+}
+
+fn encode_decimal_binary(raw: i128, precision: u8, scale: u8, ty: &DataType) -> Value {
+    let sign_byte = u8::from(raw >= 0);
+    let mag = raw.unsigned_abs();
+    let mantissa_len = if mag <= u32::MAX as u128 {
+        4usize
+    } else if mag <= u64::MAX as u128 {
+        8usize
+    } else if mag < (1u128 << 96) {
+        12usize
+    } else {
+        16usize
+    };
+    let mag_le = mag.to_le_bytes();
+    let mut bytes = Vec::with_capacity(4 + mantissa_len);
+    bytes.push(precision);
+    bytes.push(scale);
+    bytes.push(0);
+    bytes.push(sign_byte);
+    bytes.extend_from_slice(&mag_le[..mantissa_len]);
+    match ty {
+        DataType::Binary { len } => Value::Binary(pad_binary_right(&bytes, *len as usize)),
+        DataType::VarBinary { max_len } => {
+            if *max_len > 0 && *max_len != u16::MAX && bytes.len() > *max_len as usize {
+                bytes.truncate(*max_len as usize);
+            }
+            Value::VarBinary(bytes)
+        }
+        _ => unreachable!(),
+    }
+}
 
 /// Fits a fixed-width numeric big-endian byte slice into `BINARY(len)` (right-aligned,
 /// left-zero-padded or rightmost `len` bytes) or `VARBINARY(max_len)` (native width, or
@@ -26,10 +112,6 @@ pub(crate) fn fit_numeric_be_bytes(native_be: &[u8], ty: &DataType) -> Value {
         }
         _ => unreachable!("fit_numeric_be_bytes only handles Binary/VarBinary"),
     }
-}
-
-pub(crate) fn coerce_int(v: i64, ty: &DataType) -> Result<Value, DbError> {
-    coerce_int_with_width(v, 8, ty)
 }
 
 pub(crate) fn coerce_int_with_width(
@@ -86,19 +168,22 @@ pub(crate) fn coerce_int_with_width(
             }
             Ok(Value::SmallMoney(raw))
         }
-        DataType::Char { .. } | DataType::VarChar { .. } => Ok(Value::VarChar(v.to_string())),
-        DataType::NChar { .. } | DataType::NVarChar { .. } => Ok(Value::NVarChar(v.to_string())),
+        DataType::Char { .. }
+        | DataType::VarChar { .. }
+        | DataType::NChar { .. }
+        | DataType::NVarChar { .. } => {
+            format_string_for_char_target(v.to_string(), ty, false, true)
+        }
         DataType::Binary { .. } | DataType::VarBinary { .. } => {
             let full_be = v.to_be_bytes();
             let width = src_width.clamp(1, 8);
             Ok(fit_numeric_be_bytes(&full_be[8 - width..], ty))
         }
-        DataType::DateTime | DataType::DateTime2 | DataType::SmallDateTime => {
+        DataType::DateTime | DataType::SmallDateTime => {
             let epoch = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
                 .unwrap()
                 .and_hms_opt(0, 0, 0)
                 .unwrap();
-            // Validate day bounds before adding to avoid chrono::TimeDelta panics:
             // SQL Server DATETIME: 1753-01-01 (-53690) ..= 9999-12-31 (2958463)
             // SQL Server SMALLDATETIME: 1900-01-01 (0) ..= 2079-06-06 (65535)
             let (min_days, max_days, label) = match ty {
@@ -125,34 +210,20 @@ pub(crate) fn coerce_int_with_width(
             })?;
             match ty {
                 DataType::DateTime => Ok(Value::DateTime(shifted)),
-                DataType::DateTime2 => Ok(Value::DateTime2(shifted)),
-                DataType::SmallDateTime => Ok(Value::SmallDateTime(shifted)),
+                DataType::SmallDateTime => Ok(Value::SmallDateTime(round_smalldatetime(shifted))),
                 _ => unreachable!(),
             }
         }
-        DataType::Date => {
-            let epoch = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
-            if !(-693_595..=2_958_463).contains(&v) {
-                return Err(DbError::Execution(
-                    "Arithmetic overflow error converting expression to data type date.".into(),
-                ));
-            }
-            let delta = chrono::Duration::try_days(v).ok_or_else(|| {
-                DbError::Execution(
-                    "Arithmetic overflow error converting expression to data type date.".into(),
-                )
-            })?;
-            let shifted = epoch.checked_add_signed(delta).ok_or_else(|| {
-                DbError::Execution(
-                    "Arithmetic overflow error converting expression to data type date.".into(),
-                )
-            })?;
-            Ok(Value::Date(shifted))
+        DataType::Date | DataType::DateTime2 | DataType::DateTimeOffset | DataType::Time => {
+            Err(DbError::Custom {
+                class: 16,
+                number: 529,
+                message: format!(
+                    "Explicit conversion from data type int to {:?} is not allowed.",
+                    ty
+                ),
+            })
         }
-        DataType::DateTimeOffset | DataType::Time => Err(DbError::Execution(format!(
-            "cannot convert integer to {:?}",
-            ty
-        ))),
         DataType::UniqueIdentifier => Err(DbError::Execution(
             "cannot convert integer to UNIQUEIDENTIFIER".into(),
         )),
@@ -165,7 +236,12 @@ pub(crate) fn coerce_int_with_width(
     }
 }
 
-pub(crate) fn coerce_decimal(raw: i128, scale: u8, ty: &DataType) -> Result<Value, DbError> {
+pub(crate) fn coerce_decimal_with_precision(
+    raw: i128,
+    scale: u8,
+    src_precision: Option<u8>,
+    ty: &DataType,
+) -> Result<Value, DbError> {
     match ty {
         DataType::Decimal { scale: ts, .. } => {
             if *ts == scale {
@@ -252,11 +328,26 @@ pub(crate) fn coerce_decimal(raw: i128, scale: u8, ty: &DataType) -> Result<Valu
                 Ok(Value::SmallMoney(converted as i64))
             }
         }
-        DataType::Char { .. } | DataType::VarChar { .. } => {
-            Ok(Value::VarChar(crate::types::format_decimal(raw, scale)))
+        DataType::Char { .. }
+        | DataType::VarChar { .. }
+        | DataType::NChar { .. }
+        | DataType::NVarChar { .. } => {
+            format_string_for_char_target(crate::types::format_decimal(raw, scale), ty, false, true)
         }
-        DataType::NChar { .. } | DataType::NVarChar { .. } => {
-            Ok(Value::NVarChar(crate::types::format_decimal(raw, scale)))
+        DataType::Binary { .. } | DataType::VarBinary { .. } => {
+            let prec = src_precision.unwrap_or_else(|| {
+                let digits = raw.unsigned_abs().to_string().len() as u8;
+                digits.max(scale + 1).max(18)
+            });
+            Ok(encode_decimal_binary(raw, prec, scale, ty))
+        }
+        DataType::DateTime => {
+            let days = raw as f64 / 10f64.powi(scale as i32);
+            fractional_days_to_datetime(days, false)
+        }
+        DataType::SmallDateTime => {
+            let days = raw as f64 / 10f64.powi(scale as i32);
+            fractional_days_to_datetime(days, true)
         }
         DataType::SqlVariant => Ok(Value::SqlVariant(Box::new(Value::Decimal(raw, scale)))),
         DataType::Xml => Err(xml_conversion_not_allowed("decimal")),
@@ -320,15 +411,17 @@ pub(crate) fn coerce_float(bits: u64, ty: &DataType) -> Result<Value, DbError> {
             let raw = (f * 10000.0) as i64;
             Ok(Value::SmallMoney(raw))
         }
-        DataType::Char { .. } | DataType::VarChar { .. } => {
-            Ok(Value::VarChar(crate::types::format_float(f)))
-        }
-        DataType::NChar { .. } | DataType::NVarChar { .. } => {
-            Ok(Value::NVarChar(crate::types::format_float(f)))
+        DataType::Char { .. }
+        | DataType::VarChar { .. }
+        | DataType::NChar { .. }
+        | DataType::NVarChar { .. } => {
+            format_string_for_char_target(crate::types::format_float(f), ty, false, true)
         }
         DataType::Binary { .. } | DataType::VarBinary { .. } => {
             Ok(fit_numeric_be_bytes(&f.to_be_bytes(), ty))
         }
+        DataType::DateTime => fractional_days_to_datetime(f, false),
+        DataType::SmallDateTime => fractional_days_to_datetime(f, true),
         DataType::SqlVariant => Ok(Value::SqlVariant(Box::new(Value::Float(bits)))),
         DataType::Xml => Err(xml_conversion_not_allowed("float")),
         _ => Err(DbError::Execution(format!(
@@ -401,17 +494,20 @@ pub(crate) fn coerce_money_with_width(
             let converted = rescale_raw(raw, money_scale, *scale);
             Ok(Value::Decimal(converted, *scale))
         }
-        DataType::Char { .. } | DataType::VarChar { .. } => {
-            Ok(Value::VarChar(crate::types::format_money_varchar(raw)))
-        }
-        DataType::NChar { .. } | DataType::NVarChar { .. } => {
-            Ok(Value::NVarChar(crate::types::format_money_varchar(raw)))
+        DataType::Char { .. }
+        | DataType::VarChar { .. }
+        | DataType::NChar { .. }
+        | DataType::NVarChar { .. } => {
+            // SQL Server right-aligns MONEY/SMALLMONEY into fixed-width CHAR(N)/NCHAR(N).
+            format_string_for_char_target(crate::types::format_money_varchar(raw), ty, true, true)
         }
         DataType::Binary { .. } | DataType::VarBinary { .. } => {
             let full_be = (raw as i64).to_be_bytes();
             let width = src_width.clamp(4, 8);
             Ok(fit_numeric_be_bytes(&full_be[8 - width..], ty))
         }
+        DataType::DateTime => fractional_days_to_datetime(raw as f64 / 10_000.0, false),
+        DataType::SmallDateTime => fractional_days_to_datetime(raw as f64 / 10_000.0, true),
         DataType::SqlVariant => Ok(Value::SqlVariant(Box::new(Value::Money(raw)))),
         DataType::Xml => Err(xml_conversion_not_allowed("money")),
         _ => Err(DbError::Execution(format!(

@@ -3,16 +3,17 @@ use crate::parser::error::{Expected, ParseResult};
 use crate::parser::state::Parser;
 use crate::parser::token::Keyword;
 
-fn consume_optional_single_int_param(parser: &mut Parser) -> ParseResult<()> {
+fn consume_optional_single_int_param(parser: &mut Parser) -> ParseResult<Option<u8>> {
     if matches!(parser.peek(), Some(Token::LParen)) {
         let _ = parser.next();
-        match parser.next() {
-            Some(Token::Number { .. }) => {}
+        let val = match parser.next() {
+            Some(Token::Number { raw, .. }) => raw.parse::<u8>().ok(),
             _ => return parser.backtrack(Expected::Description("number")),
-        }
+        };
         parser.expect_rparen()?;
+        return Ok(val);
     }
-    Ok(())
+    Ok(None)
 }
 
 pub fn parse_data_type(parser: &mut Parser) -> ParseResult<DataType> {
@@ -229,16 +230,16 @@ pub fn parse_data_type(parser: &mut Parser) -> ParseResult<DataType> {
                 "DATETIME" => Ok(DataType::DateTime),
                 "SMALLDATETIME" => Ok(DataType::SmallDateTime),
                 "DATETIME2" => {
-                    consume_optional_single_int_param(parser)?;
-                    Ok(DataType::DateTime2)
+                    let scale = consume_optional_single_int_param(parser)?;
+                    Ok(DataType::DateTime2(scale))
                 }
                 "DATETIMEOFFSET" => {
-                    consume_optional_single_int_param(parser)?;
-                    Ok(DataType::DateTimeOffset)
+                    let scale = consume_optional_single_int_param(parser)?;
+                    Ok(DataType::DateTimeOffset(scale))
                 }
                 "TIME" => {
-                    consume_optional_single_int_param(parser)?;
-                    Ok(DataType::Time)
+                    let scale = consume_optional_single_int_param(parser)?;
+                    Ok(DataType::Time(scale))
                 }
                 "XML" => Ok(DataType::Xml),
                 "GEOGRAPHY" | "GEOMETRY" | "HIERARCHYID" => Ok(DataType::NVarChar(None)),
@@ -423,16 +424,16 @@ pub fn parse_data_type(parser: &mut Parser) -> ParseResult<DataType> {
             Keyword::DateTime => Ok(DataType::DateTime),
             Keyword::SmallDateTime => Ok(DataType::SmallDateTime),
             Keyword::DateTime2 => {
-                consume_optional_single_int_param(parser)?;
-                Ok(DataType::DateTime2)
+                let scale = consume_optional_single_int_param(parser)?;
+                Ok(DataType::DateTime2(scale))
             }
             Keyword::DateTimeOffset => {
-                consume_optional_single_int_param(parser)?;
-                Ok(DataType::DateTimeOffset)
+                let scale = consume_optional_single_int_param(parser)?;
+                Ok(DataType::DateTimeOffset(scale))
             }
             Keyword::Time => {
-                consume_optional_single_int_param(parser)?;
-                Ok(DataType::Time)
+                let scale = consume_optional_single_int_param(parser)?;
+                Ok(DataType::Time(scale))
             }
             Keyword::Xml => Ok(DataType::Xml),
             Keyword::Text => Ok(DataType::Text),

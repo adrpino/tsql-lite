@@ -58,10 +58,16 @@ pub(crate) fn rescale_raw(raw: i128, from_scale: u8, to_scale: u8) -> i128 {
 }
 
 pub(crate) fn pad_right(s: &str, len: usize) -> String {
-    if s.len() >= len {
-        s[..len].to_string()
+    let char_count = s.chars().count();
+    if char_count >= len {
+        s.chars().take(len).collect()
     } else {
-        format!("{:width$}", s, width = len)
+        let mut out = String::with_capacity(s.len() + (len - char_count));
+        out.push_str(s);
+        for _ in 0..(len - char_count) {
+            out.push(' ');
+        }
+        out
     }
 }
 

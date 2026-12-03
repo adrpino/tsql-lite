@@ -2256,6 +2256,27 @@ fn generic_parity_matrices() -> DiffSuite {
                 label: "create_proc_allows_dynamic_sql_targeting_computed_col",
                 sql: "CREATE PROCEDURE dbo.M_DynOk AS BEGIN EXEC('INSERT INTO dbo.M_CompTbl (Id, BaseVal, CalcVal) VALUES (1, 2, 4)'); END;",
             },
+            // 10. Built-in TVF NULL semantics (STRING_SPLIT & OPENJSON)
+            DiffStep::Query {
+                label: "tvf_string_split_and_openjson_null_empty_semantics",
+                sql: "SELECT
+                          (SELECT COUNT(*) FROM STRING_SPLIT(CAST(NULL AS NVARCHAR(MAX)), ',')) AS split_null,
+                          (SELECT COUNT(*) FROM STRING_SPLIT(CAST(NULL AS VARCHAR(100)), ',')) AS split_null_vc,
+                          (SELECT COUNT(*) FROM STRING_SPLIT('', ',')) AS split_empty_cnt,
+                          (SELECT COUNT(*) FROM OPENJSON(CAST(NULL AS NVARCHAR(MAX)))) AS oj_null,
+                          (SELECT COUNT(*) FROM OPENJSON(CAST(NULL AS NVARCHAR(MAX))) WITH (Id INT '$.id')) AS oj_with_null;",
+                ordered: true,
+            },
+            DiffStep::ExpectErrCode {
+                label: "string_split_null_separator_errors_214",
+                sql: "SELECT [value] FROM STRING_SPLIT('a,b', CAST(NULL AS NVARCHAR(1)));",
+                expected_code: Some(214),
+            },
+            DiffStep::ExpectErrCode {
+                label: "string_split_null_input_and_null_separator_errors_214",
+                sql: "SELECT [value] FROM STRING_SPLIT(CAST(NULL AS NVARCHAR(MAX)), CAST(NULL AS NVARCHAR(1)));",
+                expected_code: Some(214),
+            },
         ],
     }
 }

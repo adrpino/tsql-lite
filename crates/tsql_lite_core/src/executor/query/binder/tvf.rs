@@ -91,8 +91,22 @@ pub(super) fn bind_builtin_tvf(
     let string_val = eval_expr(&string_expr, &[], ctx, catalog, storage, clock)?;
     let separator_val = eval_expr(&separator_expr, &[], ctx, catalog, storage, clock)?;
 
-    let string_str = match &string_val {
+    // SQL Server validates the separator first (Msg 214 if NULL or non-string),
+    // even when the input string is NULL.
+    let separator_str = match &separator_val {
         Value::VarChar(s) | Value::NVarChar(s) | Value::Char(s) | Value::NChar(s) => s.clone(),
+        _ => {
+            return Err(DbError::Execution(
+                "Procedure expects parameter 'separator' of type 'nchar(1)/nvarchar(1)'.".into(),
+            ))
+        }
+    };
+
+    let string_opt = match &string_val {
+        Value::Null => None,
+        Value::VarChar(s) | Value::NVarChar(s) | Value::Char(s) | Value::NChar(s) => {
+            Some(s.clone())
+        }
         _ => {
             return Err(DbError::Execution(
                 "STRING_SPLIT first argument must be a string".into(),
@@ -100,16 +114,10 @@ pub(super) fn bind_builtin_tvf(
         }
     };
 
-    let separator_str = match &separator_val {
-        Value::VarChar(s) | Value::NVarChar(s) | Value::Char(s) | Value::NChar(s) => s.clone(),
-        _ => {
-            return Err(DbError::Execution(
-                "STRING_SPLIT second argument must be a string".into(),
-            ))
-        }
+    let split_parts: Vec<&str> = match &string_opt {
+        Some(s) => s.split(&separator_str).collect(),
+        None => Vec::new(),
     };
-
-    let split_parts: Vec<&str> = string_str.split(&separator_str).collect();
 
     let mut columns = vec![ColumnDef {
         id: 1,
@@ -638,8 +646,29 @@ fn bind_openjson(
     let json_expr = parse_expr_subquery_aware(&parts[0])?;
     let json_val = eval_expr(&json_expr, &[], ctx, catalog, storage, clock)?;
 
-    let json_str = match &json_val {
-        Value::VarChar(s) | Value::NVarChar(s) | Value::Char(s) | Value::NChar(s) => s.clone(),
+    let target_opt: Option<serde_json::Value> = match &json_val {
+        Value::Null => None,
+        Value::VarChar(s) | Value::NVarChar(s) | Value::Char(s) | Value::NChar(s) => {
+            let parsed: serde_json::Value = serde_json::from_str(s)
+                .map_err(|e| DbError::Execution(format!("OPENJSON: invalid JSON: {}", e)))?;
+            if parts.len() == 2 {
+                let path_expr = parse_expr_subquery_aware(&parts[1])?;
+                let path_val = eval_expr(&path_expr, &[], ctx, catalog, storage, clock)?;
+                match &path_val {
+                    Value::Null => None,
+                    Value::VarChar(p) | Value::NVarChar(p) | Value::Char(p) | Value::NChar(p) => {
+                        Some(navigate_json_path(&parsed, p)?)
+                    }
+                    _ => {
+                        return Err(DbError::Execution(
+                            "OPENJSON second argument (path) must be a string".into(),
+                        ))
+                    }
+                }
+            } else {
+                Some(parsed)
+            }
+        }
         _ => {
             return Err(DbError::Execution(
                 "OPENJSON first argument must be a string".into(),
@@ -647,31 +676,11 @@ fn bind_openjson(
         }
     };
 
-    let parsed: serde_json::Value = serde_json::from_str(&json_str)
-        .map_err(|e| DbError::Execution(format!("OPENJSON: invalid JSON: {}", e)))?;
-
-    // If a path argument is provided, navigate to that path
-    let target = if parts.len() == 2 {
-        let path_expr = parse_expr_subquery_aware(&parts[1])?;
-        let path_val = eval_expr(&path_expr, &[], ctx, catalog, storage, clock)?;
-        let path_str = match &path_val {
-            Value::VarChar(s) | Value::NVarChar(s) | Value::Char(s) | Value::NChar(s) => s.clone(),
-            _ => {
-                return Err(DbError::Execution(
-                    "OPENJSON second argument (path) must be a string".into(),
-                ))
-            }
-        };
-        navigate_json_path(&parsed, &path_str)?
-    } else {
-        parsed
-    };
-
     if let Some(schema_sql) = with_schema_sql {
         let schema_cols = parse_openjson_with_schema(&schema_sql)?;
-        let items: Vec<&serde_json::Value> = match &target {
-            serde_json::Value::Array(arr) => arr.iter().collect(),
-            serde_json::Value::Object(_) => vec![&target],
+        let items: Vec<&serde_json::Value> = match &target_opt {
+            Some(serde_json::Value::Array(arr)) => arr.iter().collect(),
+            Some(obj @ serde_json::Value::Object(_)) => vec![obj],
             _ => Vec::new(),
         };
         let mut rows = Vec::with_capacity(items.len());
@@ -746,7 +755,10 @@ fn bind_openjson(
         }));
     }
 
-    let rows = openjson_to_rows(&target);
+    let rows = match &target_opt {
+        Some(target) => openjson_to_rows(target),
+        None => Vec::new(),
+    };
 
     let columns = vec![
         ColumnDef {

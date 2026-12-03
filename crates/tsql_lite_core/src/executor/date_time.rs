@@ -1,5 +1,5 @@
 use crate::error::DbError;
-use chrono::{Datelike, NaiveDate, NaiveDateTime};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 
 /// Typed enum for date parts, replacing string-based dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,9 +61,26 @@ pub(crate) fn parse_datetime_parts(
 ) -> Result<(i32, i32, i32, i32, i32, i32), DbError> {
     let s = s.trim();
     let (date_part, time_part) = split_date_time(s);
-    let (y, m, d) = parse_date_part(date_part, dateformat)?;
-    let (h, mi, sec) = parse_time_part(time_part)?;
-    Ok((y, m, d, h, mi, sec))
+    if let Ok((y, m, d)) = parse_date_part(date_part, dateformat) {
+        if let Ok((h, mi, sec)) = parse_time_part(time_part) {
+            return Ok((y, m, d, h, mi, sec));
+        }
+    }
+    // Fallback for SQL Server month-name / style-0 strings (e.g. "Jun  2 2026 12:00AM", "Dec 15 2025  2:30PM")
+    if let Ok(dt) = crate::executor::value_ops::formatting::parse_datetime_string(s, dateformat) {
+        return Ok((
+            dt.year(),
+            dt.month() as i32,
+            dt.day() as i32,
+            dt.hour() as i32,
+            dt.minute() as i32,
+            dt.second() as i32,
+        ));
+    }
+    Err(DbError::Execution(format!(
+        "invalid datetime format: '{}'",
+        s
+    )))
 }
 
 pub(crate) fn date_to_days(y: i32, m: i32, d: i32) -> i64 {

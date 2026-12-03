@@ -46,10 +46,21 @@ fn test_string_split_pipe_separator() {
 
 #[test]
 fn test_string_split_multi_char_separator() {
-    let mut e = Engine::new();
-
-    let r = query(&mut e, "SELECT * FROM STRING_SPLIT('a::b::c', '::')");
-    assert_eq!(r.rows.len(), 3);
+    let e = Engine::new();
+    // SQL Server STRING_SPLIT enforces single-character nchar(1)/nvarchar(1) separator (Msg 214).
+    for bad_sql in [
+        "SELECT * FROM STRING_SPLIT('a::b::c', '::')",
+        "SELECT * FROM STRING_SPLIT('a,b', '')",
+    ] {
+        let err = e
+            .execute_batch(parse_batch(bad_sql).unwrap())
+            .expect_err(&format!("expected Msg 214 for: {bad_sql}"));
+        assert_eq!(
+            err.number(),
+            214,
+            "expected Msg 214 for {bad_sql}, got {err}"
+        );
+    }
 }
 
 #[test]
@@ -208,14 +219,18 @@ fn test_openjson_null_input_returns_zero_rows() {
     assert_eq!(r2.rows.len(), 0);
     assert_eq!(r2.columns, vec!["Id".to_string(), "Label".to_string()]);
 
-    let r3 = e
+    // SQL Server raises Msg 8116 when OPENJSON's 2nd argument (path) is NULL
+    let err = e
         .execute_batch(
             parse_batch(
                 "SELECT [key], [value], [type] FROM OPENJSON('{\"a\":1}', CAST(NULL AS NVARCHAR(10)));",
             )
             .unwrap(),
         )
-        .unwrap()
-        .unwrap();
-    assert_eq!(r3.rows.len(), 0);
+        .expect_err("expected Msg 8116 error for NULL OPENJSON path");
+    assert!(
+        err.to_string()
+            .contains("invalid for argument 2 of OPENJSON"),
+        "unexpected error: {err}"
+    );
 }

@@ -644,21 +644,36 @@ const JSON_FUNCTIONS: &[BuiltinScalarFunction] = &[
         }
         let json_val = crate::executor::evaluator::eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
         let path_val = crate::executor::evaluator::eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
-        if json_val.is_null() || path_val.is_null() {
+        if path_val.is_null() {
+            return Err(DbError::Execution(
+                "Argument data type NULL is invalid for argument 2 of json_value function.".into(),
+            ));
+        }
+        if json_val.is_null() {
             return Ok(Value::Null);
         }
         json::json_value(&json_val.to_string_value(), &path_val.to_string_value())
     }),
     builtin!("JSON_QUERY" => |args, row, ctx, catalog, storage, clock| {
-        if args.len() != 2 {
-            return Err(DbError::Execution("JSON_QUERY expects 2 arguments".into()));
+        if args.is_empty() || args.len() > 2 {
+            return Err(DbError::Execution("JSON_QUERY expects 1 or 2 arguments".into()));
         }
         let json_val = crate::executor::evaluator::eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
-        let path_val = crate::executor::evaluator::eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
-        if json_val.is_null() || path_val.is_null() {
+        let path_str = if args.len() == 2 {
+            let path_val = crate::executor::evaluator::eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
+            if path_val.is_null() {
+                return Err(DbError::Execution(
+                    "Argument data type NULL is invalid for argument 2 of JSON_QUERY function.".into(),
+                ));
+            }
+            path_val.to_string_value()
+        } else {
+            "$".to_string()
+        };
+        if json_val.is_null() {
             return Ok(Value::Null);
         }
-        json::json_query(&json_val.to_string_value(), &path_val.to_string_value())
+        json::json_query(&json_val.to_string_value(), &path_str)
     }),
     builtin!("JSON_MODIFY" => |args, row, ctx, catalog, storage, clock| {
         if args.len() != 3 {
@@ -667,13 +682,20 @@ const JSON_FUNCTIONS: &[BuiltinScalarFunction] = &[
         let json_val = crate::executor::evaluator::eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
         let path_val = crate::executor::evaluator::eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
         let new_val = crate::executor::evaluator::eval_expr(&args[2], row, ctx, catalog, storage, clock)?;
-        if json_val.is_null() || path_val.is_null() {
+        if path_val.is_null() {
+            return Err(DbError::Execution(
+                "Argument data type NULL is invalid for argument 2 of json_modify function.".into(),
+            ));
+        }
+        if json_val.is_null() {
             return Ok(Value::Null);
         }
-        json::json_modify(
+        let embed_raw = json::is_json_producing_expr(&args[2]);
+        json::json_modify_value(
             &json_val.to_string_value(),
             &path_val.to_string_value(),
-            &new_val.to_string_value(),
+            &new_val,
+            embed_raw,
         )
     }),
     builtin!("JSON_PATH_EXISTS" => |args, row, ctx, catalog, storage, clock| {

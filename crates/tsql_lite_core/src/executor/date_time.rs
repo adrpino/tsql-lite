@@ -150,6 +150,16 @@ fn parse_date_part(date_part: &str, dateformat: &str) -> Result<(i32, i32, i32),
         let y = parse_i32(segments[0], "year", date_part)?;
         let m = parse_i32(segments[1], "month", date_part)?;
         let d = parse_i32(segments[2], "day", date_part)?;
+        if !(1..=9999).contains(&y)
+            || !(1..=12).contains(&m)
+            || !(1..=31).contains(&d)
+            || NaiveDate::from_ymd_opt(y, m as u32, d as u32).is_none()
+        {
+            return Err(DbError::Execution(format!(
+                "invalid datetime format: '{}'",
+                date_part
+            )));
+        }
         return Ok((y, m, d));
     }
 
@@ -181,6 +191,16 @@ fn parse_date_part(date_part: &str, dateformat: &str) -> Result<(i32, i32, i32),
             parse_i32(segments[1], "day", date_part)?,
         ),
     };
+    if !(1..=9999).contains(&y)
+        || !(1..=12).contains(&m)
+        || !(1..=31).contains(&d)
+        || NaiveDate::from_ymd_opt(y, m as u32, d as u32).is_none()
+    {
+        return Err(DbError::Execution(format!(
+            "invalid datetime format: '{}'",
+            date_part
+        )));
+    }
     Ok((y, m, d))
 }
 

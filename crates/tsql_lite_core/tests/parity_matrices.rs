@@ -589,25 +589,26 @@ const BUILTIN_NULL_MATRIX: &[(&str, NullSpec)] = &[
     ("GREATEST", NullSpec::SpecialNull),
     ("LEAST", NullSpec::SpecialNull),
     // --- JSON functions ---
+    // Note: in SQL Server, NULL 1st arg returns NULL, while NULL 2nd arg (path) raises Msg 8116.
     (
         "JSON_VALUE",
         NullSpec::Strict {
             sample_args: &["'{\"a\":1}'", "'$.a'"],
-            strict_positions: &[0, 1],
+            strict_positions: &[0],
         },
     ),
     (
         "JSON_QUERY",
         NullSpec::Strict {
             sample_args: &["'{\"a\":[1]}'", "'$.a'"],
-            strict_positions: &[0, 1],
+            strict_positions: &[0],
         },
     ),
     (
         "JSON_MODIFY",
         NullSpec::Strict {
             sample_args: &["'{\"a\":1}'", "'$.a'", "2"],
-            strict_positions: &[0, 1],
+            strict_positions: &[0],
         },
     ),
     (
@@ -935,7 +936,7 @@ fn matrix_01_builtin_scalar_null_propagation_and_registry_completeness() {
     assert_eq!(row[1].to_integer_i64(), Some(42));
     assert_eq!(row[2].to_string_value(), "ab");
     assert_eq!(row[3].to_string_value(), "a,b");
-    assert_eq!(row[4].to_string_value(), "");
+    assert_eq!(row[4].to_string_value(), "ab");
     assert!(row[5].is_null());
     assert_eq!(row[6].to_integer_i64(), Some(5));
     assert_eq!(row[7].to_string_value(), "no");
@@ -2522,4 +2523,167 @@ fn matrix_proc_computed_column_validation_and_object_id_type() {
          DROP TABLE dbo.CompItems;",
     )
     .unwrap();
+}
+
+// ============================================================================
+// MATRIX 10: Built-in Scalar Functions & TVFs Edge-Case SQL Server Parity
+// ============================================================================
+#[test]
+fn matrix_10_builtin_functions_edge_case_parity() {
+    let engine = Engine::new();
+
+    // 1. STRING parity (case-insensitive REPLACE, empty pat, SUBSTRING <=0 start, LTRIM/RTRIM space-only,
+    //    TRIM(chars FROM str), PATINDEX char ranges, CHARINDEX NULL/neg start, CHAR/NCHAR/UNICODE/REPLICATE/SPACE/STR,
+    //    PARSENAME/QUOTENAME/STRING_ESCAPE/CONCAT_WS/ISNUMERIC)
+    let qr = exec_batch(
+        &engine,
+        "SELECT
+             REPLACE('AbCaBc', 'abc', 'X') AS rep_ci,
+             REPLACE('abc', '', 'x') AS rep_empty,
+             SUBSTRING('abcdef', 0, 3) AS sub_0,
+             SUBSTRING('abcdef', -2, 5) AS sub_neg,
+             SUBSTRING('abcdef', -5, 3) AS sub_neg_empty,
+             LTRIM(CHAR(9) + 'abc') AS ltrim_tab,
+             RTRIM('abc' + CHAR(9)) AS rtrim_tab,
+             TRIM('xy' FROM 'xyxabcyx') AS trim_chars,
+             PATINDEX('%[0-9]%', 'abc42def') AS pat_digit,
+             CHARINDEX('a', 'abc', -5) AS ci_neg,
+             CHARINDEX('a', 'abc', NULL) AS ci_null,
+             CHAR(-1) AS ch_neg,
+             CHAR(256) AS ch_over,
+             NCHAR(65536) AS nch_over,
+             UNICODE(N'') AS uni_empty,
+             REPLICATE('ab', -1) AS repl_neg,
+             SPACE(-1) AS sp_neg,
+             STR(12.34, -1, 2) AS str_neg_len,
+             STR(12.34, 6, -1) AS str_neg_dec,
+             STR(12.34, 0, 2) AS str_zero_len,
+             STR(12.34, 6, NULL) AS str_null_dec,
+             STR(123456, 3) AS str_stars,
+             PARSENAME('[db].[dbo].[tbl]', 1) AS pn_br,
+             PARSENAME('a.b.c.d.e', 1) AS pn_5,
+             QUOTENAME('abc', '(') AS qn_paren,
+             QUOTENAME('abc', 'x') AS qn_bad,
+             QUOTENAME(REPLICATE('a', 129)) AS qn_long,
+             STRING_ESCAPE('a\"b\\c/d', 'json') AS se_json,
+             ISNUMERIC('.') AS isnum_dot;",
+    )
+    .unwrap()
+    .unwrap();
+    let r = &qr.rows[0];
+    assert_eq!(r[0].to_string_value(), "XX");
+    assert_eq!(r[1].to_string_value(), "abc");
+    assert_eq!(r[2].to_string_value(), "ab");
+    assert_eq!(r[3].to_string_value(), "ab");
+    assert_eq!(r[4].to_string_value(), "");
+    assert_eq!(r[5].to_string_value(), "\tabc");
+    assert_eq!(r[6].to_string_value(), "abc\t");
+    assert_eq!(r[7].to_string_value(), "abc");
+    assert_eq!(r[8].to_integer_i64(), Some(4));
+    assert_eq!(r[9].to_integer_i64(), Some(1));
+    assert!(r[10].is_null());
+    assert!(r[11].is_null());
+    assert!(r[12].is_null());
+    assert!(r[13].is_null());
+    assert!(r[14].is_null());
+    assert!(r[15].is_null());
+    assert!(r[16].is_null());
+    assert!(r[17].is_null());
+    assert!(r[18].is_null());
+    assert!(r[19].is_null());
+    assert_eq!(r[20].to_string_value(), "    12");
+    assert_eq!(r[21].to_string_value(), "***");
+    assert_eq!(r[22].to_string_value(), "tbl");
+    assert!(r[23].is_null());
+    assert_eq!(r[24].to_string_value(), "(abc)");
+    assert!(r[25].is_null());
+    assert!(r[26].is_null());
+    assert_eq!(r[27].to_string_value(), r#"a\"b\\c\/d"#);
+    assert_eq!(r[28].to_integer_i64(), Some(1));
+
+    // 2. JSON, DATETIME, MATH, LOGIC, AGG, CRYPTO parity
+    let qr2 = exec_batch(
+        &engine,
+        "SELECT
+             ISJSON('123') AS ij_num,
+             ISJSON('{\"a\":1}') AS ij_obj,
+             JSON_VALUE('{\"a\":null}', '$.a') AS jv_null,
+             JSON_VALUE('{\"a\":{\"b\":1}}', '$.a') AS jv_obj,
+             JSON_QUERY('{\"a\":1}', '$.a') AS jq_scalar,
+             JSON_QUERY('{\"a\":1}') AS jq_1arg,
+             JSON_MODIFY('{\"a\":1,\"b\":2}', '$.a', NULL) AS jm_del,
+             JSON_MODIFY('{\"a\":1,\"b\":2}', 'strict $.a', NULL) AS jm_null,
+             JSON_MODIFY('{\"a\":[1,2]}', 'append $.a', 3) AS jm_app,
+             DATEPART(millisecond, CAST('2024-01-01 10:20:30.456' AS DATETIME2)) AS dp_ms,
+             DATEPART(iso_week, CAST('2024-01-01' AS DATE)) AS dp_isowk,
+             DATEDIFF_BIG(second, CAST('1900-01-01' AS DATETIME2), CAST('2100-01-01' AS DATETIME2)) AS ddb,
+             ISDATE('2023-02-29') AS id_bad,
+             ROUND(123.999, 2, 1) AS rnd_trunc,
+             ROUND(12.345, 2, NULL) AS rnd_null_f,
+             ISNULL(CAST(NULL AS VARCHAR(3)), 'abcdef') AS isn_trunc,
+             HASHBYTES('UNKNOWN_ALG', 'abc') AS hb_bad;",
+    )
+    .unwrap()
+    .unwrap();
+    let r2 = &qr2.rows[0];
+    assert_eq!(r2[0].to_integer_i64(), Some(0));
+    assert_eq!(r2[1].to_integer_i64(), Some(1));
+    assert!(r2[2].is_null());
+    assert!(r2[3].is_null());
+    assert!(r2[4].is_null());
+    assert_eq!(r2[5].to_string_value(), r#"{"a":1}"#);
+    assert_eq!(r2[6].to_string_value(), r#"{"b":2}"#);
+    assert_eq!(r2[7].to_string_value(), r#"{"a":null,"b":2}"#);
+    assert_eq!(r2[8].to_string_value(), r#"{"a":[1,2,3]}"#);
+    assert_eq!(r2[9].to_integer_i64(), Some(456));
+    assert_eq!(r2[10].to_integer_i64(), Some(1));
+    assert_eq!(r2[11].to_integer_i64(), Some(6_311_433_600));
+    assert_eq!(r2[12].to_integer_i64(), Some(0));
+    assert_eq!(r2[13].to_string_value(), "123.990");
+    assert_eq!(r2[14].to_string_value(), "12.350");
+    assert_eq!(r2[15].to_string_value(), "abc");
+    assert!(r2[16].is_null());
+
+    // STRING_AGG with NULL separator
+    let sa = exec_batch(
+        &engine,
+        "SELECT STRING_AGG(x, NULL) WITHIN GROUP (ORDER BY id)
+         FROM (SELECT 1 AS id, 'a' AS x UNION ALL SELECT 2, 'b') t;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(sa.rows[0][0].to_string_value(), "ab");
+
+    // 3. Runtime errors (no panics, no silent NaN/inf/wrap)
+    for err_sql in [
+        "SELECT ABS(CAST(-2147483648 AS INT));",
+        "SELECT SQRT(-1);",
+        "SELECT LOG(0);",
+        "SELECT LOG(10, 1);",
+        "SELECT LOG10(0);",
+        "SELECT ASIN(1.5);",
+        "SELECT ACOS(-2);",
+        "SELECT ATN2(0, 0);",
+        "SELECT COT(0);",
+        "SELECT EXP(1000);",
+        "SELECT POWER(-2.0, 0.5);",
+        "SELECT POWER(0.0, -1);",
+        "SELECT POWER(10, 10);",
+        "SELECT LEFT('abc', -1);",
+        "SELECT RIGHT('abc', -1);",
+        "SELECT SUBSTRING('abc', 1, -1);",
+        "SELECT JSON_VALUE('{\"a\":1}', 'strict $.b');",
+        "SELECT JSON_QUERY('{\"a\":1}', 'strict $.a');",
+        "SELECT id FROM OPENJSON('{\"a\":1}') WITH (id INT 'strict $.missing');",
+        "SELECT DATEADD(year, 9000, CAST('2024-01-01' AS DATE));",
+        "SELECT DATEDIFF(second, CAST('1900-01-01' AS DATETIME2), CAST('2100-01-01' AS DATETIME2));",
+        "SELECT DATETIMEFROMPARTS(1700, 1, 1, 0, 0, 0, 0);",
+        "SELECT TIMEFROMPARTS(10, 20, 30, 0, NULL);",
+        "SELECT DATETIME2FROMPARTS(2024, 1, 1, 0, 0, 0, 0, NULL);",
+    ] {
+        assert!(
+            exec_batch(&engine, err_sql).is_err(),
+            "expected SQL Server runtime error for: {err_sql}"
+        );
+    }
 }

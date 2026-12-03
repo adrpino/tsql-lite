@@ -110,20 +110,20 @@ pub(crate) fn eval_round(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<Value, DbError> {
-    if args.is_empty() || args.len() > 2 {
-        return Err(DbError::Execution("ROUND expects 1 or 2 arguments".into()));
+    if args.is_empty() || args.len() > 3 {
+        return Err(DbError::Execution(
+            "ROUND expects 1, 2, or 3 arguments".into(),
+        ));
     }
     let val = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
-    let precision = if args.len() == 2 {
+    let precision = if args.len() >= 2 {
         let p = eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
         if p.is_null() {
             return Ok(Value::Null);
         }
-        match p {
-            Value::Int(v) => v,
-            Value::TinyInt(v) => v as i32,
-            Value::SmallInt(v) => v as i32,
-            _ => {
+        match p.to_integer_i64() {
+            Some(v) => v.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            None => {
                 return Err(DbError::Execution(
                     "ROUND precision must be an integer".into(),
                 ))
@@ -131,6 +131,23 @@ pub(crate) fn eval_round(
         }
     } else {
         0
+    };
+    let truncate = if args.len() == 3 {
+        let f_arg = eval_expr(&args[2], row, ctx, catalog, storage, clock)?;
+        if f_arg.is_null() {
+            false
+        } else {
+            match f_arg.to_integer_i64() {
+                Some(v) => v != 0,
+                None => {
+                    return Err(DbError::Execution(
+                        "ROUND function parameter must be an integer".into(),
+                    ))
+                }
+            }
+        }
+    } else {
+        false
     };
 
     if val.is_null() {
@@ -147,6 +164,8 @@ pub(crate) fn eval_round(
         Value::SmallInt(v) => *v as f64,
         Value::Int(v) => *v as f64,
         Value::BigInt(v) => *v as f64,
+        Value::Money(v) => *v as f64 / 10000.0,
+        Value::SmallMoney(v) => *v as f64 / 10000.0,
         _ => {
             return Err(DbError::Execution(
                 "ROUND requires a numeric argument".into(),
@@ -155,7 +174,11 @@ pub(crate) fn eval_round(
     };
 
     let multiplier = 10f64.powi(precision);
-    let rounded = (f * multiplier).round() / multiplier;
+    let rounded = if truncate {
+        (f * multiplier).trunc() / multiplier
+    } else {
+        (f * multiplier).round() / multiplier
+    };
 
     match &val {
         Value::Decimal(_raw, scale) => {
@@ -190,13 +213,59 @@ pub(crate) fn eval_abs(
     }
     match &val {
         Value::TinyInt(v) => Ok(Value::TinyInt(*v)),
-        Value::SmallInt(v) => Ok(Value::SmallInt(v.abs())),
-        Value::Int(v) => Ok(Value::Int(v.abs())),
-        Value::BigInt(v) => Ok(Value::BigInt(v.abs())),
-        Value::Decimal(raw, scale) => Ok(Value::Decimal(raw.abs(), *scale)),
+        Value::SmallInt(v) => v.checked_abs().map(Value::SmallInt).ok_or_else(|| {
+            DbError::Execution(
+                "Arithmetic overflow error converting expression to data type smallint.".into(),
+            )
+        }),
+        Value::Int(v) => v.checked_abs().map(Value::Int).ok_or_else(|| {
+            DbError::Execution(
+                "Arithmetic overflow error converting expression to data type int.".into(),
+            )
+        }),
+        Value::BigInt(v) => v.checked_abs().map(Value::BigInt).ok_or_else(|| {
+            DbError::Execution(
+                "Arithmetic overflow error converting expression to data type bigint.".into(),
+            )
+        }),
+        Value::Decimal(raw, scale) => raw
+            .checked_abs()
+            .map(|r| Value::Decimal(r, *scale))
+            .ok_or_else(|| {
+                DbError::Execution(
+                    "Arithmetic overflow error converting expression to data type numeric.".into(),
+                )
+            }),
         Value::Float(bits) => Ok(Value::Float((f64::from_bits(*bits).abs()).to_bits())),
-        Value::Money(v) => Ok(Value::Money(v.abs())),
-        Value::SmallMoney(v) => Ok(Value::SmallMoney(v.abs())),
+        Value::Money(v) => {
+            if *v == i64::MIN as i128 {
+                Err(DbError::Execution(
+                    "Arithmetic overflow error converting expression to data type money.".into(),
+                ))
+            } else {
+                v.checked_abs().map(Value::Money).ok_or_else(|| {
+                    DbError::Execution(
+                        "Arithmetic overflow error converting expression to data type money."
+                            .into(),
+                    )
+                })
+            }
+        }
+        Value::SmallMoney(v) => {
+            if *v == i32::MIN as i64 {
+                Err(DbError::Execution(
+                    "Arithmetic overflow error converting expression to data type smallmoney."
+                        .into(),
+                ))
+            } else {
+                v.checked_abs().map(Value::SmallMoney).ok_or_else(|| {
+                    DbError::Execution(
+                        "Arithmetic overflow error converting expression to data type smallmoney."
+                            .into(),
+                    )
+                })
+            }
+        }
         _ => {
             let f = value_to_f64(&val)?;
             Ok(Value::Float(f.abs().to_bits()))
@@ -224,8 +293,43 @@ pub(crate) fn eval_power(
 
     let b = value_to_f64(&base)?;
     let e = value_to_f64(&exponent)?;
+    if b == 0.0 && e < 0.0 {
+        return Err(DbError::Execution(
+            "Divide by zero error encountered.".into(),
+        ));
+    }
+    if b < 0.0 && e.fract() != 0.0 {
+        return Err(DbError::Execution(
+            "An invalid floating point operation occurred.".into(),
+        ));
+    }
     let result = b.powf(e);
-    Ok(Value::Float(result.to_bits()))
+    if !result.is_finite() {
+        return Err(DbError::Execution(
+            "Arithmetic overflow error converting expression to data type float.".into(),
+        ));
+    }
+    match &base {
+        Value::Int(_) | Value::SmallInt(_) | Value::TinyInt(_) => {
+            if result < i32::MIN as f64 || result > i32::MAX as f64 {
+                return Err(DbError::Execution(format!(
+                    "Arithmetic overflow error for type int, value = {:.6}.",
+                    result
+                )));
+            }
+            Ok(Value::Int(result.trunc() as i32))
+        }
+        Value::BigInt(_) => {
+            if result < i64::MIN as f64 || result >= 9223372036854775808.0 {
+                return Err(DbError::Execution(format!(
+                    "Arithmetic overflow error for type bigint, value = {:.6}.",
+                    result
+                )));
+            }
+            Ok(Value::BigInt(result.trunc() as i64))
+        }
+        _ => Ok(Value::Float(result.to_bits())),
+    }
 }
 
 pub(crate) fn eval_sqrt(
@@ -246,6 +350,11 @@ pub(crate) fn eval_sqrt(
     }
 
     let f = value_to_f64(&val)?;
+    if f < 0.0 {
+        return Err(DbError::Execution(
+            "An invalid floating point operation occurred.".into(),
+        ));
+    }
     let result = f.sqrt();
     Ok(Value::Float(result.to_bits()))
 }
@@ -347,6 +456,11 @@ pub(crate) fn eval_atn2(
     }
     let yf = value_to_f64(&y)?;
     let xf = value_to_f64(&x)?;
+    if yf == 0.0 && xf == 0.0 {
+        return Err(DbError::Execution(
+            "An invalid floating point operation occurred.".into(),
+        ));
+    }
     Ok(Value::Float(yf.atan2(xf).to_bits()))
 }
 
@@ -372,10 +486,25 @@ pub(crate) fn eval_log(
             return Ok(Value::Null);
         }
         let base = value_to_f64(&base_val)?;
+        if f <= 0.0 || base <= 0.0 || base == 1.0 {
+            return Err(DbError::Execution(
+                "An invalid floating point operation occurred.".into(),
+            ));
+        }
         f.log(base)
     } else {
+        if f <= 0.0 {
+            return Err(DbError::Execution(
+                "An invalid floating point operation occurred.".into(),
+            ));
+        }
         f.ln()
     };
+    if !result.is_finite() {
+        return Err(DbError::Execution(
+            "An invalid floating point operation occurred.".into(),
+        ));
+    }
     Ok(Value::Float(result.to_bits()))
 }
 
@@ -438,7 +567,21 @@ pub(crate) fn eval_exp(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<Value, DbError> {
-    eval_math_unary(args, row, ctx, catalog, storage, clock, "EXP", |f| f.exp())
+    if args.len() != 1 {
+        return Err(DbError::Execution("EXP expects 1 argument".into()));
+    }
+    let val = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+    if val.is_null() {
+        return Ok(Value::Null);
+    }
+    let f = value_to_f64(&val)?;
+    let result = f.exp();
+    if !result.is_finite() {
+        return Err(DbError::Execution(
+            "Arithmetic overflow error converting expression to data type float.".into(),
+        ));
+    }
+    Ok(Value::Float(result.to_bits()))
 }
 
 pub(crate) fn eval_log10(
@@ -449,9 +592,26 @@ pub(crate) fn eval_log10(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<Value, DbError> {
-    eval_math_unary(args, row, ctx, catalog, storage, clock, "LOG10", |f| {
-        f.log10()
-    })
+    if args.len() != 1 {
+        return Err(DbError::Execution("LOG10 expects 1 argument".into()));
+    }
+    let val = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+    if val.is_null() {
+        return Ok(Value::Null);
+    }
+    let f = value_to_f64(&val)?;
+    if f <= 0.0 {
+        return Err(DbError::Execution(
+            "An invalid floating point operation occurred.".into(),
+        ));
+    }
+    let result = f.log10();
+    if !result.is_finite() {
+        return Err(DbError::Execution(
+            "An invalid floating point operation occurred.".into(),
+        ));
+    }
+    Ok(Value::Float(result.to_bits()))
 }
 
 pub(crate) fn eval_sin(
@@ -495,9 +655,20 @@ pub(crate) fn eval_asin(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<Value, DbError> {
-    eval_math_unary_float(args, row, ctx, catalog, storage, clock, "ASIN", |f| {
-        f.asin()
-    })
+    if args.len() != 1 {
+        return Err(DbError::Execution("ASIN expects 1 argument".into()));
+    }
+    let val = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+    if val.is_null() {
+        return Ok(Value::Null);
+    }
+    let f = value_to_f64(&val)?;
+    if !(-1.0..=1.0).contains(&f) {
+        return Err(DbError::Execution(
+            "An invalid floating point operation occurred.".into(),
+        ));
+    }
+    Ok(Value::Float(f.asin().to_bits()))
 }
 
 pub(crate) fn eval_acos(
@@ -508,9 +679,20 @@ pub(crate) fn eval_acos(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<Value, DbError> {
-    eval_math_unary_float(args, row, ctx, catalog, storage, clock, "ACOS", |f| {
-        f.acos()
-    })
+    if args.len() != 1 {
+        return Err(DbError::Execution("ACOS expects 1 argument".into()));
+    }
+    let val = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+    if val.is_null() {
+        return Ok(Value::Null);
+    }
+    let f = value_to_f64(&val)?;
+    if !(-1.0..=1.0).contains(&f) {
+        return Err(DbError::Execution(
+            "An invalid floating point operation occurred.".into(),
+        ));
+    }
+    Ok(Value::Float(f.acos().to_bits()))
 }
 
 pub(crate) fn eval_atan(
@@ -534,9 +716,21 @@ pub(crate) fn eval_cot(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<Value, DbError> {
-    eval_math_unary_float(args, row, ctx, catalog, storage, clock, "COT", |f| {
-        1.0 / f.tan()
-    })
+    if args.len() != 1 {
+        return Err(DbError::Execution("COT expects 1 argument".into()));
+    }
+    let val = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+    if val.is_null() {
+        return Ok(Value::Null);
+    }
+    let f = value_to_f64(&val)?;
+    let t = f.tan();
+    if f == 0.0 || t == 0.0 || !(1.0 / t).is_finite() {
+        return Err(DbError::Execution(
+            "An invalid floating point operation occurred.".into(),
+        ));
+    }
+    Ok(Value::Float((1.0 / t).to_bits()))
 }
 
 pub(crate) fn eval_degrees(

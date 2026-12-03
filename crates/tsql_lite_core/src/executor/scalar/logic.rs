@@ -106,6 +106,49 @@ fn highest_numeric_arg_type(args: &[Expr], row: &[ContextTable]) -> Option<crate
     best
 }
 
+fn declared_first_arg_type(
+    expr: &Expr,
+    row: &[ContextTable],
+    ctx: &ExecutionContext,
+) -> Option<crate::types::DataType> {
+    match expr {
+        Expr::Cast { target, .. }
+        | Expr::TryCast { target, .. }
+        | Expr::Convert { target, .. }
+        | Expr::TryConvert { target, .. } => Some(
+            crate::executor::type_mapping::data_type_spec_to_runtime(target),
+        ),
+        Expr::Identifier(name) if name.starts_with('@') => ctx
+            .session
+            .variables
+            .get(&name.to_uppercase())
+            .map(|(ty, _)| ty.clone()),
+        Expr::Identifier(col) => row.iter().find_map(|ct| {
+            ct.table
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(col))
+                .map(|c| c.data_type.clone())
+        }),
+        Expr::QualifiedIdentifier(parts) if parts.len() >= 2 => {
+            let col = parts.last().unwrap();
+            let qual = &parts[parts.len() - 2];
+            row.iter().find_map(|ct| {
+                if ct.alias.eq_ignore_ascii_case(qual) || ct.table.name.eq_ignore_ascii_case(qual) {
+                    ct.table
+                        .columns
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(col))
+                        .map(|c| c.data_type.clone())
+                } else {
+                    None
+                }
+            })
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn eval_isnull(
     args: &[Expr],
     row: &[ContextTable],
@@ -119,10 +162,56 @@ pub(crate) fn eval_isnull(
     }
     let left = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
     if !left.is_null() {
-        Ok(left)
-    } else {
-        eval_expr(&args[1], row, ctx, catalog, storage, clock)
+        return Ok(left);
     }
+    let right = eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
+    if right.is_null() {
+        return Ok(Value::Null);
+    }
+    // SQL Server ISNULL returns the data type and length of check_expression (1st arg),
+    // silently truncating replacement_value when check_expression has a bounded string/binary type.
+    if let Some(target_ty) = declared_first_arg_type(&args[0], row, ctx) {
+        match target_ty {
+            crate::types::DataType::Char { len } if len > 0 && len < u16::MAX => {
+                let s: String = right.to_string_value().chars().take(len as usize).collect();
+                return Ok(Value::Char(s));
+            }
+            crate::types::DataType::VarChar { max_len } if max_len > 0 && max_len < u16::MAX => {
+                let s: String = right
+                    .to_string_value()
+                    .chars()
+                    .take(max_len as usize)
+                    .collect();
+                return Ok(Value::VarChar(s));
+            }
+            crate::types::DataType::NChar { len } if len > 0 && len < u16::MAX => {
+                let s: String = right.to_string_value().chars().take(len as usize).collect();
+                return Ok(Value::NChar(s));
+            }
+            crate::types::DataType::NVarChar { max_len } if max_len > 0 && max_len < u16::MAX => {
+                let s: String = right
+                    .to_string_value()
+                    .chars()
+                    .take(max_len as usize)
+                    .collect();
+                return Ok(Value::NVarChar(s));
+            }
+            crate::types::DataType::Binary { len } if len > 0 && len < u16::MAX => {
+                if let Value::Binary(mut b) | Value::VarBinary(mut b) = right {
+                    b.truncate(len as usize);
+                    return Ok(Value::Binary(b));
+                }
+            }
+            crate::types::DataType::VarBinary { max_len } if max_len > 0 && max_len < u16::MAX => {
+                if let Value::Binary(mut b) | Value::VarBinary(mut b) = right {
+                    b.truncate(max_len as usize);
+                    return Ok(Value::VarBinary(b));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(right)
 }
 
 pub(crate) fn eval_iif(

@@ -60,8 +60,9 @@ fn test_concat_ws_skips_nulls() {
 #[test]
 fn test_concat_ws_null_separator() {
     let mut engine = Engine::new();
+    // SQL Server treats a NULL separator in CONCAT_WS as empty string (not NULL).
     let r = query(&mut engine, "SELECT CONCAT_WS(NULL, 'a', 'b') AS v");
-    assert!(r.rows[0][0].is_null());
+    assert_eq!(r.rows[0][0], Value::NVarChar("ab".to_string()));
 }
 
 #[test]
@@ -556,22 +557,22 @@ fn test_string_escape_json_newline() {
 
 #[test]
 fn test_string_escape_html() {
-    let mut engine = Engine::new();
-    let r = query(
-        &mut engine,
-        "SELECT STRING_ESCAPE('<b>bold</b>', 'HTML') AS v",
-    );
-    assert_eq!(
-        r.rows[0][0],
-        Value::NVarChar("&lt;b&gt;bold&lt;/b&gt;".to_string())
+    let engine = Engine::new();
+    let stmt = parse_sql("SELECT STRING_ESCAPE('<b>bold</b>', 'HTML') AS v").unwrap();
+    assert!(
+        engine.execute(stmt).is_err(),
+        "SQL Server STRING_ESCAPE only supports 'json'"
     );
 }
 
 #[test]
 fn test_string_escape_xml() {
-    let mut engine = Engine::new();
-    let r = query(&mut engine, "SELECT STRING_ESCAPE('a & b', 'XML') AS v");
-    assert_eq!(r.rows[0][0], Value::NVarChar("a &amp; b".to_string()));
+    let engine = Engine::new();
+    let stmt = parse_sql("SELECT STRING_ESCAPE('a & b', 'XML') AS v").unwrap();
+    assert!(
+        engine.execute(stmt).is_err(),
+        "SQL Server STRING_ESCAPE only supports 'json'"
+    );
 }
 
 #[test]

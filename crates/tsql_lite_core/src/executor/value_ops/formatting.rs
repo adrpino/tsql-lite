@@ -372,6 +372,77 @@ fn parse_date_string(v: &str, dateformat: &str) -> Result<NaiveDate, ()> {
         .map_err(|_| ())
 }
 
+fn collapse_ascii_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_ws = false;
+    for ch in s.trim().chars() {
+        if ch.is_ascii_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    out
+}
+
+fn parse_month_name_datetime(v: &str) -> Result<NaiveDateTime, ()> {
+    if !v.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return Err(());
+    }
+    let norm = collapse_ascii_ws(v);
+    const DT_FMTS: &[&str] = &[
+        "%b %d %Y %I:%M%p",
+        "%b %d %Y %I:%M %p",
+        "%b %d %Y %I:%M:%S%p",
+        "%b %d %Y %I:%M:%S %p",
+        "%b %d %Y %I:%M:%S:%3f%p",
+        "%b %d %Y %I:%M:%S.%f%p",
+        "%b %d %Y %H:%M:%S",
+        "%b %d %Y %H:%M:%S%.f",
+        "%b %d %Y %H:%M",
+        "%B %d %Y %I:%M%p",
+        "%B %d %Y %I:%M %p",
+        "%B %d %Y %I:%M:%S%p",
+        "%B %d %Y %H:%M:%S",
+        "%B %d %Y %H:%M",
+        "%b %d, %Y %I:%M%p",
+        "%b %d, %Y %H:%M:%S",
+        "%B %d, %Y %I:%M%p",
+        "%B %d, %Y %H:%M:%S",
+        "%d %b %Y %H:%M:%S",
+        "%d %b %Y %H:%M:%S:%3f",
+        "%d %b %Y %H:%M:%S%.f",
+        "%d %b %Y %H:%M",
+        "%d %b %Y %I:%M%p",
+        "%d %B %Y %H:%M:%S",
+    ];
+    for fmt in DT_FMTS {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(&norm, fmt) {
+            return Ok(dt);
+        }
+    }
+    const D_FMTS: &[&str] = &[
+        "%b %d %Y",
+        "%B %d %Y",
+        "%b %d, %Y",
+        "%B %d, %Y",
+        "%d %b %Y",
+        "%d %B %Y",
+        "%d-%b-%Y",
+        "%d-%B-%Y",
+    ];
+    for fmt in D_FMTS {
+        if let Ok(d) = NaiveDate::parse_from_str(&norm, fmt) {
+            return d.and_hms_opt(0, 0, 0).ok_or(());
+        }
+    }
+    Err(())
+}
+
 pub(crate) fn parse_datetime_string(v: &str, dateformat: &str) -> Result<NaiveDateTime, ()> {
     let v = v.trim();
     if v.is_empty() {
@@ -394,6 +465,7 @@ pub(crate) fn parse_datetime_string(v: &str, dateformat: &str) -> Result<NaiveDa
         .or_else(|_| NaiveDateTime::parse_from_str(v, "%m/%d/%Y %H:%M"))
         .or_else(|_| NaiveDateTime::parse_from_str(v, "%d/%m/%Y %H:%M:%S"))
         .or_else(|_| NaiveDateTime::parse_from_str(v, "%d/%m/%Y %H:%M"))
+        .or_else(|_| parse_month_name_datetime(v).map_err(|_| ()))
         .or_else(|_| parse_date_string(v, dateformat).map(|d| d.and_hms_opt(0, 0, 0).unwrap()))
         .or_else(|_| {
             let t = NaiveTime::parse_from_str(v, "%H:%M:%S")

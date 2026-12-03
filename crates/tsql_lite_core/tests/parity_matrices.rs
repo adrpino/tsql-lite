@@ -2793,4 +2793,27 @@ fn matrix_11_cast_convert_tier3_parity() {
             "expected SQL Server error for: {err_sql}"
         );
     }
+
+    // 4. Round-trip parsing of SQL Server style-0 / month-name datetime strings across CAST, DATEADD, YEAR, ISDATE
+    let rt = exec_batch(
+        &engine,
+        "SELECT
+             CAST(CAST(CAST('2026-06-02 00:00:00' AS DATETIME) AS VARCHAR(30)) AS DATETIME) AS rt_dt,
+             CAST('Jun  2 2026 12:00AM' AS DATE) AS style0_date,
+             CAST('Dec 15 2025  2:30PM' AS DATETIME) AS style0_pm,
+             DATEADD(day, 1, 'Jun  2 2026 12:00AM') AS add_style0,
+             DATEDIFF(day, 'Jun  2 2026 12:00AM', 'Jun  5 2026 12:00AM') AS diff_style0,
+             YEAR('Dec 15 2025  2:30PM') AS yr_style0,
+             ISDATE('Jun  2 2026 12:00AM') AS isd_style0;",
+    )
+    .unwrap()
+    .unwrap();
+    let rr = &rt.rows[0];
+    assert_eq!(rr[0].to_string_value(), "2026-06-02 00:00:00");
+    assert_eq!(rr[1].to_string_value(), "2026-06-02");
+    assert_eq!(rr[2].to_string_value(), "2025-12-15 14:30:00");
+    assert_eq!(rr[3].to_string_value(), "2026-06-03 00:00:00");
+    assert_eq!(rr[4].to_integer_i64(), Some(3));
+    assert_eq!(rr[5].to_integer_i64(), Some(2025));
+    assert_eq!(rr[6].to_integer_i64(), Some(1));
 }

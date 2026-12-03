@@ -131,7 +131,7 @@ fn test_datetime2_type() {
     let r = query(&mut engine, "SELECT dt FROM dbo.t");
     assert_eq!(
         r.rows[0][0],
-        Value::DateTime(
+        Value::DateTime2(
             NaiveDateTime::parse_from_str("2025-06-15T14:30:00", "%Y-%m-%dT%H:%M:%S").unwrap()
         )
     );

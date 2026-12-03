@@ -14,6 +14,15 @@ use numeric::*;
 use string::*;
 use xml::*;
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CoercionOptions<'a> {
+    pub dateformat: &'a str,
+    pub target_temporal_scale: Option<u8>,
+    pub source_temporal_scale: Option<u8>,
+    pub source_decimal_precision: Option<u8>,
+    pub source_is_xml: bool,
+}
+
 pub fn coerce_value_to_type(value: Value, ty: &DataType) -> Result<Value, DbError> {
     coerce_value_to_type_with_dateformat(value, ty, "mdy")
 }
@@ -23,6 +32,198 @@ pub fn coerce_value_to_type_with_dateformat(
     ty: &DataType,
     dateformat: &str,
 ) -> Result<Value, DbError> {
+    coerce_value_to_type_with_options(
+        value,
+        ty,
+        CoercionOptions {
+            dateformat,
+            ..Default::default()
+        },
+    )
+}
+
+pub(crate) fn format_string_for_char_target(
+    s: String,
+    ty: &DataType,
+    right_align: bool,
+    reject_overflow: bool,
+) -> Result<Value, DbError> {
+    let char_len = s.chars().count();
+    match ty {
+        DataType::Char { len } => {
+            let target = *len as usize;
+            if reject_overflow && target > 0 && char_len > target {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 8115,
+                    message: "Arithmetic overflow error converting expression to data type char."
+                        .into(),
+                });
+            }
+            let out = if right_align && char_len < target {
+                format!("{}{}", " ".repeat(target - char_len), s)
+            } else {
+                pad_right(&s, target)
+            };
+            Ok(Value::Char(out))
+        }
+        DataType::NChar { len } => {
+            let target = *len as usize;
+            if reject_overflow && target > 0 && char_len > target {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 8115,
+                    message: "Arithmetic overflow error converting expression to data type nchar."
+                        .into(),
+                });
+            }
+            let out = if right_align && char_len < target {
+                format!("{}{}", " ".repeat(target - char_len), s)
+            } else {
+                pad_right(&s, target)
+            };
+            Ok(Value::NChar(out))
+        }
+        DataType::VarChar { max_len } => {
+            let limit = *max_len as usize;
+            if reject_overflow && *max_len > 0 && *max_len < u16::MAX && char_len > limit {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 8115,
+                    message:
+                        "Arithmetic overflow error converting expression to data type varchar."
+                            .into(),
+                });
+            }
+            Ok(Value::VarChar(s))
+        }
+        DataType::NVarChar { max_len } => {
+            let limit = *max_len as usize;
+            if reject_overflow && *max_len > 0 && *max_len < u16::MAX && char_len > limit {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 8115,
+                    message:
+                        "Arithmetic overflow error converting expression to data type nvarchar."
+                            .into(),
+                });
+            }
+            Ok(Value::NVarChar(s))
+        }
+        _ => unreachable!("format_string_for_char_target only handles string targets"),
+    }
+}
+
+fn coerce_xml_source(v: &str, ty: &DataType) -> Result<Value, DbError> {
+    let char_len = v.chars().count();
+    match ty {
+        DataType::Xml => Ok(Value::VarChar(v.to_string())),
+        DataType::Char { len } => {
+            let target = *len as usize;
+            if char_len > target {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 6354,
+                    message: "Target string size is too small to represent the XML instance."
+                        .into(),
+                });
+            }
+            Ok(Value::Char(pad_right(v, target)))
+        }
+        DataType::NChar { len } => {
+            let target = *len as usize;
+            if char_len > target {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 6354,
+                    message: "Target string size is too small to represent the XML instance."
+                        .into(),
+                });
+            }
+            Ok(Value::NChar(pad_right(v, target)))
+        }
+        DataType::VarChar { max_len } => {
+            if *max_len > 0 && *max_len < u16::MAX && char_len > *max_len as usize {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 6354,
+                    message: "Target string size is too small to represent the XML instance."
+                        .into(),
+                });
+            }
+            Ok(Value::VarChar(v.to_string()))
+        }
+        DataType::NVarChar { max_len } => {
+            if *max_len > 0 && *max_len < u16::MAX && char_len > *max_len as usize {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 6354,
+                    message: "Target string size is too small to represent the XML instance."
+                        .into(),
+                });
+            }
+            Ok(Value::NVarChar(v.to_string()))
+        }
+        DataType::Binary { len } => {
+            let mut bytes = Vec::with_capacity(2 + v.len() * 2);
+            bytes.extend_from_slice(&[0xFF, 0xFE]);
+            for u in v.encode_utf16() {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            let target = *len as usize;
+            if bytes.len() > target {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 6354,
+                    message: "Target string size is too small to represent the XML instance."
+                        .into(),
+                });
+            }
+            bytes.resize(target, 0);
+            Ok(Value::Binary(bytes))
+        }
+        DataType::VarBinary { max_len } => {
+            let mut bytes = Vec::with_capacity(2 + v.len() * 2);
+            bytes.extend_from_slice(&[0xFF, 0xFE]);
+            for u in v.encode_utf16() {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            if *max_len > 0 && *max_len < u16::MAX && bytes.len() > *max_len as usize {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 6354,
+                    message: "Target string size is too small to represent the XML instance."
+                        .into(),
+                });
+            }
+            Ok(Value::VarBinary(bytes))
+        }
+        DataType::SqlVariant => Err(DbError::Custom {
+            class: 16,
+            number: 529,
+            message: "Explicit conversion from data type xml to sql_variant is not allowed.".into(),
+        }),
+        _ => Err(DbError::Custom {
+            class: 16,
+            number: 529,
+            message: format!(
+                "Explicit conversion from data type xml to {:?} is not allowed.",
+                ty
+            ),
+        }),
+    }
+}
+
+pub fn coerce_value_to_type_with_options(
+    value: Value,
+    ty: &DataType,
+    opts: CoercionOptions<'_>,
+) -> Result<Value, DbError> {
+    let dateformat = if opts.dateformat.is_empty() {
+        "mdy"
+    } else {
+        opts.dateformat
+    };
     if matches!(ty, DataType::SqlVariant) {
         let nested = match &value {
             Value::SqlVariant(inner) => inner.as_ref(),
@@ -45,6 +246,16 @@ pub fn coerce_value_to_type_with_dateformat(
         other => other,
     };
 
+    if opts.source_is_xml {
+        if let Value::VarChar(ref s)
+        | Value::NVarChar(ref s)
+        | Value::Char(ref s)
+        | Value::NChar(ref s) = value
+        {
+            return coerce_xml_source(s, ty);
+        }
+    }
+
     match value {
         Value::Null => Ok(Value::Null),
         Value::Bit(v) => coerce_bit(v, ty),
@@ -53,28 +264,51 @@ pub fn coerce_value_to_type_with_dateformat(
         Value::Int(v) => coerce_int_with_width(v as i64, 4, ty),
         Value::BigInt(v) => coerce_int_with_width(v, 8, ty),
         Value::Float(v) => coerce_float(v, ty),
-        Value::Decimal(raw, scale) => coerce_decimal(raw, scale, ty),
+        Value::Decimal(raw, scale) => {
+            coerce_decimal_with_precision(raw, scale, opts.source_decimal_precision, ty)
+        }
         Value::Money(v) => coerce_money_with_width(v, 8, ty),
         Value::SmallMoney(v) => coerce_money_with_width(v as i128, 4, ty),
-        Value::Char(v) | Value::VarChar(v) | Value::NChar(v) | Value::NVarChar(v) => {
-            coerce_string(&v, ty, dateformat)
+        Value::Char(v) | Value::VarChar(v) => {
+            coerce_string_with_options(&v, false, ty, dateformat, opts.target_temporal_scale)
         }
-        Value::Binary(v) | Value::VarBinary(v) => coerce_binary(&v, ty),
+        Value::NChar(v) | Value::NVarChar(v) => {
+            coerce_string_with_options(&v, true, ty, dateformat, opts.target_temporal_scale)
+        }
+        Value::Binary(v) | Value::VarBinary(v) => {
+            coerce_binary_with_options(&v, ty, opts.target_temporal_scale)
+        }
         Value::Vector(bits) => coerce_vector(Value::Vector(bits), ty),
-        Value::Date(v) => coerce_date_value(v, ty),
-        Value::Time(v) => coerce_time_value(v, ty),
-        Value::DateTime(v) => coerce_datetime_value(v, ty),
-        Value::DateTime2(v) => coerce_datetime_value(v, ty),
-        Value::SmallDateTime(v) => coerce_datetime_value(v, ty),
+        Value::Date(v) => coerce_date_value_with_options(v, ty, opts.target_temporal_scale),
+        Value::Time(v) => {
+            coerce_time_value_with_options(v, ty, opts.source_temporal_scale, opts.target_temporal_scale)
+        }
+        Value::DateTime(v) => coerce_datetime_value_with_kind(
+            v,
+            DateTimeKind::DateTime,
+            ty,
+            opts.source_temporal_scale,
+            opts.target_temporal_scale,
+        ),
+        Value::DateTime2(v) => coerce_datetime_value_with_kind(
+            v,
+            DateTimeKind::DateTime2,
+            ty,
+            opts.source_temporal_scale,
+            opts.target_temporal_scale,
+        ),
+        Value::SmallDateTime(v) => coerce_datetime_value_with_kind(
+            v,
+            DateTimeKind::SmallDateTime,
+            ty,
+            opts.source_temporal_scale,
+            opts.target_temporal_scale,
+        ),
         Value::DateTimeOffset(v) => {
-            if matches!(ty, DataType::Xml) {
-                Err(xml_conversion_not_allowed("datetimeoffset"))
-            } else {
-                coerce_string(&v, ty, dateformat)
-            }
+            coerce_datetimeoffset_value(&v, ty, dateformat, opts.source_temporal_scale, opts.target_temporal_scale)
         }
         Value::UniqueIdentifier(v) => coerce_uuid_value(v, ty),
-        Value::SqlVariant(inner) => coerce_value_to_type_with_dateformat(*inner, ty, dateformat),
+        Value::SqlVariant(inner) => coerce_value_to_type_with_options(*inner, ty, opts),
     }
 }
 
@@ -93,9 +327,11 @@ fn coerce_bit(v: bool, ty: &DataType) -> Result<Value, DbError> {
         )),
         DataType::Money => Ok(Value::Money(int_val as i128 * 10000)),
         DataType::SmallMoney => Ok(Value::SmallMoney(int_val * 10000)),
-        DataType::Char { .. } | DataType::VarChar { .. } => Ok(Value::VarChar(int_val.to_string())),
-        DataType::NChar { .. } | DataType::NVarChar { .. } => {
-            Ok(Value::NVarChar(int_val.to_string()))
+        DataType::Char { .. }
+        | DataType::VarChar { .. }
+        | DataType::NChar { .. }
+        | DataType::NVarChar { .. } => {
+            format_string_for_char_target(int_val.to_string(), ty, false, true)
         }
         DataType::Binary { .. } | DataType::VarBinary { .. } => {
             Ok(fit_numeric_be_bytes(&[u8::from(v)], ty))

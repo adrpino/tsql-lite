@@ -2687,3 +2687,110 @@ fn matrix_10_builtin_functions_edge_case_parity() {
         );
     }
 }
+
+// ============================================================================
+// MATRIX 11: CAST/CONVERT Tier 3 Parity (CHAR padding, UTF-16LE/CP1252,
+//            DATETIME style 0, DATETIMEOFFSET, temporal/decimal binary layouts,
+//            and strict Msg 529/8114/8115/8170/6354/9403 rejections)
+// ============================================================================
+#[test]
+fn matrix_11_cast_convert_tier3_parity() {
+    let engine = Engine::new();
+
+    // 1. CHAR(N)/NCHAR(N) right-padding + MONEY right-alignment + DATETIME style 0 + DATETIMEOFFSET(0)
+    let qr = exec_batch(
+        &engine,
+        "SELECT
+             CAST(CAST(42 AS INT) AS CHAR(8)) AS c_int,
+             CAST(CAST(12.35 AS MONEY) AS CHAR(8)) AS c_money,
+             CAST(CAST(12.35 AS SMALLMONEY) AS NCHAR(8)) AS c_smoney,
+             CAST(CAST('2025-06-15 14:30:45' AS DATETIME) AS VARCHAR(40)) AS dt_str,
+             CAST(CAST('2025-06-15 14:30:00' AS SMALLDATETIME) AS VARCHAR(40)) AS sdt_str,
+             CAST(CAST('2025-06-15 14:30:45.123' AS DATETIME2(3)) AS DATETIMEOFFSET(0)) AS dt2_dto,
+             CAST(CAST('2025-06-15' AS DATE) AS DATETIMEOFFSET(0)) AS d_dto,
+             CAST('' AS DATETIMEOFFSET(0)) AS empty_dto,
+             CAST(CAST(N'hello' AS NVARCHAR(20)) AS VARBINARY(16)) AS nv_vb,
+             CAST(CAST(0x68006500 AS VARBINARY(8)) AS NVARCHAR(20)) AS vb_nv,
+             CAST(CAST(0xFF AS VARBINARY(4)) AS VARCHAR(4)) AS vb_cp1252,
+             CAST(CAST(0xFF AS VARBINARY(4)) AS NVARCHAR(4)) AS vb_odd_utf16;",
+    )
+    .unwrap()
+    .unwrap();
+    let r = &qr.rows[0];
+    assert_eq!(r[0].to_string_value(), "42      ");
+    assert_eq!(r[1].to_string_value(), "   12.35");
+    assert_eq!(r[2].to_string_value(), "   12.35");
+    assert_eq!(r[3].to_string_value(), "Jun 15 2025  2:30PM");
+    assert_eq!(r[4].to_string_value(), "Jun 15 2025  2:30PM");
+    assert_eq!(r[5].to_string_value(), "2025-06-15 14:30:45 +00:00");
+    assert_eq!(r[6].to_string_value(), "2025-06-15 00:00:00 +00:00");
+    assert_eq!(r[7].to_string_value(), "1900-01-01 00:00:00 +00:00");
+    assert_eq!(
+        r[8],
+        tsql_lite_core::types::Value::VarBinary(vec![104, 0, 101, 0, 108, 0, 108, 0, 111, 0])
+    );
+    assert_eq!(r[9].to_string_value(), "he");
+    assert_eq!(r[10].to_string_value(), "ÿ");
+    assert_eq!(r[11].to_string_value(), "ÿ");
+
+    // 2. DATETIME/SMALLDATETIME <-> DECIMAL/FLOAT/MONEY/BIT & binary wire layouts
+    let qr2 = exec_batch(
+        &engine,
+        "SELECT
+             CAST(CAST('2025-06-15 14:30:45' AS DATETIME) AS BIT) AS dt_bit,
+             CAST(CAST('2025-06-15 14:30:45' AS DATETIME) AS DECIMAL(18,2)) AS dt_dec,
+             CAST(CAST(123.45 AS DECIMAL(10,2)) AS DATETIME) AS dec_dt,
+             CAST(CAST(-12.75 AS DECIMAL(10,2)) AS DATETIME) AS neg_dec_dt,
+             CAST(CAST('2025-06-15' AS DATE) AS VARBINARY(16)) AS d_vb,
+             CAST(CAST('2025-06-15 14:30:45' AS DATETIME) AS BINARY(8)) AS dt_b8,
+             CAST(CAST(123.45 AS DECIMAL(10,2)) AS VARBINARY(16)) AS dec_vb,
+             CAST(CAST('2025-06-15 14:30:45+02:00' AS DATETIMEOFFSET(0)) AS VARBINARY(16)) AS dto_vb,
+             CAST(CAST(0x01020304 AS BINARY(4)) AS SMALLDATETIME) AS b4_sdt;",
+    )
+    .unwrap()
+    .unwrap();
+    let r2 = &qr2.rows[0];
+    assert_eq!(r2[0], tsql_lite_core::types::Value::Bit(true));
+    assert_eq!(r2[1].to_string_value(), "45821.60");
+    assert_eq!(r2[2].to_string_value(), "1900-05-04 10:48:00");
+    assert_eq!(r2[3].to_string_value(), "1899-12-19 06:00:00");
+    assert_eq!(
+        r2[4],
+        tsql_lite_core::types::Value::VarBinary(vec![88, 72, 11])
+    );
+    assert_eq!(
+        r2[5],
+        tsql_lite_core::types::Value::Binary(vec![0, 0, 178, 253, 0, 239, 40, 156])
+    );
+    assert_eq!(
+        r2[6],
+        tsql_lite_core::types::Value::VarBinary(vec![10, 2, 0, 1, 57, 48, 0, 0])
+    );
+    assert_eq!(
+        r2[7],
+        tsql_lite_core::types::Value::VarBinary(vec![0, 245, 175, 0, 88, 72, 11, 120, 0])
+    );
+    assert_eq!(r2[8].to_string_value(), "1900-09-16 12:52:00");
+
+    // 3. Strict SQL Server error rejections (Msg 529 / 8114 / 8115 / 8152 / 8170 / 6354 / 9400)
+    for err_sql in [
+        "SELECT CAST(CAST(0 AS INT) AS DATE);",
+        "SELECT CAST(CAST(0 AS INT) AS DATETIME2(3));",
+        "SELECT CAST(CAST(0 AS BIGINT) AS DATE);",
+        "SELECT CAST(CAST('2025-06-15 14:30:45.123' AS DATETIME2(3)) AS INT);",
+        "SELECT CAST(CAST('2025-06-15 14:30:45.123' AS DATETIME2(3)) AS FLOAT);",
+        "SELECT CAST(CAST(0x01020304 AS BINARY(4)) AS FLOAT);",
+        "SELECT CAST(CAST(0x01020304 AS BINARY(4)) AS DECIMAL(18,2));",
+        "SELECT CAST(CAST(0x01020304 AS BINARY(4)) AS XML);",
+        "SELECT CAST(CAST(72623859790382856 AS BIGINT) AS CHAR(8));",
+        "SELECT CAST(CAST('12345678-1234-1234-1234-1234567890AB' AS UNIQUEIDENTIFIER) AS CHAR(8));",
+        "SELECT CAST(CAST('<Root a=\"1\"/>' AS XML) AS CHAR(8));",
+        "SELECT CAST(CAST('<Root a=\"1\"/>' AS XML) AS VARBINARY(16));",
+        "SELECT CAST(CAST('2025-06-15 14:30:45+02:00' AS DATETIMEOFFSET(0)) AS BINARY(8));",
+    ] {
+        assert!(
+            exec_batch(&engine, err_sql).is_err(),
+            "expected SQL Server error for: {err_sql}"
+        );
+    }
+}

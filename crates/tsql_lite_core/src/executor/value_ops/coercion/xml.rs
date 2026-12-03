@@ -171,6 +171,12 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
 /// quoting to double quotes.
 pub(crate) fn canonicalize_xml_fragment(s: &str) -> Result<String, DbError> {
     let s = s.strip_prefix('\u{FEFF}').unwrap_or(s);
+    if s.chars().any(|c| {
+        let cp = c as u32;
+        (cp < 0x20 && !matches!(cp, 0x09 | 0x0A | 0x0D)) || cp == 0xFFFE || cp == 0xFFFF
+    }) {
+        return Err(xml_parse_err("illegal xml character"));
+    }
     let bytes = s.as_bytes();
     let len = bytes.len();
     let mut i = 0;

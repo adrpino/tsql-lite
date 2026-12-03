@@ -374,9 +374,9 @@ pub fn lower_data_type(
             Ok(executor_ast::data_types::DataTypeSpec::Vector(dimensions))
         }
         ast::DataType::Date => Ok(executor_ast::data_types::DataTypeSpec::Date),
-        ast::DataType::Time => Ok(executor_ast::data_types::DataTypeSpec::Time),
+        ast::DataType::Time(s) => Ok(executor_ast::data_types::DataTypeSpec::Time(s)),
         ast::DataType::DateTime => Ok(executor_ast::data_types::DataTypeSpec::DateTime),
-        ast::DataType::DateTime2 => Ok(executor_ast::data_types::DataTypeSpec::DateTime2),
+        ast::DataType::DateTime2(s) => Ok(executor_ast::data_types::DataTypeSpec::DateTime2(s)),
         ast::DataType::Money => Ok(executor_ast::data_types::DataTypeSpec::Money),
         ast::DataType::SmallMoney => Ok(executor_ast::data_types::DataTypeSpec::SmallMoney),
         ast::DataType::UniqueIdentifier => {
@@ -385,7 +385,9 @@ pub fn lower_data_type(
         ast::DataType::SqlVariant => Ok(executor_ast::data_types::DataTypeSpec::SqlVariant),
         ast::DataType::RowVersion => Ok(executor_ast::data_types::DataTypeSpec::RowVersion),
         ast::DataType::Xml => Ok(executor_ast::data_types::DataTypeSpec::Xml),
-        ast::DataType::DateTimeOffset => Ok(executor_ast::data_types::DataTypeSpec::DateTimeOffset),
+        ast::DataType::DateTimeOffset(s) => {
+            Ok(executor_ast::data_types::DataTypeSpec::DateTimeOffset(s))
+        }
         ast::DataType::SmallDateTime => Ok(executor_ast::data_types::DataTypeSpec::SmallDateTime),
         ast::DataType::Image => Ok(executor_ast::data_types::DataTypeSpec::VarBinary(8000)),
         ast::DataType::Text => Ok(executor_ast::data_types::DataTypeSpec::VarChar(8000)),

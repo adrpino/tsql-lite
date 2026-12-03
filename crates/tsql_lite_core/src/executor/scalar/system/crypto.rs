@@ -47,12 +47,7 @@ pub(crate) fn eval_hashbytes(
         "SHA" | "SHA1" | "SHA_1" => Sha1::digest(&input_bytes).to_vec(),
         "SHA2_256" | "SHA256" => Sha256::digest(&input_bytes).to_vec(),
         "SHA2_512" | "SHA512" => Sha512::digest(&input_bytes).to_vec(),
-        _ => {
-            return Err(DbError::Execution(format!(
-                "Unsupported hash algorithm '{}'. Supported: MD5, SHA1, SHA2_256, SHA2_512",
-                algo
-            )))
-        }
+        _ => return Ok(Value::Null),
     };
 
     Ok(Value::VarBinary(hash_bytes))

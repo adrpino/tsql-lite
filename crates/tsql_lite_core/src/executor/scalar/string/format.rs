@@ -46,10 +46,12 @@ pub(crate) fn eval_concat_ws(
         ));
     }
     let sep_val = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
-    if sep_val.is_null() {
-        return Ok(Value::Null);
-    }
-    let sep = sep_val.to_string_value();
+    // SQL Server CONCAT_WS treats a NULL separator as an empty string (does not return NULL).
+    let sep = if sep_val.is_null() {
+        String::new()
+    } else {
+        sep_val.to_string_value()
+    };
     let mut parts = Vec::new();
     for arg in &args[1..] {
         let val = eval_expr(arg, row, ctx, catalog, storage, clock)?;
@@ -222,6 +224,8 @@ pub(crate) fn eval_isnumeric(
             let t = s.trim();
             if t.is_empty() {
                 false
+            } else if matches!(t, "." | "+" | "-" | "$") {
+                true
             } else {
                 let no_commas = t.replace(',', "");
                 let stripped = no_commas
@@ -284,38 +288,63 @@ pub(crate) fn eval_str(
         return Err(DbError::Execution("STR expects 1 to 3 arguments".into()));
     }
     let val = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
-    if val.is_null() {
-        return Ok(Value::Null);
-    }
-    let length = if args.len() >= 2 {
+    let length_raw = if args.len() >= 2 {
         let len_val = eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
         if len_val.is_null() {
             return Ok(Value::Null);
         }
-        len_val.to_integer_i64().unwrap_or(10) as usize
+        len_val.to_integer_i64().unwrap_or(10)
     } else {
         10
     };
-    let decimals = if args.len() == 3 {
-        eval_expr(&args[2], row, ctx, catalog, storage, clock)?
-            .to_integer_i64()
-            .unwrap_or(0) as usize
+    let decimals_raw = if args.len() == 3 {
+        let dec_val = eval_expr(&args[2], row, ctx, catalog, storage, clock)?;
+        if dec_val.is_null() {
+            0
+        } else {
+            dec_val.to_integer_i64().unwrap_or(0)
+        }
     } else {
         0
     };
 
-    let f = val.to_f64().unwrap_or(0.0);
-    let formatted = format!("{:.*}", decimals, f);
-    let trimmed = formatted.trim();
-    if trimmed.len() >= length {
-        Ok(Value::VarChar(trimmed.to_string()))
-    } else {
-        Ok(Value::VarChar(format!(
-            "{:>width$}",
-            trimmed,
-            width = length
-        )))
+    if val.is_null() || length_raw <= 0 || decimals_raw < 0 {
+        return Ok(Value::Null);
     }
+
+    let length = (length_raw as usize).min(8000);
+    let max_decimals = (decimals_raw as usize).min(16);
+
+    let f = val.to_f64().unwrap_or(0.0);
+    // Check integer-part width first; if even the rounded integer overflows `length`, return '***...'.
+    let int_only = format!("{:.0}", f);
+    if int_only.len() > length {
+        return Ok(Value::VarChar("*".repeat(length)));
+    }
+    // Determine how many decimal places can fit alongside the integer part and decimal point.
+    let effective_decimals = if max_decimals == 0 || int_only.len() + 2 > length {
+        0
+    } else {
+        max_decimals.min(length - int_only.len() - 1)
+    };
+    let formatted = format!("{:.*}", effective_decimals, f);
+    let trimmed = formatted.trim();
+    if trimmed.len() > length {
+        let rounded_int = format!("{:.0}", f);
+        if rounded_int.len() > length {
+            return Ok(Value::VarChar("*".repeat(length)));
+        }
+        return Ok(Value::VarChar(format!(
+            "{:>width$}",
+            rounded_int,
+            width = length
+        )));
+    }
+    Ok(Value::VarChar(format!(
+        "{:>width$}",
+        trimmed,
+        width = length
+    )))
 }
 
 pub(crate) fn eval_replicate(
@@ -334,9 +363,12 @@ pub(crate) fn eval_replicate(
     if val.is_null() || count.is_null() {
         return Ok(Value::Null);
     }
+    let n_raw = count.to_integer_i64().unwrap_or(0);
+    if n_raw < 0 {
+        return Ok(Value::Null);
+    }
     let s = val.to_string_value();
-    let n = count.to_integer_i64().unwrap_or(0).max(0) as usize;
-    Ok(Value::VarChar(s.repeat(n)))
+    Ok(Value::VarChar(s.repeat(n_raw as usize)))
 }
 
 pub(crate) fn eval_reverse(
@@ -413,8 +445,11 @@ pub(crate) fn eval_space(
     if val.is_null() {
         return Ok(Value::Null);
     }
-    let n = val.to_integer_i64().unwrap_or(0).max(0) as usize;
-    Ok(Value::VarChar(" ".repeat(n)))
+    let n_raw = val.to_integer_i64().unwrap_or(0);
+    if n_raw < 0 {
+        return Ok(Value::Null);
+    }
+    Ok(Value::VarChar(" ".repeat(n_raw as usize)))
 }
 
 pub(crate) fn eval_translate(
@@ -519,63 +554,42 @@ pub(crate) fn eval_string_escape(
     let val = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
     let type_val = eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
 
-    if val.is_null() || type_val.is_null() {
+    if type_val.is_null() {
+        return Err(DbError::Execution(
+            "Argument data type NULL is invalid for argument 2 of string_escape function.".into(),
+        ));
+    }
+
+    let escape_type = type_val.to_string_value().to_uppercase();
+    if escape_type != "JSON" {
+        return Err(DbError::Execution(
+            "An invalid value was specified for argument 2.".into(),
+        ));
+    }
+
+    if val.is_null() {
         return Ok(Value::Null);
     }
 
     let s = val.to_string_value();
-    let escape_type = type_val.to_string_value().to_uppercase();
-
-    if escape_type == "JSON" {
-        let mut result = String::with_capacity(s.len());
-        for c in s.chars() {
-            match c {
-                '"' => result.push_str("\\\""),
-                '\\' => result.push_str("\\\\"),
-                '\u{0008}' => result.push_str("\\b"),
-                '\u{000C}' => result.push_str("\\f"),
-                '\n' => result.push_str("\\n"),
-                '\r' => result.push_str("\\r"),
-                '\t' => result.push_str("\\t"),
-                _ if c.is_control() => {
-                    result.push_str(&format!("\\u{:04x}", c as u32));
-                }
-                _ => result.push(c),
+    let mut result = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => result.push_str("\\\""),
+            '\\' => result.push_str("\\\\"),
+            '/' => result.push_str("\\/"),
+            '\u{0008}' => result.push_str("\\b"),
+            '\u{000C}' => result.push_str("\\f"),
+            '\n' => result.push_str("\\n"),
+            '\r' => result.push_str("\\r"),
+            '\t' => result.push_str("\\t"),
+            _ if c.is_control() => {
+                result.push_str(&format!("\\u{:04x}", c as u32));
             }
+            _ => result.push(c),
         }
-        Ok(Value::NVarChar(result))
-    } else if escape_type == "HTML" || escape_type == "XML" {
-        let mut result = String::with_capacity(s.len());
-        for c in s.chars() {
-            match c {
-                '&' => result.push_str("&amp;"),
-                '<' => result.push_str("&lt;"),
-                '>' => result.push_str("&gt;"),
-                '"' => result.push_str("&quot;"),
-                '\'' => result.push_str("&apos;"),
-                _ => result.push(c),
-            }
-        }
-        Ok(Value::NVarChar(result))
-    } else if escape_type == "CSV" {
-        let mut result = String::with_capacity(s.len());
-        for c in s.chars() {
-            match c {
-                ',' => result.push_str("\\,"),
-                '"' => result.push_str("\\\""),
-                '\n' => result.push_str("\\n"),
-                '\r' => result.push_str("\\r"),
-                '\\' => result.push_str("\\\\"),
-                _ => result.push(c),
-            }
-        }
-        Ok(Value::NVarChar(result))
-    } else {
-        Err(DbError::Execution(format!(
-            "STRING_ESCAPE: unsupported escape type '{}'",
-            escape_type
-        )))
     }
+    Ok(Value::NVarChar(result))
 }
 
 fn format_integer(v: i64, fmt: &str) -> String {

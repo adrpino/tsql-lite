@@ -52,21 +52,26 @@ pub(crate) fn eval_substring(
         return Ok(Value::Null);
     }
 
-    let start_i = start.to_integer_i64().unwrap_or(1) as i32;
-    let len_i = length.to_integer_i64().unwrap_or(0) as i32;
+    let start_i = start.to_integer_i64().unwrap_or(1);
+    let len_i = length.to_integer_i64().unwrap_or(0);
+    if len_i < 0 {
+        return Err(DbError::Execution(
+            "Invalid length parameter passed to the substring function.".into(),
+        ));
+    }
 
     if let Value::Binary(ref bytes) | Value::VarBinary(ref bytes) = val {
         let start_idx = if start_i <= 0 {
             0
         } else {
-            (start_i as usize - 1).min(bytes.len())
+            ((start_i - 1) as usize).min(bytes.len())
         };
         let adj_len = if start_i <= 0 {
             (len_i + start_i - 1).max(0) as usize
         } else {
-            len_i.max(0) as usize
+            len_i as usize
         };
-        let end_idx = (start_idx + adj_len).min(bytes.len());
+        let end_idx = start_idx.saturating_add(adj_len).min(bytes.len());
         return Ok(Value::VarBinary(bytes[start_idx..end_idx].to_vec()));
     }
 
@@ -76,9 +81,14 @@ pub(crate) fn eval_substring(
     let start_idx = if start_i <= 0 {
         0
     } else {
-        (start_i as usize - 1).min(chars.len())
+        ((start_i - 1) as usize).min(chars.len())
     };
-    let end_idx = (start_idx + len_i.max(0) as usize).min(chars.len());
+    let adj_len = if start_i <= 0 {
+        (len_i + start_i - 1).max(0) as usize
+    } else {
+        len_i as usize
+    };
+    let end_idx = start_idx.saturating_add(adj_len).min(chars.len());
     let result: String = chars[start_idx..end_idx].iter().collect();
 
     match val {
@@ -140,22 +150,72 @@ pub(crate) fn eval_trim(
     left: bool,
     right: bool,
 ) -> Result<Value, DbError> {
-    if args.len() != 1 {
-        return Err(DbError::Execution("TRIM expects 1 argument".into()));
+    if args.is_empty() || args.len() > 2 {
+        return Err(DbError::Execution("TRIM expects 1 or 2 arguments".into()));
     }
     let val = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+    let trim_chars: Option<Vec<char>> = if args.len() == 2 {
+        let chars_val = eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
+        if chars_val.is_null() {
+            return Ok(Value::Null);
+        }
+        Some(chars_val.to_string_value().chars().collect())
+    } else {
+        None
+    };
     if val.is_null() {
         return Ok(Value::Null);
     }
     let s = val.to_string_value();
     let mut result = s.as_str();
-    if left {
-        result = result.trim_start();
-    }
-    if right {
-        result = result.trim_end();
+    match trim_chars {
+        Some(chars) => {
+            if left {
+                result = result.trim_start_matches(|c| chars.contains(&c));
+            }
+            if right {
+                result = result.trim_end_matches(|c| chars.contains(&c));
+            }
+        }
+        None => {
+            // SQL Server LTRIM/RTRIM/TRIM without explicit characters strip only ASCII space (0x20).
+            if left {
+                result = result.trim_start_matches(' ');
+            }
+            if right {
+                result = result.trim_end_matches(' ');
+            }
+        }
     }
     Ok(Value::VarChar(result.to_string()))
+}
+
+fn replace_case_insensitive(source: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return source.to_string();
+    }
+    let src_chars: Vec<char> = source.chars().collect();
+    let needle_lower: Vec<char> = needle.to_lowercase().chars().collect();
+    let src_lower: Vec<char> = src_chars
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let nlen = needle_lower.len();
+    if nlen == 0 || nlen > src_chars.len() {
+        return source.to_string();
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < src_chars.len() {
+        if i + nlen <= src_chars.len() && src_lower[i..i + nlen] == needle_lower[..] {
+            out.push_str(replacement);
+            i += nlen;
+        } else {
+            out.push(src_chars[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 pub(crate) fn eval_replace(
@@ -180,7 +240,7 @@ pub(crate) fn eval_replace(
     let s = val.to_string_value();
     let f = from.to_string_value();
     let t = to.to_string_value();
-    Ok(Value::VarChar(s.replace(&f, &t)))
+    Ok(Value::VarChar(replace_case_insensitive(&s, &f, &t)))
 }
 
 pub(crate) fn eval_left(
@@ -201,9 +261,14 @@ pub(crate) fn eval_left(
         return Ok(Value::Null);
     }
 
+    let n_raw = count.to_integer_i64().unwrap_or(0);
+    if n_raw < 0 {
+        return Err(DbError::Execution(
+            "Invalid length parameter passed to the left function.".into(),
+        ));
+    }
     let s = val.to_string_value();
-    let n = count.to_integer_i64().unwrap_or(0).max(0) as usize;
-    let result: String = s.chars().take(n).collect();
+    let result: String = s.chars().take(n_raw as usize).collect();
     Ok(Value::VarChar(result))
 }
 
@@ -225,10 +290,15 @@ pub(crate) fn eval_right(
         return Ok(Value::Null);
     }
 
+    let n_raw = count.to_integer_i64().unwrap_or(0);
+    if n_raw < 0 {
+        return Err(DbError::Execution(
+            "Invalid length parameter passed to the right function.".into(),
+        ));
+    }
     let s = val.to_string_value();
-    let n = count.to_integer_i64().unwrap_or(0).max(0) as usize;
     let chars: Vec<char> = s.chars().collect();
-    let start = chars.len().saturating_sub(n);
+    let start = chars.len().saturating_sub(n_raw as usize);
     let result: String = chars[start..].iter().collect();
     Ok(Value::VarChar(result))
 }
@@ -271,8 +341,13 @@ pub(crate) fn eval_char(
     if val.is_null() {
         return Ok(Value::Null);
     }
-    let code = val.to_integer_i64().unwrap_or(0) as u8;
-    Ok(Value::VarChar((code as char).to_string()))
+    let Some(code) = val.to_integer_i64() else {
+        return Ok(Value::Null);
+    };
+    if !(0..=255).contains(&code) {
+        return Ok(Value::Null);
+    }
+    Ok(Value::VarChar(((code as u8) as char).to_string()))
 }
 
 pub(crate) fn eval_nchar(
@@ -290,8 +365,13 @@ pub(crate) fn eval_nchar(
     if val.is_null() {
         return Ok(Value::Null);
     }
-    let code = val.to_integer_i64().unwrap_or(0) as u32;
-    if let Some(c) = std::char::from_u32(code) {
+    let Some(code) = val.to_integer_i64() else {
+        return Ok(Value::Null);
+    };
+    if !(0..=65535).contains(&code) {
+        return Ok(Value::Null);
+    }
+    if let Some(c) = std::char::from_u32(code as u32) {
         Ok(Value::NVarChar(c.to_string()))
     } else {
         Ok(Value::Null)
@@ -381,6 +461,6 @@ pub(crate) fn eval_unicode(
     if let Some(c) = s.chars().next() {
         Ok(Value::Int(c as i32))
     } else {
-        Ok(Value::Int(0))
+        Ok(Value::Null)
     }
 }

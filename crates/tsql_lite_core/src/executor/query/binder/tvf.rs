@@ -91,10 +91,14 @@ pub(super) fn bind_builtin_tvf(
     let string_val = eval_expr(&string_expr, &[], ctx, catalog, storage, clock)?;
     let separator_val = eval_expr(&separator_expr, &[], ctx, catalog, storage, clock)?;
 
-    // SQL Server validates the separator first (Msg 214 if NULL or non-string),
+    // SQL Server validates the separator first (Msg 214 if NULL, non-string, or not length 1),
     // even when the input string is NULL.
     let separator_str = match &separator_val {
-        Value::VarChar(s) | Value::NVarChar(s) | Value::Char(s) | Value::NChar(s) => s.clone(),
+        Value::VarChar(s) | Value::NVarChar(s) | Value::Char(s) | Value::NChar(s)
+            if s.chars().count() == 1 =>
+        {
+            s.clone()
+        }
         _ => {
             return Err(DbError::Execution(
                 "Procedure expects parameter 'separator' of type 'nchar(1)/nvarchar(1)'.".into(),
@@ -655,7 +659,10 @@ fn bind_openjson(
                 let path_expr = parse_expr_subquery_aware(&parts[1])?;
                 let path_val = eval_expr(&path_expr, &[], ctx, catalog, storage, clock)?;
                 match &path_val {
-                    Value::Null => None,
+                    Value::Null => return Err(DbError::Execution(
+                        "Argument data type NULL is invalid for argument 2 of OPENJSON function."
+                            .into(),
+                    )),
                     Value::VarChar(p) | Value::NVarChar(p) | Value::Char(p) | Value::NChar(p) => {
                         Some(navigate_json_path(&parsed, p)?)
                     }
@@ -687,7 +694,18 @@ fn bind_openjson(
         for item in items {
             let mut vals = Vec::with_capacity(schema_cols.len());
             for (_col_name, data_type, path, as_json) in &schema_cols {
-                let extracted = navigate_json_path(item, path).ok();
+                let extracted = match navigate_json_path(item, path) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        if path.trim().len() >= 7
+                            && path.trim()[..6].eq_ignore_ascii_case("strict")
+                            && path.trim().as_bytes()[6].is_ascii_whitespace()
+                        {
+                            return Err(e);
+                        }
+                        None
+                    }
+                };
                 let raw_val = match extracted {
                     None | Some(serde_json::Value::Null) => Value::Null,
                     Some(v) if *as_json => Value::NVarChar(v.to_string()),
@@ -917,9 +935,22 @@ fn openjson_to_rows(val: &serde_json::Value) -> Vec<StoredRow> {
     }
 }
 
-/// Navigate a JSON value using a SQL Server JSON path like '$.key.subkey' or '$[0]'.
+/// Navigate a JSON value using a SQL Server JSON path like '$.key.subkey', 'strict $.key', or '$[0]'.
 fn navigate_json_path(root: &serde_json::Value, path: &str) -> Result<serde_json::Value, DbError> {
-    let path = path.trim();
+    let mut path = path.trim();
+    let mut strict = false;
+    if path.len() > 6
+        && path[..6].eq_ignore_ascii_case("strict")
+        && path.as_bytes()[6].is_ascii_whitespace()
+    {
+        strict = true;
+        path = path[6..].trim_start();
+    } else if path.len() > 3
+        && path[..3].eq_ignore_ascii_case("lax")
+        && path.as_bytes()[3].is_ascii_whitespace()
+    {
+        path = path[3..].trim_start();
+    }
     if path == "$" {
         return Ok(root.clone());
     }
@@ -945,10 +976,15 @@ fn navigate_json_path(root: &serde_json::Value, path: &str) -> Result<serde_json
                         "OPENJSON: empty key in JSON path".into(),
                     ));
                 }
-                current = current
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
+                match current.get(&key) {
+                    Some(v) => current = v.clone(),
+                    None if strict => {
+                        return Err(DbError::Execution(
+                            "Property cannot be found on the specified JSON path.".into(),
+                        ))
+                    }
+                    None => current = serde_json::Value::Null,
+                }
             }
             Some('[') => {
                 chars.next(); // consume '['
@@ -967,7 +1003,15 @@ fn navigate_json_path(root: &serde_json::Value, path: &str) -> Result<serde_json
                         idx_str
                     ))
                 })?;
-                current = current.get(idx).cloned().unwrap_or(serde_json::Value::Null);
+                match current.get(idx) {
+                    Some(v) => current = v.clone(),
+                    None if strict => {
+                        return Err(DbError::Execution(
+                            "Property cannot be found on the specified JSON path.".into(),
+                        ))
+                    }
+                    None => current = serde_json::Value::Null,
+                }
             }
             _ => {
                 return Err(DbError::Execution(format!(

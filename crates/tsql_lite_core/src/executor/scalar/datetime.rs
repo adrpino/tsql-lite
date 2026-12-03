@@ -59,13 +59,176 @@ pub(crate) fn eval_dateadd(
     let date_str = date_val.to_string_value();
 
     let result = apply_dateadd(&part, num, &date_str, &ctx.options.dateformat)?;
-
+    let res_year = chrono::Datelike::year(&result);
     match date_val {
-        Value::Date(_) => Ok(Value::Date(result.date())),
-        Value::DateTime(_) => Ok(Value::DateTime(result)),
-        Value::DateTime2(_) => Ok(Value::DateTime2(result)),
-        _ => Ok(Value::DateTime(result)),
+        Value::Date(_) => {
+            if !(1..=9999).contains(&res_year) {
+                return Err(DbError::Execution(
+                    "Adding a value to a 'date' column caused an overflow.".into(),
+                ));
+            }
+            Ok(Value::Date(result.date()))
+        }
+        Value::DateTime(_) => {
+            if !(1753..=9999).contains(&res_year) {
+                return Err(DbError::Execution(
+                    "Adding a value to a 'datetime' column caused an overflow.".into(),
+                ));
+            }
+            Ok(Value::DateTime(result))
+        }
+        Value::DateTime2(_) => {
+            if !(1..=9999).contains(&res_year) {
+                return Err(DbError::Execution(
+                    "Adding a value to a 'datetime2' column caused an overflow.".into(),
+                ));
+            }
+            Ok(Value::DateTime2(result))
+        }
+        Value::SmallDateTime(_) => {
+            if !(1900..=2079).contains(&res_year) {
+                return Err(DbError::Execution(
+                    "Adding a value to a 'smalldatetime' column caused an overflow.".into(),
+                ));
+            }
+            Ok(Value::SmallDateTime(result))
+        }
+        _ => {
+            if !(1753..=9999).contains(&res_year) {
+                return Err(DbError::Execution(
+                    "Adding a value to a 'datetime' column caused an overflow.".into(),
+                ));
+            }
+            Ok(Value::DateTime(result))
+        }
     }
+}
+
+fn extract_nanosecond(val: &Value) -> u32 {
+    match val {
+        Value::DateTime(dt) | Value::DateTime2(dt) | Value::SmallDateTime(dt) => dt.nanosecond(),
+        Value::Time(t) => t.nanosecond(),
+        Value::Date(_) => 0,
+        _ => {
+            let s = val.to_string_value();
+            if let Some(dot) = s.rfind('.') {
+                let frac: String = s[dot + 1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .take(9)
+                    .collect();
+                if frac.is_empty() {
+                    return 0;
+                }
+                let padded = format!("{:0<9}", frac);
+                padded.parse::<u32>().unwrap_or(0)
+            } else {
+                0
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_datediff_i64(
+    args: &[Expr],
+    row: &[ContextTable],
+    ctx: &mut ExecutionContext,
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+    fn_name: &str,
+) -> Result<Option<i64>, DbError> {
+    if args.len() != 3 {
+        return Err(DbError::Execution(format!(
+            "{} expects 3 arguments",
+            fn_name
+        )));
+    }
+
+    let part = extract_datepart(&args[0])?;
+    let start_val = eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
+    let end_val = eval_expr(&args[2], row, ctx, catalog, storage, clock)?;
+    if start_val.is_null() || end_val.is_null() {
+        return Ok(None);
+    }
+    let start_str = start_val.to_string_value();
+    let end_str = end_val.to_string_value();
+
+    let (sy, sm, sd, sh, smi, ss) = parse_datetime_parts(&start_str, &ctx.options.dateformat)?;
+    let (ey, em, ed, ehi, emi, es) = parse_datetime_parts(&end_str, &ctx.options.dateformat)?;
+    let s_ns = extract_nanosecond(&start_val) as i64;
+    let e_ns = extract_nanosecond(&end_val) as i64;
+
+    let result: i64 = match part.as_str() {
+        "year" | "yy" | "yyyy" => (ey - sy) as i64,
+        "quarter" | "qq" | "q" => ((ey - sy) * 4 + ((em - 1) / 3 - (sm - 1) / 3)) as i64,
+        "month" | "mm" | "m" => ((ey - sy) * 12 + (em - sm)) as i64,
+        "week" | "wk" | "ww" => {
+            let start_days = date_to_days(sy, sm, sd);
+            let end_days = date_to_days(ey, em, ed);
+            let start_sunday = start_days - day_of_week_from_date(sy, sm, sd) as i64;
+            let end_sunday = end_days - day_of_week_from_date(ey, em, ed) as i64;
+            (end_sunday - start_sunday) / 7
+        }
+        "day" | "dd" | "d" | "dayofyear" | "dy" | "y" | "weekday" | "dw" | "w" => {
+            date_to_days(ey, em, ed) - date_to_days(sy, sm, sd)
+        }
+        "hour" | "hh" => {
+            let day_diff = date_to_days(ey, em, ed) - date_to_days(sy, sm, sd);
+            day_diff * 24 + (ehi - sh) as i64
+        }
+        "minute" | "mi" | "n" => {
+            let day_diff = date_to_days(ey, em, ed) - date_to_days(sy, sm, sd);
+            day_diff * 1440 + (ehi - sh) as i64 * 60 + (emi - smi) as i64
+        }
+        "second" | "ss" | "s" => {
+            let day_diff = date_to_days(ey, em, ed) - date_to_days(sy, sm, sd);
+            day_diff * 86400 + (ehi - sh) as i64 * 3600 + (emi - smi) as i64 * 60 + (es - ss) as i64
+        }
+        "millisecond" | "ms" => {
+            let day_diff = (date_to_days(ey, em, ed) - date_to_days(sy, sm, sd)) as i128;
+            let secs = day_diff * 86400
+                + (ehi - sh) as i128 * 3600
+                + (emi - smi) as i128 * 60
+                + (es - ss) as i128;
+            let ms = secs * 1000 + (e_ns / 1_000_000 - s_ns / 1_000_000) as i128;
+            i64::try_from(ms).map_err(|_| {
+                DbError::Execution(
+                    "The datediff_big function resulted in an overflow. The number of dateparts separating two date/time instances is too large.".into(),
+                )
+            })?
+        }
+        "microsecond" | "mcs" => {
+            let day_diff = (date_to_days(ey, em, ed) - date_to_days(sy, sm, sd)) as i128;
+            let secs = day_diff * 86400
+                + (ehi - sh) as i128 * 3600
+                + (emi - smi) as i128 * 60
+                + (es - ss) as i128;
+            let us = secs * 1_000_000 + (e_ns / 1_000 - s_ns / 1_000) as i128;
+            i64::try_from(us).map_err(|_| {
+                DbError::Execution(
+                    "The datediff_big function resulted in an overflow. The number of dateparts separating two date/time instances is too large.".into(),
+                )
+            })?
+        }
+        "nanosecond" | "ns" => {
+            let day_diff = (date_to_days(ey, em, ed) - date_to_days(sy, sm, sd)) as i128;
+            let secs = day_diff * 86400
+                + (ehi - sh) as i128 * 3600
+                + (emi - smi) as i128 * 60
+                + (es - ss) as i128;
+            let ns = secs * 1_000_000_000 + (e_ns - s_ns) as i128;
+            i64::try_from(ns).map_err(|_| {
+                DbError::Execution(
+                    "The datediff_big function resulted in an overflow. The number of dateparts separating two date/time instances is too large.".into(),
+                )
+            })?
+        }
+        _ => return Err(DbError::Execution(format!("unknown datepart '{}'", part))),
+    };
+
+    Ok(Some(result))
 }
 
 pub(crate) fn eval_datediff(
@@ -76,63 +239,15 @@ pub(crate) fn eval_datediff(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<Value, DbError> {
-    if args.len() != 3 {
-        return Err(DbError::Execution("DATEDIFF expects 3 arguments".into()));
-    }
-
-    let part = extract_datepart(&args[0])?;
-    let start_val = eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
-    let end_val = eval_expr(&args[2], row, ctx, catalog, storage, clock)?;
-    if start_val.is_null() || end_val.is_null() {
+    let Some(diff) = eval_datediff_i64(args, row, ctx, catalog, storage, clock, "DATEDIFF")? else {
         return Ok(Value::Null);
-    }
-    let start_str = start_val.to_string_value();
-    let end_str = end_val.to_string_value();
-
-    let (sy, sm, sd, sh, smi, ss) = parse_datetime_parts(&start_str, &ctx.options.dateformat)?;
-    let (ey, em, ed, ehi, emi, es) = parse_datetime_parts(&end_str, &ctx.options.dateformat)?;
-
-    let result = match part.as_str() {
-        "year" | "yy" | "yyyy" => ey - sy,
-        "quarter" | "qq" | "q" => (ey - sy) * 4 + ((em - 1) / 3 - (sm - 1) / 3),
-        "month" | "mm" | "m" => (ey - sy) * 12 + (em - sm),
-        "week" | "wk" | "ww" => {
-            let start_days = date_to_days(sy, sm, sd);
-            let end_days = date_to_days(ey, em, ed);
-            let start_sunday = start_days - day_of_week_from_date(sy, sm, sd) as i64;
-            let end_sunday = end_days - day_of_week_from_date(ey, em, ed) as i64;
-            ((end_sunday - start_sunday) / 7) as i32
-        }
-        "day" | "dd" | "d" | "dayofyear" | "dy" | "y" | "weekday" | "dw" | "w" => {
-            (date_to_days(ey, em, ed) - date_to_days(sy, sm, sd)) as i32
-        }
-        "hour" | "hh" => {
-            let day_diff = date_to_days(ey, em, ed) - date_to_days(sy, sm, sd);
-            (day_diff * 24 + (ehi - sh) as i64) as i32
-        }
-        "minute" | "mi" | "n" => {
-            let day_diff = date_to_days(ey, em, ed) - date_to_days(sy, sm, sd);
-            (day_diff * 1440 + (ehi - sh) as i64 * 60 + (emi - smi) as i64) as i32
-        }
-        "second" | "ss" | "s" => {
-            let day_diff = date_to_days(ey, em, ed) - date_to_days(sy, sm, sd);
-            (day_diff * 86400
-                + (ehi - sh) as i64 * 3600
-                + (emi - smi) as i64 * 60
-                + (es - ss) as i64) as i32
-        }
-        "millisecond" | "ms" => {
-            let day_diff = date_to_days(ey, em, ed) - date_to_days(sy, sm, sd);
-            ((day_diff * 86400
-                + (ehi - sh) as i64 * 3600
-                + (emi - smi) as i64 * 60
-                + (es - ss) as i64)
-                * 1000) as i32
-        }
-        _ => return Err(DbError::Execution(format!("unknown datepart '{}'", part))),
     };
-
-    Ok(Value::Int(result))
+    let res = i32::try_from(diff).map_err(|_| {
+        DbError::Execution(
+            "The datediff function resulted in an overflow. The number of dateparts separating two date/time instances is too large. Try to use datediff with a less precise datepart.".into(),
+        )
+    })?;
+    Ok(Value::Int(res))
 }
 
 pub(crate) fn eval_datepart(
@@ -182,10 +297,15 @@ pub(crate) fn eval_datepart(
             let jan1_dow = day_of_week_from_date(y, 1, 1) as i64;
             (((days - jan1) + jan1_dow) / 7 + 1) as i32
         }
+        "iso_week" | "isowk" | "isoww" => {
+            let nd = NaiveDate::from_ymd_opt(y, m as u32, d as u32)
+                .ok_or_else(|| DbError::Execution(format!("invalid date '{}'", date_str)))?;
+            chrono::Datelike::iso_week(&nd).week() as i32
+        }
         "quarter" | "qq" | "q" => (m - 1) / 3 + 1,
-        "millisecond" | "ms" => 0i32,
-        "microsecond" | "mcs" => 0i32,
-        "nanosecond" | "ns" => 0i32,
+        "millisecond" | "ms" => (extract_nanosecond(&date_val) / 1_000_000) as i32,
+        "microsecond" | "mcs" => (extract_nanosecond(&date_val) / 1_000) as i32,
+        "nanosecond" | "ns" => extract_nanosecond(&date_val) as i32,
         "tzoffset" | "tz" => extract_tzoffset_minutes(&date_str),
         _ => return Err(DbError::Execution(format!("unknown datepart '{}'", part))),
     };
@@ -542,9 +662,9 @@ pub(crate) fn eval_datediff_big(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<Value, DbError> {
-    match eval_datediff(args, row, ctx, catalog, storage, clock)? {
-        Value::Int(v) => Ok(Value::BigInt(v as i64)),
-        other => Ok(other),
+    match eval_datediff_i64(args, row, ctx, catalog, storage, clock, "DATEDIFF_BIG")? {
+        Some(v) => Ok(Value::BigInt(v)),
+        None => Ok(Value::Null),
     }
 }
 
@@ -599,6 +719,11 @@ pub(crate) fn eval_datetimefromparts(
         }
         vals.push(v.to_integer_i64().unwrap_or(0));
     }
+    if !(1753..=9999).contains(&vals[0]) {
+        return Err(DbError::Execution(
+            "Cannot construct data type datetime, some of the arguments have values which are not valid.".into(),
+        ));
+    }
     let date = chrono::NaiveDate::from_ymd_opt(vals[0] as i32, vals[1] as u32, vals[2] as u32)
         .ok_or_else(|| DbError::Execution("Invalid date arguments to DATETIMEFROMPARTS".into()))?;
     let dt = date
@@ -625,23 +750,27 @@ pub(crate) fn eval_datetime2fromparts(
             "DATETIME2FROMPARTS expects 8 arguments".into(),
         ));
     }
+    let prec_val = eval_expr(&args[7], row, ctx, catalog, storage, clock)?;
+    if prec_val.is_null() {
+        return Err(DbError::Execution(
+            "Scale argument is not valid. Valid expressions for data type datetime2 scale argument are integer constants and integer constant expressions.".into(),
+        ));
+    }
+    let prec_i = prec_val.to_integer_i64().ok_or_else(|| {
+        DbError::Execution("DATETIME2FROMPARTS precision must be an integer".into())
+    })?;
     let mut vals = Vec::with_capacity(8);
-    for a in args {
+    for a in &args[..7] {
         let v = eval_expr(a, row, ctx, catalog, storage, clock)?;
         if v.is_null() {
             return Ok(Value::Null);
         }
         vals.push(v.to_integer_i64().unwrap_or(0));
     }
+    vals.push(prec_i);
     let date = chrono::NaiveDate::from_ymd_opt(vals[0] as i32, vals[1] as u32, vals[2] as u32)
         .ok_or_else(|| DbError::Execution("Invalid date arguments to DATETIME2FROMPARTS".into()))?;
-    let precision = vals[7].clamp(0, 7) as u32;
-    let nanos = if precision == 0 {
-        0u32
-    } else {
-        let factor = 10u64.pow(9 - precision);
-        ((vals[6] as u64) * factor).min(999_999_999) as u32
-    };
+    let nanos = scale_fraction_to_nanos(vals[6], vals[7])?;
     let dt = date
         .and_hms_nano_opt(vals[3] as u32, vals[4] as u32, vals[5] as u32, nanos)
         .ok_or_else(|| DbError::Execution("Invalid time arguments to DATETIME2FROMPARTS".into()))?;
@@ -941,8 +1070,17 @@ pub(crate) fn eval_timefromparts(
             "TIMEFROMPARTS expects 5 arguments".into(),
         ));
     }
-    let mut vals = Vec::with_capacity(5);
-    for a in args {
+    let prec_val = eval_expr(&args[4], row, ctx, catalog, storage, clock)?;
+    if prec_val.is_null() {
+        return Err(DbError::Execution(
+            "Scale argument is not valid. Valid expressions for data type time scale argument are integer constants and integer constant expressions.".into(),
+        ));
+    }
+    let prec = prec_val
+        .to_integer_i64()
+        .ok_or_else(|| DbError::Execution("TIMEFROMPARTS arguments must be integers".into()))?;
+    let mut vals = Vec::with_capacity(4);
+    for a in &args[..4] {
         let v = eval_expr(a, row, ctx, catalog, storage, clock)?;
         if v.is_null() {
             return Ok(Value::Null);
@@ -951,7 +1089,7 @@ pub(crate) fn eval_timefromparts(
             DbError::Execution("TIMEFROMPARTS arguments must be integers".into())
         })?);
     }
-    let (h, m, s, frac, prec) = (vals[0], vals[1], vals[2], vals[3], vals[4]);
+    let (h, m, s, frac) = (vals[0], vals[1], vals[2], vals[3]);
     let nanos = scale_fraction_to_nanos(frac, prec)?;
     let time = chrono::NaiveTime::from_hms_nano_opt(h as u32, m as u32, s as u32, nanos)
         .ok_or_else(|| DbError::Execution("Cannot construct time from invalid parts".into()))?;

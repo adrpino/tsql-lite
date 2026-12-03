@@ -376,9 +376,11 @@ impl SumAcc {
                     self.sum_i128 += *raw;
                 } else {
                     let max_scale = self.current_scale.max(*scale);
-                    self.sum_i128 =
-                        super::value_helpers::rescale_raw(self.sum_i128, self.current_scale, max_scale)
-                            + super::value_helpers::rescale_raw(*raw, *scale, max_scale);
+                    self.sum_i128 = super::value_helpers::rescale_raw(
+                        self.sum_i128,
+                        self.current_scale,
+                        max_scale,
+                    ) + super::value_helpers::rescale_raw(*raw, *scale, max_scale);
                     self.current_scale = max_scale;
                 }
             }
@@ -637,6 +639,7 @@ pub fn eval_aggregate_string_agg(
 
     let separator = eval_expr(separator_expr, &[], ctx, catalog, storage, clock)?;
     let separator_str = match separator {
+        Value::Null => String::new(),
         Value::VarChar(s) => s,
         Value::NVarChar(s) => s,
         Value::Char(s) => s,

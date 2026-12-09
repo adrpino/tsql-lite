@@ -5,6 +5,7 @@ use std::fmt;
 pub enum Expected {
     Keyword(Keyword),
     Description(&'static str),
+    ReservedKeyword(String),
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +47,11 @@ impl ParseError {
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for e in &self.expected {
+            if let Expected::ReservedKeyword(kw) = e {
+                return write!(f, "Incorrect syntax near the keyword '{kw}'.");
+            }
+        }
         write!(f, "parse error at token {}", self.position)?;
         if !self.expected.is_empty() {
             let expected_strs: Vec<String> = self
@@ -54,6 +60,7 @@ impl fmt::Display for ParseError {
                 .map(|e| match e {
                     Expected::Keyword(kw) => format!("keyword {}", kw),
                     Expected::Description(d) => d.to_string(),
+                    Expected::ReservedKeyword(kw) => format!("reserved keyword '{}'", kw),
                 })
                 .collect();
             write!(f, ", expected: {}", expected_strs.join(", "))?;

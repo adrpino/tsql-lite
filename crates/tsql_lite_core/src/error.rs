@@ -123,7 +123,13 @@ pub enum DbError {
 impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DbError::Parse(s) => write!(f, "Incorrect syntax near '{s}'."),
+            DbError::Parse(s) => {
+                if let Some(idx) = s.find("Incorrect syntax near the keyword '") {
+                    f.write_str(&s[idx..])
+                } else {
+                    write!(f, "Incorrect syntax near '{s}'.")
+                }
+            }
             DbError::Semantic(s) => f.write_str(s),
             DbError::Execution(s) => write!(f, "execution error: {s}"),
             DbError::Storage(s) => f.write_str(s),
@@ -266,7 +272,13 @@ impl DbError {
 
     pub fn number(&self) -> i32 {
         match self {
-            DbError::Parse(_) => 102,
+            DbError::Parse(s) => {
+                if s.contains("Incorrect syntax near the keyword '") {
+                    156
+                } else {
+                    102
+                }
+            }
             DbError::SchemaNotFound { .. }
             | DbError::TableNotFound { .. }
             | DbError::ObjectNotFound { .. }

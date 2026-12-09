@@ -33,15 +33,7 @@ pub fn parse_create(parser: &mut Parser) -> ParseResult<CreateStmt> {
 }
 
 pub fn parse_column_def(parser: &mut Parser) -> ParseResult<ColumnDef> {
-    let name = if let Some(tok) = parser.next() {
-        match tok {
-            Token::Identifier(id) => id.clone(),
-            Token::Keyword(k) => k.as_ref().to_string(),
-            _ => return parser.backtrack(Expected::Description("column name")),
-        }
-    } else {
-        return parser.backtrack(Expected::Description("column name"));
-    };
+    let name = parser.parse_unreserved_ident("column name")?;
     let data_type = if matches!(parser.peek(), Some(Token::Keyword(Keyword::As))) {
         DataType::SqlVariant
     } else {

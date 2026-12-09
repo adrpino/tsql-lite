@@ -3,11 +3,21 @@ use crate::parser::token::Keyword;
 
 /// Direct byte-dispatch T-SQL lexer (zero combinator backtracking).
 pub fn lex(input: &mut &str, quoted_identifier: bool) -> Result<Vec<Token>, &'static str> {
+    let (tokens, _) = lex_with_delimited(input, quoted_identifier)?;
+    Ok(tokens)
+}
+
+pub fn lex_with_delimited(
+    input: &mut &str,
+    quoted_identifier: bool,
+) -> Result<(Vec<Token>, Vec<bool>), &'static str> {
     let s = *input;
     let bytes = s.as_bytes();
     let len = bytes.len();
     let mut pos = 0;
-    let mut tokens = Vec::with_capacity((len / 5).max(8));
+    let cap = (len / 5).max(8);
+    let mut tokens = Vec::with_capacity(cap);
+    let mut delimited = Vec::with_capacity(cap);
 
     while pos < len {
         let b = bytes[pos];
@@ -205,6 +215,8 @@ pub fn lex(input: &mut &str, quoted_identifier: bool) -> Result<Vec<Token>, &'st
                 if let Some((content, next_pos)) = scan_delimited(s, bytes, pos, b'"') {
                     if quoted_identifier {
                         tokens.push(Token::Identifier(content));
+                        delimited.resize(tokens.len(), false);
+                        *delimited.last_mut().unwrap() = true;
                     } else {
                         tokens.push(Token::String(content));
                     }
@@ -217,6 +229,8 @@ pub fn lex(input: &mut &str, quoted_identifier: bool) -> Result<Vec<Token>, &'st
             b'[' => {
                 if let Some((content, next_pos)) = scan_delimited(s, bytes, pos, b']') {
                     tokens.push(Token::Identifier(content));
+                    delimited.resize(tokens.len(), false);
+                    *delimited.last_mut().unwrap() = true;
                     pos = next_pos;
                 } else {
                     break;
@@ -282,8 +296,9 @@ pub fn lex(input: &mut &str, quoted_identifier: bool) -> Result<Vec<Token>, &'st
         }
     }
 
+    delimited.resize(tokens.len(), false);
     *input = &s[pos..];
-    Ok(tokens)
+    Ok((tokens, delimited))
 }
 
 #[inline]

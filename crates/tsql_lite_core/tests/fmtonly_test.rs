@@ -30,19 +30,19 @@ fn test_set_fmtonly_with_join_metadata() {
         .exec("CREATE TABLE a (id INT, val VARCHAR(10))")
         .unwrap();
     engine
-        .exec("CREATE TABLE b (id INT, desc VARCHAR(10))")
+        .exec("CREATE TABLE b (id INT, [desc] VARCHAR(10))")
         .unwrap();
     engine.exec("INSERT INTO a VALUES (1, 'x')").unwrap();
     engine.exec("INSERT INTO b VALUES (1, 'y')").unwrap();
 
     let result_normal = engine
-        .query("SELECT a.id, b.desc FROM a JOIN b ON a.id = b.id")
+        .query("SELECT a.id, b.[desc] FROM a JOIN b ON a.id = b.id")
         .unwrap();
 
     engine.exec("SET FMTONLY ON").unwrap();
 
     let result = engine
-        .query("SELECT a.id, b.desc FROM a JOIN b ON a.id = b.id")
+        .query("SELECT a.id, b.[desc] FROM a JOIN b ON a.id = b.id")
         .unwrap();
 
     assert_eq!(result_normal.columns, result.columns);

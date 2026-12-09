@@ -66,8 +66,22 @@ pub fn parse_primary(parser: &mut Parser) -> ParseResult<Expr> {
             })
         }
         Some(Token::Identifier(id)) => {
+            let pos = parser.save();
+            let is_delim = parser.is_delimited_at(pos);
             let id = id.clone();
             let _ = parser.next();
+            let is_call_or_static = matches!(
+                parser.peek(),
+                Some(Token::LParen) | Some(Token::Operator(_))
+            ) && (matches!(parser.peek(), Some(Token::LParen))
+                || matches!(parser.peek(), Some(Token::Operator(op)) if op == "::"));
+            if !is_delim
+                && !is_call_or_static
+                && crate::parser::token::is_reserved_tsql_keyword_str(&id)
+                && !crate::parser::token::is_bare_expression_keyword_str(&id)
+            {
+                return Err(parser.reserved_keyword_error(pos, &id));
+            }
             parse_identifier_or_function(parser, id)
         }
         Some(Token::Keyword(k)) if *k == Keyword::Null => {
@@ -207,12 +221,23 @@ pub fn parse_primary(parser: &mut Parser) -> ParseResult<Expr> {
         Some(Token::Keyword(k))
             if matches!(parser.peek_at(1), Some(Token::LParen) | Some(Token::Dot)) =>
         {
-            let name = k.as_ref().to_string().to_lowercase();
+            let pos = parser.save();
+            let kw = *k;
+            let next_is_dot = matches!(parser.peek_at(1), Some(Token::Dot));
+            if next_is_dot && kw.is_reserved() {
+                return Err(parser.reserved_keyword_error(pos, kw.as_sql()));
+            }
+            let name = kw.as_ref().to_string().to_lowercase();
             let _ = parser.next();
             parse_identifier_or_function(parser, name)
         }
         Some(Token::Keyword(k)) => {
-            let name = k.as_ref().to_string().to_lowercase();
+            let pos = parser.save();
+            let kw = *k;
+            if kw.is_reserved() && !kw.is_bare_expression_keyword() {
+                return Err(parser.reserved_keyword_error(pos, kw.as_sql()));
+            }
+            let name = kw.as_ref().to_string().to_lowercase();
             let _ = parser.next();
             Ok(Expr::Identifier(name))
         }
@@ -447,17 +472,21 @@ fn parse_identifier_or_function(parser: &mut Parser, name: String) -> ParseResul
     loop {
         if matches!(parser.peek(), Some(Token::Dot)) {
             let _ = parser.next();
-            if let Some(tok) = parser.next() {
-                match tok {
-                    Token::Identifier(next_id) => parts.push(next_id.clone()),
-                    Token::Keyword(k) => parts.push(k.as_ref().to_string()),
-                    Token::Star => {
-                        return Ok(Expr::QualifiedWildcard(parts));
-                    }
-                    _ => return parser.backtrack(Expected::Description("identifier")),
-                }
+            if matches!(parser.peek(), Some(Token::Star)) {
+                let _ = parser.next();
+                return Ok(Expr::QualifiedWildcard(parts));
+            }
+            // SQL Server allows qualified pseudo-columns `t.IDENTITYCOL` and `t.ROWGUIDCOL`.
+            if matches!(parser.peek(), Some(Token::Keyword(Keyword::IdentityCol))) {
+                let _ = parser.next();
+                parts.push("IDENTITYCOL".to_string());
+            } else if matches!(parser.peek(), Some(Token::Identifier(id)) if id.eq_ignore_ascii_case("ROWGUIDCOL"))
+            {
+                let _ = parser.next();
+                parts.push("ROWGUIDCOL".to_string());
             } else {
-                return parser.backtrack(Expected::Description("identifier"));
+                let next_part = parser.parse_unreserved_ident("identifier")?;
+                parts.push(next_part);
             }
         } else if matches!(parser.peek(), Some(Token::Operator(op)) if op == "::") {
             // T-SQL static CLR/spatial type method call: `geometry::STGeomFromText(...)`

@@ -2817,3 +2817,137 @@ fn matrix_11_cast_convert_tier3_parity() {
     assert_eq!(rr[5].to_integer_i64(), Some(2025));
     assert_eq!(rr[6].to_integer_i64(), Some(1));
 }
+
+// ============================================================================
+// MATRIX 12: SQL Server Reserved Keywords Rejected Unbracketed (Msg 156),
+//            Allowed Bracketed/Quoted, Contextual Keywords Still Allowed
+// ============================================================================
+#[test]
+fn matrix_12_reserved_keywords_rejected_unbracketed_allowed_bracketed() {
+    let engine = Engine::new();
+
+    // 1. Exact procedure/temp-table reproduction with unbracketed ROWCOUNT must fail with Msg 156
+    let err = tsql_lite_core::parse_batch(
+        "CREATE PROCEDURE dbo.usp_CheckCounts AS BEGIN
+             CREATE TABLE #T (RowCount INT);
+             INSERT INTO #T (RowCount) VALUES (1);
+             SELECT COUNT(*) FROM #T;
+         END;",
+    )
+    .expect_err("expected Msg 156 parse error for unbracketed RowCount column");
+    assert_eq!(err.number(), 156, "expected Msg 156, got: {err}");
+    assert!(
+        err.to_string().contains("Incorrect syntax near the keyword"),
+        "unexpected error text: {err}"
+    );
+
+    // 2. Broad family of SQL Server reserved keywords rejected unbracketed across DDL, DML, queries, and aliases
+    let reserved_sample = [
+        "RowCount",
+        "ReadText",
+        "WriteText",
+        "Holdlock",
+        "LineNo",
+        "IdentityCol",
+        "RowGuidCol",
+        "File",
+        "Percent",
+        "Option",
+        "Public",
+        "Key",
+        "Order",
+        "Group",
+        "Table",
+        "User",
+        "Grant",
+        "Deny",
+        "Revoke",
+        "Waitfor",
+        "Goto",
+        "Dbcc",
+        "Offsets",
+        "Tablesample",
+    ];
+    for kw in reserved_sample {
+        let mut cases = vec![
+            format!("CREATE TABLE #T ({kw} INT);"),
+            format!("INSERT INTO #T ({kw}) VALUES (1);"),
+            format!("UPDATE #T SET {kw} = 1;"),
+            format!("SELECT 1 AS {kw};"),
+            format!("ALTER TABLE #T ADD {kw} INT;"),
+            format!("ALTER TABLE #T DROP COLUMN {kw};"),
+        ];
+        if !kw.eq_ignore_ascii_case("IdentityCol") && !kw.eq_ignore_ascii_case("RowGuidCol") {
+            cases.push(format!("SELECT t.{kw} FROM #T t;"));
+        }
+        for sql in cases {
+            let err = tsql_lite_core::parse_batch(&sql)
+                .expect_err(&format!("expected parse failure for unbracketed {kw}: {sql}"));
+            assert_eq!(
+                err.number(),
+                156,
+                "expected Msg 156 for {sql}, got {}: {err}",
+                err.number()
+            );
+        }
+    }
+
+    // 3. Bare expression position rejects reserved keywords (except standalone expression keywords like USER / IDENTITYCOL)
+    for kw in ["RowCount", "ReadText", "WriteText", "Holdlock", "LineNo", "File", "Percent"] {
+        let sql = format!("SELECT {kw} FROM #T;");
+        let err = tsql_lite_core::parse_batch(&sql)
+            .expect_err(&format!("expected parse failure for bare {sql}"));
+        assert_eq!(err.number(), 156, "expected Msg 156 for {sql}, got: {err}");
+    }
+
+    // 4. Bracketed [...] and double-quoted "..." forms MUST succeed end-to-end
+    let qr = exec_batch(
+        &engine,
+        "CREATE TABLE #Bracketed (
+             [RowCount] INT,
+             [ReadText] INT,
+             [Holdlock] INT,
+             [IdentityCol] INT,
+             [RowGuidCol] INT,
+             [File] INT,
+             \"Percent\" INT
+         );
+         INSERT INTO #Bracketed ([RowCount], [ReadText], [Holdlock], [IdentityCol], [RowGuidCol], [File], \"Percent\")
+         VALUES (1, 2, 3, 4, 5, 6, 7);
+         UPDATE #Bracketed SET [RowCount] = 10 WHERE [File] = 6;
+         SELECT b.[RowCount] AS [RowCount], b.[ReadText] AS [Key], b.[File] AS \"Order\"
+         FROM #Bracketed b;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(qr.rows[0][0].to_integer_i64(), Some(10));
+    assert_eq!(qr.rows[0][1].to_integer_i64(), Some(2));
+    assert_eq!(qr.rows[0][2].to_integer_i64(), Some(6));
+
+    // 5. Contextual (non-reserved) keywords remain valid unbracketed, and special niladic/function keywords still work
+    let qr2 = exec_batch(
+        &engine,
+        "CREATE TABLE #Contextual (
+             Type INT,
+             Value INT,
+             Date INT,
+             Time INT,
+             Row INT,
+             Rows INT,
+             Source INT,
+             Output INT,
+             Offset INT,
+             Precision INT
+         );
+         INSERT INTO #Contextual (Type, Value, Date, Time, Row, Rows, Source, Output, Offset, Precision)
+         VALUES (1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+         SELECT c.Type AS Type, c.Value Value, CURRENT_USER AS CurUser, LEFT('abc', 2) AS L2
+         FROM #Contextual c;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(qr2.rows[0][0].to_integer_i64(), Some(1));
+    assert_eq!(qr2.rows[0][1].to_integer_i64(), Some(2));
+    assert!(!qr2.rows[0][2].is_null());
+    assert_eq!(qr2.rows[0][3].to_string_value(), "ab");
+}

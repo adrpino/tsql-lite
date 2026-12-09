@@ -1,9 +1,12 @@
 use crate::parser::ast::Token;
 use crate::parser::error::{Expected, ParseError, ParseResult};
-use crate::parser::token::Keyword;
+use crate::parser::token::{is_reserved_tsql_keyword_str, Keyword};
 
 pub struct Parser {
     tokens: Vec<Token>,
+    /// True at index `i` when `tokens[i]` originated from a bracketed (`[...]`) or double-quoted
+    /// (`"..."`) delimited identifier.
+    delimited: Vec<bool>,
     position: usize,
     depth: usize,
 }
@@ -12,10 +15,65 @@ const MAX_PARSER_DEPTH: usize = 32;
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
+        let len = tokens.len();
         Self {
             tokens,
+            delimited: vec![false; len],
             position: 0,
             depth: 0,
+        }
+    }
+
+    pub fn new_with_delimited(tokens: Vec<Token>, mut delimited: Vec<bool>) -> Self {
+        delimited.resize(tokens.len(), false);
+        Self {
+            tokens,
+            delimited,
+            position: 0,
+            depth: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_delimited_at(&self, pos: usize) -> bool {
+        self.delimited.get(pos).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn is_peek_delimited(&self) -> bool {
+        self.is_delimited_at(self.position)
+    }
+
+    pub fn reserved_keyword_error(&self, pos: usize, kw: &str) -> ParseError {
+        ParseError::new(pos).expected(Expected::ReservedKeyword(kw.to_string()))
+    }
+
+    /// Consumes a single unbracketed non-reserved identifier or any bracketed/quoted identifier.
+    /// Rejects unbracketed SQL Server reserved keywords with a Msg 156 syntax error.
+    pub fn parse_unreserved_ident(&mut self, desc: &'static str) -> ParseResult<String> {
+        let pos = self.position;
+        let is_delim = self.is_delimited_at(pos);
+        match self.next() {
+            Some(Token::Identifier(id)) => {
+                let id = id.clone();
+                if !is_delim && is_reserved_tsql_keyword_str(&id) {
+                    return Err(self.reserved_keyword_error(pos, &id));
+                }
+                Ok(id)
+            }
+            Some(Token::Keyword(k)) => {
+                let k = *k;
+                if k.is_reserved() {
+                    return Err(self.reserved_keyword_error(pos, k.as_sql()));
+                }
+                Ok(k.as_sql().to_string())
+            }
+            Some(tok) => Err(ParseError::new(pos)
+                .expected_desc(desc)
+                .found(token_display(tok))),
+            None => Err(ParseError::new(pos)
+                .expected_desc(desc)
+                .found("end of input".to_string())),
         }
     }
 

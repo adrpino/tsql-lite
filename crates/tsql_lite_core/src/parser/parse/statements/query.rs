@@ -1236,10 +1236,17 @@ fn parse_optional_alias(parser: &mut Parser) -> Option<String> {
     match parser.peek() {
         Some(Token::Keyword(Keyword::As)) => {
             let _ = parser.next();
+            let pos = parser.save();
+            let is_delim = parser.is_delimited_at(pos);
             match parser.next() {
-                Some(Token::Identifier(alias)) => Some(alias.clone()),
+                Some(Token::Identifier(alias))
+                    if is_delim
+                        || !crate::parser::token::is_reserved_tsql_keyword_str(alias) =>
+                {
+                    Some(alias.clone())
+                }
                 Some(Token::String(alias)) => Some(alias.clone()),
-                Some(Token::Keyword(kw)) => Some(kw.as_ref().to_string()),
+                Some(Token::Keyword(kw)) if !kw.is_reserved() => Some(kw.as_ref().to_string()),
                 _ => {
                     parser.restore(saved);
                     None
@@ -1247,7 +1254,8 @@ fn parse_optional_alias(parser: &mut Parser) -> Option<String> {
             }
         }
         Some(Token::Keyword(k))
-            if !crate::parser::parse::expressions::is_stop_keyword(k.as_sql()) =>
+            if !k.is_reserved()
+                && !crate::parser::parse::expressions::is_stop_keyword(k.as_sql()) =>
         {
             match parser.next() {
                 Some(Token::Identifier(alias)) => Some(alias.clone()),
@@ -1260,12 +1268,14 @@ fn parse_optional_alias(parser: &mut Parser) -> Option<String> {
             }
         }
         Some(Token::Identifier(alias))
-            if !(crate::parser::parse::expressions::is_stop_keyword(alias)
-                || (alias.eq_ignore_ascii_case("OPTION")
-                    && matches!(parser.peek_at(1), Some(Token::LParen)))
-                || (alias.eq_ignore_ascii_case("WINDOW")
-                    && matches!(parser.peek_at(1), Some(Token::Identifier(_)))
-                    && matches!(parser.peek_at(2), Some(Token::Keyword(Keyword::As))))) =>
+            if (parser.is_peek_delimited()
+                || (!crate::parser::token::is_reserved_tsql_keyword_str(alias)
+                    && !(crate::parser::parse::expressions::is_stop_keyword(alias)
+                        || (alias.eq_ignore_ascii_case("OPTION")
+                            && matches!(parser.peek_at(1), Some(Token::LParen)))
+                        || (alias.eq_ignore_ascii_case("WINDOW")
+                            && matches!(parser.peek_at(1), Some(Token::Identifier(_)))
+                            && matches!(parser.peek_at(2), Some(Token::Keyword(Keyword::As))))))) =>
         {
             let alias = alias.clone();
             let _ = parser.next();
@@ -1290,7 +1300,9 @@ fn parse_required_alias(parser: &mut Parser) -> ParseResult<String> {
 pub fn parse_select_item(parser: &mut Parser) -> ParseResult<SelectItem> {
     // T-SQL column alias assignment syntax: `SELECT alias = expr` (distinct from `@var = expr`)
     if let Some(Token::Identifier(alias)) = parser.peek() {
+        let is_delim = parser.is_peek_delimited();
         if !alias.starts_with('@')
+            && (is_delim || !crate::parser::token::is_reserved_tsql_keyword_str(alias))
             && !crate::parser::parse::expressions::is_stop_keyword(alias)
             && matches!(parser.peek_at(1), Some(Token::Operator(op)) if op == "=")
         {
@@ -1308,13 +1320,29 @@ pub fn parse_select_item(parser: &mut Parser) -> ParseResult<SelectItem> {
     let alias = if let Some(Token::Keyword(k)) = parser.peek() {
         if *k == Keyword::As {
             let _ = parser.next();
+            let pos = parser.save();
+            let is_delim = parser.is_delimited_at(pos);
             match parser.next() {
-                Some(Token::Identifier(alias)) => Some(alias.clone()),
+                Some(Token::Identifier(alias)) => {
+                    let alias = alias.clone();
+                    if !is_delim && crate::parser::token::is_reserved_tsql_keyword_str(&alias) {
+                        return Err(parser.reserved_keyword_error(pos, &alias));
+                    }
+                    Some(alias)
+                }
                 Some(Token::String(alias)) | Some(Token::NString(alias)) => Some(alias.clone()),
-                Some(Token::Keyword(kw)) => Some(kw.as_ref().to_string()),
+                Some(Token::Keyword(kw)) => {
+                    let kw = *kw;
+                    if kw.is_reserved() {
+                        return Err(parser.reserved_keyword_error(pos, kw.as_sql()));
+                    }
+                    Some(kw.as_ref().to_string())
+                }
                 _ => return parser.backtrack(Expected::Description("alias")),
             }
-        } else if !crate::parser::parse::expressions::is_stop_keyword(k.as_sql()) {
+        } else if !k.is_reserved()
+            && !crate::parser::parse::expressions::is_stop_keyword(k.as_sql())
+        {
             match parser.next() {
                 Some(Token::Identifier(id)) => Some(id.clone()),
                 Some(Token::Keyword(kw)) => Some(kw.as_ref().to_string()),
@@ -1323,14 +1351,13 @@ pub fn parse_select_item(parser: &mut Parser) -> ParseResult<SelectItem> {
         } else {
             None
         }
-    } else if let Some(Token::Identifier(alias)) = parser.peek() {
-        // Unquoted SQL keywords are lexed as Token::Keyword, so any Token::Identifier whose
-        // text matches a SQL keyword (e.g. [Group], [Order]) was explicitly delimited and is a
-        // valid column alias. Still guard contextual OPTION(...) query hints.
-        if !(alias.eq_ignore_ascii_case("OPTION")
-            && matches!(parser.peek_at(1), Some(Token::LParen)))
+    } else if let Some(Token::Identifier(id)) = parser.peek() {
+        let is_delim = parser.is_peek_delimited();
+        if is_delim
+            || (!crate::parser::token::is_reserved_tsql_keyword_str(id)
+                && !crate::parser::parse::expressions::is_stop_keyword(id))
         {
-            let alias = alias.clone();
+            let alias = id.clone();
             let _ = parser.next();
             Some(alias)
         } else {
@@ -1365,10 +1392,29 @@ pub fn parse_multipart_name(parser: &mut Parser) -> ParseResult<Vec<String>> {
     if matches!(parser.peek(), Some(Token::Dot)) {
         let _ = parser.next();
     }
+    let first_pos = parser.save();
+    let first_delim = parser.is_delimited_at(first_pos);
+    let first_followed_by_lparen = matches!(parser.peek_at(1), Some(Token::LParen));
     if let Some(tok) = parser.next() {
         match tok {
-            Token::Identifier(id) | Token::Variable(id) => parts.push(id.clone()),
-            Token::Keyword(k) => parts.push(k.as_ref().to_string()),
+            Token::Variable(id) => parts.push(id.clone()),
+            Token::Identifier(id) => {
+                let id = id.clone();
+                if !first_delim
+                    && !first_followed_by_lparen
+                    && crate::parser::token::is_reserved_tsql_keyword_str(&id)
+                {
+                    return Err(parser.reserved_keyword_error(first_pos, &id));
+                }
+                parts.push(id);
+            }
+            Token::Keyword(k) => {
+                let k = *k;
+                if k.is_reserved() && !first_followed_by_lparen {
+                    return Err(parser.reserved_keyword_error(first_pos, k.as_sql()));
+                }
+                parts.push(k.as_ref().to_string());
+            }
             _ => return parser.backtrack(Expected::Description("identifier")),
         }
     } else {
@@ -1381,10 +1427,25 @@ pub fn parse_multipart_name(parser: &mut Parser) -> ParseResult<Vec<String>> {
             parts.push(String::new());
             continue;
         }
+        let next_pos = parser.save();
+        let next_delim = parser.is_delimited_at(next_pos);
         if let Some(tok) = parser.next() {
             match tok {
-                Token::Identifier(id) | Token::Variable(id) => parts.push(id.clone()),
-                Token::Keyword(k) => parts.push(k.as_ref().to_string()),
+                Token::Variable(id) => parts.push(id.clone()),
+                Token::Identifier(id) => {
+                    let id = id.clone();
+                    if !next_delim && crate::parser::token::is_reserved_tsql_keyword_str(&id) {
+                        return Err(parser.reserved_keyword_error(next_pos, &id));
+                    }
+                    parts.push(id);
+                }
+                Token::Keyword(k) => {
+                    let k = *k;
+                    if k.is_reserved() {
+                        return Err(parser.reserved_keyword_error(next_pos, k.as_sql()));
+                    }
+                    parts.push(k.as_ref().to_string());
+                }
                 _ => return parser.backtrack(Expected::Description("identifier")),
             }
         } else {

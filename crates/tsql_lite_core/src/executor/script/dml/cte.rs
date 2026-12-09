@@ -113,7 +113,68 @@ impl<'a> ScriptExecutor<'a> {
         };
         const UNLIMITED_SAFETY_CAP: usize = 100_000;
 
+        let mut seen_cte_names = std::collections::HashSet::with_capacity(stmt.ctes.len());
         for cte_def in &stmt.ctes {
+            if !seen_cte_names.insert(cte_def.name.to_ascii_lowercase()) {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 239,
+                    message: format!(
+                        "Duplicate common table expression name '{}' was specified.",
+                        cte_def.name
+                    ),
+                });
+            }
+            if !cte_def.columns.is_empty() {
+                let mut seen_cols = std::collections::HashSet::with_capacity(cte_def.columns.len());
+                for col in &cte_def.columns {
+                    if !seen_cols.insert(col.to_ascii_lowercase()) {
+                        return Err(DbError::Custom {
+                            class: 16,
+                            number: 8156,
+                            message: format!(
+                                "The column '{col}' was specified multiple times for '{}'.",
+                                cte_def.name
+                            ),
+                        });
+                    }
+                }
+            } else if let crate::ast::Statement::Dml(crate::ast::DmlStatement::Select(sel)) =
+                &cte_def.query
+            {
+                let mut seen_cols = std::collections::HashSet::new();
+                for (idx, item) in sel.projection.iter().enumerate() {
+                    if matches!(
+                        item.expr,
+                        crate::ast::Expr::Wildcard | crate::ast::Expr::QualifiedWildcard(_)
+                    ) {
+                        continue;
+                    }
+                    let Some(col_name) =
+                        crate::executor::schema_validation::derive_select_item_column_name(item)
+                    else {
+                        return Err(DbError::Custom {
+                            class: 16,
+                            number: 8155,
+                            message: format!(
+                                "No column name was specified for column {} of '{}'.",
+                                idx + 1,
+                                cte_def.name
+                            ),
+                        });
+                    };
+                    if !seen_cols.insert(col_name.to_ascii_lowercase()) {
+                        return Err(DbError::Custom {
+                            class: 16,
+                            number: 8156,
+                            message: format!(
+                                "The column '{col_name}' was specified multiple times for '{}'.",
+                                cte_def.name
+                            ),
+                        });
+                    }
+                }
+            }
             let recursive_parts =
                 extract_recursive_cte_parts(&cte_def.name, &cte_def.query, stmt.recursive);
             if let Some((anchor_stmt, recursive_stmt)) = recursive_parts {
@@ -132,6 +193,22 @@ impl<'a> ScriptExecutor<'a> {
                     }
                     other => return other.into_result(),
                 };
+
+                if !cte_def.columns.is_empty() && cte_def.columns.len() != result.columns.len() {
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 8159,
+                        message: format!(
+                            "'{}' has {} columns than were specified in the column list.",
+                            cte_def.name,
+                            if result.columns.len() < cte_def.columns.len() {
+                                "fewer"
+                            } else {
+                                "more"
+                            }
+                        ),
+                    });
+                }
 
                 let table_def = TableDef {
                     id: 0,
@@ -300,6 +377,22 @@ impl<'a> ScriptExecutor<'a> {
                     };
                     (r, Vec::new())
                 };
+
+                if !cte_def.columns.is_empty() && cte_def.columns.len() != result.columns.len() {
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 8159,
+                        message: format!(
+                            "'{}' has {} columns than were specified in the column list.",
+                            cte_def.name,
+                            if result.columns.len() < cte_def.columns.len() {
+                                "fewer"
+                            } else {
+                                "more"
+                            }
+                        ),
+                    });
+                }
 
                 let table_def = TableDef {
                     id: 0,

@@ -203,6 +203,7 @@ pub(crate) fn create_table(
     executor: &mut SchemaExecutor<'_>,
     stmt: CreateTableStmt,
 ) -> Result<(), DbError> {
+    crate::executor::schema_validation::validate_create_table_spec(&stmt)?;
     let schema_name = stmt.name.schema_or_dbo().to_string();
     let schema_id = executor
         .catalog
@@ -430,6 +431,7 @@ pub(crate) fn create_view(
     executor: &mut SchemaExecutor<'_>,
     stmt: crate::ast::CreateViewStmt,
 ) -> Result<(), DbError> {
+    crate::executor::schema_validation::validate_create_view_spec(&stmt)?;
     let schema = stmt.name.schema_or_dbo().to_string();
     let view_name = stmt.name.name;
     let query = stmt.query;

@@ -121,6 +121,7 @@ where
     );
     ctx.options = options.clone();
     ctx.frame.result_set_sink = diagnostics.result_set_sink.clone();
+    ctx.frame.insert_exec_depth = diagnostics.insert_exec_depth;
     (ctx, tx_manager, journal, workspace, clock, options)
 }
 
@@ -146,6 +147,7 @@ where
     S: EngineStorage,
     F: FnMut(BatchResultItem),
 {
+    crate::executor::schema_validation::validate_no_duplicate_declares(stmts, &[])?;
     const MAX_GOTO_JUMPS: usize = 100_000;
     let total_len = stmts.len();
     let mut idx = 0usize;

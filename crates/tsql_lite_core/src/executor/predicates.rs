@@ -407,6 +407,14 @@ pub(crate) fn eval_scalar_subquery(
     let mut sub_ctx = ctx.with_outer_row(row.to_vec());
     let query_result = execute_subquery_select(stmt, &mut sub_ctx, catalog, storage, clock)?;
 
+    if query_result.columns.len() > 1 {
+        return Err(DbError::Custom {
+            class: 16,
+            number: 116,
+            message: "Only one expression can be specified in the select list when the subquery is not introduced with EXISTS.".to_string(),
+        });
+    }
+
     if query_result.rows.is_empty() {
         return Ok(Value::Null);
     }

@@ -90,6 +90,20 @@ impl<'a> MutationExecutor<'a> {
         };
 
         let columns_ref = mapped_columns.as_ref().unwrap_or(&stmt.columns);
+        if let Some(cols) = columns_ref {
+            let mut seen = std::collections::HashSet::with_capacity(cols.len());
+            for col in cols {
+                if !seen.insert(col.to_ascii_lowercase()) {
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 264,
+                        message: format!(
+                            "The column name '{col}' is specified more than once in the SET clause or column list of an INSERT."
+                        ),
+                    });
+                }
+            }
+        }
         let insert_columns = self.get_insert_columns(&table, columns_ref);
         let rowcount_limit = if ctx.options.rowcount == 0 {
             None

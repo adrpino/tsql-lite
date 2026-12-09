@@ -29,7 +29,7 @@ fn test_merge_basic_matched() {
     exec(
         &mut e,
         "MERGE target t USING source s ON t.id = s.id \
-        WHEN MATCHED THEN UPDATE SET val = s.val",
+        WHEN MATCHED THEN UPDATE SET val = s.val;",
     );
 
     let r = query(&mut e, "SELECT * FROM target ORDER BY id");
@@ -57,7 +57,7 @@ fn test_merge_not_matched_by_source_delete() {
         &mut e,
         "MERGE target t USING source s ON t.id = s.id \
          WHEN MATCHED THEN UPDATE SET val = s.val \
-         WHEN NOT MATCHED BY SOURCE THEN DELETE",
+         WHEN NOT MATCHED BY SOURCE THEN DELETE;",
     );
 
     let r = query(&mut e, "SELECT * FROM target ORDER BY id");
@@ -84,7 +84,7 @@ fn test_merge_not_matched_by_source_update() {
         &mut e,
         "MERGE target t USING source s ON t.id = s.id \
          WHEN MATCHED THEN UPDATE SET val = s.val \
-         WHEN NOT MATCHED BY SOURCE THEN UPDATE SET val = 'orphaned'",
+         WHEN NOT MATCHED BY SOURCE THEN UPDATE SET val = 'orphaned';",
     );
 
     let r = query(&mut e, "SELECT * FROM target ORDER BY id");
@@ -112,7 +112,7 @@ fn test_merge_not_matched_by_source_with_condition() {
         &mut e,
         "MERGE target t USING source s ON t.id = s.id \
          WHEN MATCHED THEN UPDATE SET val = s.val \
-         WHEN NOT MATCHED BY SOURCE AND t.val = 'delete' THEN DELETE",
+         WHEN NOT MATCHED BY SOURCE AND t.val = 'delete' THEN DELETE;",
     );
 
     let r = query(&mut e, "SELECT * FROM target ORDER BY id");
@@ -138,7 +138,7 @@ fn test_merge_all_three_clauses() {
         "MERGE target t USING source s ON t.id = s.id \
          WHEN MATCHED THEN UPDATE SET val = s.val \
          WHEN NOT MATCHED THEN INSERT (id, val) VALUES (s.id, s.val) \
-         WHEN NOT MATCHED BY SOURCE THEN DELETE",
+         WHEN NOT MATCHED BY SOURCE THEN DELETE;",
     );
 
     let r = query(&mut e, "SELECT * FROM target ORDER BY id");

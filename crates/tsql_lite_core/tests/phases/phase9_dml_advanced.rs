@@ -294,7 +294,7 @@ fn test_output_merge_insert() {
         &mut e,
         "MERGE INTO target t USING source s ON t.id = s.id \
          WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.id, s.name) \
-         OUTPUT INSERTED.id, INSERTED.name",
+         OUTPUT INSERTED.id, INSERTED.name;",
     );
     // Actually our MERGE executor seems to return OUTPUT for all source rows processed?
     // Let's re-verify its behavior.
@@ -314,7 +314,7 @@ fn test_output_merge_update() {
         &mut e,
         "MERGE INTO target t USING source s ON t.id = s.id \
          WHEN MATCHED THEN UPDATE SET t.val = s.val \
-         OUTPUT DELETED.id, DELETED.val AS old_val, INSERTED.val AS new_val",
+         OUTPUT DELETED.id, DELETED.val AS old_val, INSERTED.val AS new_val;",
     );
     assert_eq!(r.rows.len(), 2);
     assert_eq!(r.rows[0][0], Value::Int(1));
@@ -336,7 +336,7 @@ fn test_output_merge_delete() {
         &mut e,
         "MERGE INTO target t USING source s ON t.id = s.id \
          WHEN MATCHED THEN DELETE \
-         OUTPUT DELETED.id, DELETED.name",
+         OUTPUT DELETED.id, DELETED.name;",
     );
     assert_eq!(r.rows.len(), 1);
     assert_eq!(r.rows[0][0], Value::Int(1));
@@ -355,7 +355,7 @@ fn test_output_merge_mixed() {
         "MERGE INTO target t USING source s ON t.id = s.id \
          WHEN MATCHED THEN UPDATE SET t.name = s.name \
          WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.id, s.name) \
-         OUTPUT INSERTED.id, INSERTED.name",
+         OUTPUT INSERTED.id, INSERTED.name;",
     );
     assert_eq!(r.rows.len(), 2);
     // Row 1: UPDATE (id=1, name='Alice Updated')
@@ -377,7 +377,7 @@ fn test_output_merge_wildcard() {
         &mut e,
         "MERGE INTO target t USING source s ON t.id = s.id \
          WHEN MATCHED THEN UPDATE SET t.val = s.val \
-         OUTPUT INSERTED.*, DELETED.*",
+         OUTPUT INSERTED.*, DELETED.*;",
     );
     assert_eq!(r.columns.len(), 4); // INSERTED.id, INSERTED.val, DELETED.id, DELETED.val
     assert_eq!(r.rows.len(), 1);

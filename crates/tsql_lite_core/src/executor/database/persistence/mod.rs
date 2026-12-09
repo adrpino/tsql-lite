@@ -256,13 +256,43 @@ where
         session_id: SessionId,
         stmts: Vec<Statement>,
     ) -> Result<Vec<QueryResult>, DbError> {
+        self.execute_session_batch_all_results_inner(session_id, stmts, false)
+    }
+
+    /// Like `execute_session_batch_all_results`, but executes with the
+    /// `INSERT ... EXEC` nesting guard active so any inner `INSERT ... EXEC`
+    /// raises SQL Server Msg 8164 (matching CLR procedures executing over
+    /// `context connection=true` inside an outer `INSERT ... EXEC`).
+    pub fn execute_session_batch_all_results_in_insert_exec(
+        &self,
+        session_id: SessionId,
+        stmts: Vec<Statement>,
+    ) -> Result<Vec<QueryResult>, DbError> {
+        self.execute_session_batch_all_results_inner(session_id, stmts, true)
+    }
+
+    fn execute_session_batch_all_results_inner(
+        &self,
+        session_id: SessionId,
+        stmts: Vec<Statement>,
+        in_insert_exec: bool,
+    ) -> Result<Vec<QueryResult>, DbError> {
         let sink = Arc::new(parking_lot::Mutex::new(Vec::new()));
         if let Some(entry) = self.inner.get_session(session_id) {
-            entry.lock().diagnostics.result_set_sink = Some(sink.clone());
+            let mut guard = entry.lock();
+            guard.diagnostics.result_set_sink = Some(sink.clone());
+            if in_insert_exec {
+                guard.diagnostics.insert_exec_depth += 1;
+            }
         }
         let res = self.executor().execute_session_batch(session_id, stmts);
         if let Some(entry) = self.inner.get_session(session_id) {
-            entry.lock().diagnostics.result_set_sink = None;
+            let mut guard = entry.lock();
+            guard.diagnostics.result_set_sink = None;
+            if in_insert_exec {
+                guard.diagnostics.insert_exec_depth =
+                    guard.diagnostics.insert_exec_depth.saturating_sub(1);
+            }
         }
         res?;
         let collected = std::mem::take(&mut *sink.lock());

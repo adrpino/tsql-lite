@@ -358,6 +358,11 @@ impl<'a> GroupExecutor<'a> {
             .map(|h| rewrite_grouping_expr(h, &group_by, &[]));
         let projection = rewritten_proj;
         let having = rewritten_having;
+        crate::executor::schema_validation::validate_grouped_query(
+            &projection,
+            &group_by,
+            having.as_ref(),
+        )?;
         if rows.is_empty() {
             if let Some(shape) = source_shape {
                 for item in &projection {

@@ -38,6 +38,7 @@ pub(crate) mod scalar;
 pub(crate) mod schema;
 pub(crate) mod schema_parts;
 pub(crate) mod schema_physical;
+pub(crate) mod schema_validation;
 pub(crate) mod script;
 pub(crate) mod security;
 pub mod session;

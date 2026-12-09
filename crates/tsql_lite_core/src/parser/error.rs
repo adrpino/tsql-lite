@@ -6,6 +6,7 @@ pub enum Expected {
     Keyword(Keyword),
     Description(&'static str),
     ReservedKeyword(String),
+    Message(&'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -48,8 +49,14 @@ impl ParseError {
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for e in &self.expected {
-            if let Expected::ReservedKeyword(kw) = e {
-                return write!(f, "Incorrect syntax near the keyword '{kw}'.");
+            match e {
+                Expected::ReservedKeyword(kw) => {
+                    return write!(f, "Incorrect syntax near the keyword '{kw}'.");
+                }
+                Expected::Message(msg) => {
+                    return f.write_str(msg);
+                }
+                _ => {}
             }
         }
         write!(f, "parse error at token {}", self.position)?;
@@ -61,6 +68,7 @@ impl fmt::Display for ParseError {
                     Expected::Keyword(kw) => format!("keyword {}", kw),
                     Expected::Description(d) => d.to_string(),
                     Expected::ReservedKeyword(kw) => format!("reserved keyword '{}'", kw),
+                    Expected::Message(m) => (*m).to_string(),
                 })
                 .collect();
             write!(f, ", expected: {}", expected_strs.join(", "))?;

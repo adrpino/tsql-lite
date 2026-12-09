@@ -128,10 +128,8 @@ pub fn parse_create_view(parser: &mut Parser) -> ParseResult<CreateStmt> {
     let mut columns = Vec::new();
     if matches!(parser.peek(), Some(Token::LParen)) {
         let _ = parser.next();
-        columns = crate::parser::parse::parse_comma_list(parser, |p| match p.next() {
-            Some(Token::Identifier(id)) => Ok(id.clone()),
-            Some(Token::Keyword(k)) => Ok(k.as_ref().to_string()),
-            _ => p.backtrack(Expected::Description("column name")),
+        columns = crate::parser::parse::parse_comma_list(parser, |p| {
+            p.parse_unreserved_ident("column name")
         })?;
         parser.expect_rparen()?;
     }
@@ -174,6 +172,7 @@ pub fn parse_create_view(parser: &mut Parser) -> ParseResult<CreateStmt> {
         paren_depth += 1;
     }
     let query = crate::parser::parse::statements::query::parse_select(parser)?;
+    crate::parser::parse::statements::query::validate_subquery_order_by(&query, parser.save())?;
     for _ in 0..paren_depth {
         parser.expect_rparen()?;
     }

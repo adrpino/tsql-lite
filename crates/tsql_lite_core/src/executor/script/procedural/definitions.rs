@@ -195,7 +195,19 @@ impl<'a> ScriptExecutor<'a> {
     }
 
     fn validate_routine_params(&self, params: &[crate::ast::RoutineParam]) -> Result<(), DbError> {
+        let mut seen_params = std::collections::HashSet::with_capacity(params.len());
         for p in params {
+            let norm = p.name.trim_start_matches('@').to_ascii_lowercase();
+            if !seen_params.insert(norm) {
+                return Err(DbError::Custom {
+                    class: 15,
+                    number: 134,
+                    message: format!(
+                        "The variable name '{}' has already been declared. Variable names must be unique within a query batch or stored procedure.",
+                        p.name
+                    ),
+                });
+            }
             if let crate::ast::RoutineParamType::Scalar(crate::ast::DataTypeSpec::Custom(obj)) =
                 &p.param_type
             {
@@ -220,6 +232,10 @@ impl<'a> ScriptExecutor<'a> {
         stmt: CreateProcedureStmt,
     ) -> Result<(), DbError> {
         self.validate_routine_params(&stmt.params)?;
+        crate::executor::schema_validation::validate_no_duplicate_declares(
+            &stmt.body,
+            &stmt.params,
+        )?;
         self.validate_computed_column_writes_in_stmts(&stmt.body, &[])?;
         let schema = stmt.name.schema_or_dbo().to_string();
         let routine = crate::catalog::RoutineDef {
@@ -246,6 +262,7 @@ impl<'a> ScriptExecutor<'a> {
         stmt: CreateFunctionStmt,
     ) -> Result<(), DbError> {
         self.validate_routine_params(&stmt.params)?;
+        crate::executor::schema_validation::validate_create_function_spec(&stmt)?;
         let schema = stmt.name.schema_or_dbo().to_string();
         if stmt.is_schema_bound {
             crate::executor::metadata::sys::dependencies::validate_schemabinding_function(

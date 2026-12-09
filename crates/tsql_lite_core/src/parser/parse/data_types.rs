@@ -16,7 +16,64 @@ fn consume_optional_single_int_param(parser: &mut Parser) -> ParseResult<Option<
     Ok(None)
 }
 
+fn validate_data_type_facets(ty: &DataType, pos: usize) -> ParseResult<()> {
+    let err = |msg: &'static str| {
+        Err(crate::parser::error::ParseError::new(pos).expected(Expected::Message(msg)))
+    };
+    match ty {
+        DataType::Char(Some(n))
+        | DataType::VarChar(Some(n))
+        | DataType::Binary(Some(n))
+        | DataType::VarBinary(Some(n)) => {
+            if *n == 0 {
+                return err("Length or precision specification 0 is invalid.");
+            }
+            if *n > 8000 {
+                return err("The size given to the column exceeds the maximum allowed for any data type (8000).");
+            }
+        }
+        DataType::NChar(Some(n))
+        | DataType::NVarChar(Some(n))
+        | DataType::NationalChar(Some(n))
+        | DataType::NationalVarChar(Some(n)) => {
+            if *n == 0 {
+                return err("Length or precision specification 0 is invalid.");
+            }
+            if *n > 4000 {
+                return err("The size given to the column exceeds the maximum allowed (4000).");
+            }
+        }
+        DataType::Decimal(p, s) | DataType::Numeric(p, s) => {
+            if *p == 0 {
+                return err("Length or precision specification 0 is invalid.");
+            }
+            if *p > 38 {
+                return err("Specified column precision is greater than the maximum precision of 38.");
+            }
+            if *s > *p {
+                return err("The scale for column must be within the range 0 to precision.");
+            }
+        }
+        DataType::Time(Some(s))
+        | DataType::DateTime2(Some(s))
+        | DataType::DateTimeOffset(Some(s))
+            if *s > 7 =>
+        {
+            return err("Specified scale is invalid.");
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub fn parse_data_type(parser: &mut Parser) -> ParseResult<DataType> {
+    let start_pos = parser.save();
+    let ty = parse_data_type_inner(parser)?;
+    validate_data_type_facets(&ty, start_pos)?;
+    Ok(ty)
+}
+
+fn parse_data_type_inner(parser: &mut Parser) -> ParseResult<DataType> {
     match parser.next() {
         Some(Token::Identifier(id)) => {
             let upper = id.to_uppercase();

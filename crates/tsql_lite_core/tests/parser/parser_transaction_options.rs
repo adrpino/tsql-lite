@@ -177,7 +177,7 @@ fn save_transaction() {
 
 #[test]
 fn save_tran() {
-    let stmt = assert_parses("SAVE TRAN checkpoint");
+    let stmt = assert_parses("SAVE TRAN [checkpoint]");
     match stmt {
         Statement::Transaction(TransactionStatement::Save(name)) => assert_eq!(name, "checkpoint"),
         _ => panic!("expected Save"),

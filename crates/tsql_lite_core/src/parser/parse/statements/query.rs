@@ -463,6 +463,13 @@ pub fn parse_single_select_body(parser: &mut Parser) -> ParseResult<SelectStmt> 
     let mut offset = None;
     let mut fetch = None;
     if let Some(Token::Keyword(Keyword::Offset)) = parser.peek() {
+        if top.is_some() {
+            return Err(crate::parser::error::ParseError::new(parser.save()).expected(
+                Expected::Message(
+                    "A TOP can not be used in the same query or sub-query as a OFFSET.",
+                ),
+            ));
+        }
         let _ = parser.next();
         offset = Some(crate::parser::parse::expressions::parse_expr(parser)?);
         parser.expect_keyword(Keyword::Rows)?;
@@ -504,6 +511,18 @@ pub fn parse_single_select_body(parser: &mut Parser) -> ParseResult<SelectStmt> 
         set_op: None,
         extra,
     })
+}
+
+/// Rejects `ORDER BY` inside a view, CTE, derived table, or subquery unless
+/// `TOP`, `OFFSET`, or `FOR XML` is also specified (SQL Server Msg 1033).
+pub(crate) fn validate_subquery_order_by(stmt: &SelectStmt, pos: usize) -> ParseResult<()> {
+    let has_for_xml = stmt.extra.as_ref().is_some_and(|e| e.for_xml.is_some());
+    if !stmt.order_by.is_empty() && stmt.top.is_none() && stmt.offset.is_none() && !has_for_xml {
+        return Err(crate::parser::error::ParseError::new(pos).expected(Expected::Message(
+            "The ORDER BY clause is invalid in views, inline functions, derived tables, subqueries, and common table expressions, unless TOP, OFFSET or FOR XML is also specified.",
+        )));
+    }
+    Ok(())
 }
 
 fn parse_projection(parser: &mut Parser) -> ParseResult<Vec<SelectItem>> {
@@ -775,11 +794,7 @@ pub fn parse_table_ref(parser: &mut Parser) -> ParseResult<TableRef> {
                 if matches!(parser.peek(), Some(Token::LParen)) {
                     let _ = parser.next();
                     columns = crate::parser::parse::expressions::parse_comma_list(parser, |p| {
-                        match p.next() {
-                            Some(Token::Identifier(id)) => Ok(id.clone()),
-                            Some(Token::Keyword(kw)) => Ok(kw.as_ref().to_string()),
-                            _ => p.backtrack(Expected::Description("column name")),
-                        }
+                        p.parse_unreserved_ident("column name")
                     })?;
                     parser.expect_rparen()?;
                 }
@@ -792,17 +807,14 @@ pub fn parse_table_ref(parser: &mut Parser) -> ParseResult<TableRef> {
             } else if starts_with_select_inside_parens(parser) {
                 let mut subquery = Box::new(parse_select(parser)?);
                 parser.expect_rparen()?;
+                validate_subquery_order_by(&subquery, parser.save())?;
                 let alias = parse_required_alias(parser)?;
                 // Optional derived-table column alias list: (SELECT ...) AS S (c1, c2, ...)
                 if matches!(parser.peek(), Some(Token::LParen)) {
                     let _ = parser.next();
                     let col_aliases =
                         crate::parser::parse::expressions::parse_comma_list(parser, |p| {
-                            match p.next() {
-                                Some(Token::Identifier(id)) => Ok(id.clone()),
-                                Some(Token::Keyword(kw)) => Ok(kw.as_ref().to_string()),
-                                _ => p.backtrack(Expected::Description("column name")),
-                            }
+                            p.parse_unreserved_ident("column name")
                         })?;
                     parser.expect_rparen()?;
                     for (item, col_alias) in subquery.projection.iter_mut().zip(col_aliases) {
@@ -862,11 +874,7 @@ pub fn parse_table_ref(parser: &mut Parser) -> ParseResult<TableRef> {
                     let _ = parser.next(); // (
                     with_schema =
                         crate::parser::parse::expressions::parse_comma_list(parser, |p| {
-                            let col_name = match p.next() {
-                                Some(Token::Identifier(id)) => id.clone(),
-                                Some(Token::Keyword(kw)) => kw.as_ref().to_string(),
-                                _ => return p.backtrack(Expected::Description("column name")),
-                            };
+                            let col_name = p.parse_unreserved_ident("column name")?;
                             let data_type = crate::parser::parse::expressions::parse_data_type(p)?;
                             let path = match p.peek() {
                                 Some(Token::String(s)) | Some(Token::NString(s)) => {
@@ -903,11 +911,7 @@ pub fn parse_table_ref(parser: &mut Parser) -> ParseResult<TableRef> {
                     let _ = parser.next();
                     column_aliases =
                         crate::parser::parse::expressions::parse_comma_list(parser, |p| {
-                            match p.next() {
-                                Some(Token::Identifier(id)) => Ok(id.clone()),
-                                Some(Token::Keyword(kw)) => Ok(kw.as_ref().to_string()),
-                                _ => p.backtrack(Expected::Description("column name")),
-                            }
+                            p.parse_unreserved_ident("column name")
                         })?;
                     parser.expect_rparen()?;
                 }

@@ -86,11 +86,7 @@ pub fn parse_alter(parser: &mut Parser) -> ParseResult<Statement> {
                 let _ = parser.next();
                 None
             } else {
-                match parser.next() {
-                    Some(Token::Identifier(id)) => Some(id.clone()),
-                    Some(Token::Keyword(k)) => Some(k.as_ref().to_string()),
-                    _ => return parser.backtrack(Expected::Description("constraint name or ALL")),
-                }
+                Some(parser.parse_unreserved_ident("constraint name or ALL")?)
             };
             return Ok(Statement::Ddl(Box::new(DdlStatement::AlterTable {
                 table,
@@ -151,11 +147,7 @@ pub fn parse_alter(parser: &mut Parser) -> ParseResult<Statement> {
         } else if parser.at_keyword(Keyword::Alter) {
             let _ = parser.next();
             parser.expect_keyword(Keyword::Column)?;
-            let col_name = match parser.next() {
-                Some(Token::Identifier(id)) => id.clone(),
-                Some(Token::Keyword(k)) => k.as_ref().to_string(),
-                _ => return parser.backtrack(Expected::Description("column name")),
-            };
+            let col_name = parser.parse_unreserved_ident("column name")?;
             // ALTER TABLE t ALTER COLUMN c ADD MASKED WITH (FUNCTION = '...')
             // ALTER TABLE t ALTER COLUMN c DROP MASKED
             if parser.at_keyword(Keyword::Add)

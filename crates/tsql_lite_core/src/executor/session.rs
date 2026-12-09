@@ -167,6 +167,7 @@ pub struct DiagnosticsState {
     pub(crate) print_output: Vec<String>,
     pub(crate) result_set_sink:
         Option<std::sync::Arc<parking_lot::Mutex<Vec<super::result::QueryResult>>>>,
+    pub(crate) insert_exec_depth: usize,
 }
 
 impl Default for DiagnosticsState {
@@ -180,11 +181,13 @@ impl DiagnosticsState {
         Self {
             print_output: Vec::new(),
             result_set_sink: None,
+            insert_exec_depth: 0,
         }
     }
     pub fn reset(&mut self) {
         self.print_output.clear();
         self.result_set_sink = None;
+        self.insert_exec_depth = 0;
     }
 }
 

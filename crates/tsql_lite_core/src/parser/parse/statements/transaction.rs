@@ -1,5 +1,5 @@
 use crate::parser::ast::*;
-use crate::parser::error::{Expected, ParseResult};
+use crate::parser::error::ParseResult;
 use crate::parser::state::Parser;
 use crate::parser::token::Keyword;
 
@@ -69,13 +69,6 @@ pub fn parse_save_transaction(parser: &mut Parser) -> ParseResult<Statement> {
             let _ = parser.next();
         }
     }
-    match parser.next() {
-        Some(Token::Identifier(id)) => Ok(Statement::Transaction(TransactionStatement::Save(
-            id.clone(),
-        ))),
-        Some(Token::Keyword(k)) => Ok(Statement::Transaction(TransactionStatement::Save(
-            k.to_string().to_lowercase(),
-        ))),
-        _ => parser.backtrack(Expected::Description("identifier")),
-    }
+    let name = parser.parse_unreserved_ident("savepoint name")?;
+    Ok(Statement::Transaction(TransactionStatement::Save(name)))
 }

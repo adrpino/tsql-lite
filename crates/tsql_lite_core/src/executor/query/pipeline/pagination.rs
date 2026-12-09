@@ -65,6 +65,13 @@ pub(crate) fn apply_pagination(
             executor.storage,
             executor.clock,
         )?;
+        if offset_val.to_integer_i64().is_some_and(|n| n < 0) {
+            return Err(DbError::Custom {
+                class: 15,
+                number: 10742,
+                message: "The offset specified in a OFFSET clause may not be negative.".to_string(),
+            });
+        }
         let offset_n = value_to_usize(offset_val);
         if offset_n < final_rows.len() {
             final_rows = final_rows[offset_n..].to_vec();
@@ -80,6 +87,14 @@ pub(crate) fn apply_pagination(
                 executor.storage,
                 executor.clock,
             )?;
+            if fetch_val.to_integer_i64().is_some_and(|n| n <= 0) {
+                return Err(DbError::Custom {
+                    class: 15,
+                    number: 10744,
+                    message: "The number of rows provided for a FETCH clause must be greater then zero."
+                        .to_string(),
+                });
+            }
             let fetch_n = value_to_usize(fetch_val);
             if final_rows.len() > fetch_n {
                 final_rows.truncate(fetch_n);

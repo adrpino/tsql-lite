@@ -20,6 +20,7 @@ pub(crate) fn apply_assignments(
     storage: &mut dyn Storage,
     clock: &dyn Clock,
 ) -> Result<(), DbError> {
+    let mut seen_target_cols = std::collections::HashSet::with_capacity(assignments.len());
     for assignment in assignments {
         if assignment.column.starts_with('@') {
             let val = super::super::super::evaluator::eval_expr(
@@ -50,7 +51,24 @@ pub(crate) fn apply_assignments(
             .iter()
             .position(|c| c.name.eq_ignore_ascii_case(&assignment.column))
             .ok_or_else(|| DbError::column_not_found(&assignment.column))?;
+        if !seen_target_cols.insert(idx) {
+            return Err(DbError::Custom {
+                class: 16,
+                number: 264,
+                message: format!(
+                    "The column name '{}' is specified more than once in the SET clause or column list of an INSERT.",
+                    table.columns[idx].name
+                ),
+            });
+        }
         let target = &table.columns[idx].data_type;
+        if table.columns[idx].identity.is_some() {
+            return Err(DbError::Custom {
+                class: 16,
+                number: 8102,
+                message: format!("Cannot update identity column '{}'.", table.columns[idx].name),
+            });
+        }
         if table.columns[idx].computed_expr.is_some() {
             return Err(DbError::Execution(format!(
                 "cannot update computed column '{}'",

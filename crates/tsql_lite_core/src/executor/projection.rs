@@ -43,16 +43,26 @@ pub fn eval_top_count(
         let exact = (pct / 100.0) * (total_rows as f64);
         Ok(exact.ceil().max(0.0) as usize)
     } else {
-        match val {
-            Value::TinyInt(v) => Ok(v as usize),
-            Value::SmallInt(v) => Ok(v.max(0) as usize),
-            Value::Int(v) => Ok(v.max(0) as usize),
-            Value::BigInt(v) => Ok(v.max(0) as usize),
-            Value::Decimal(unscaled, 0) => Ok(unscaled.max(0) as usize),
-            _ => Err(DbError::Execution(
-                "TOP currently requires an integer expression".into(),
-            )),
+        let n_i128 = match val {
+            Value::TinyInt(v) => v as i128,
+            Value::SmallInt(v) => v as i128,
+            Value::Int(v) => v as i128,
+            Value::BigInt(v) => v as i128,
+            Value::Decimal(unscaled, 0) => unscaled,
+            _ => {
+                return Err(DbError::Execution(
+                    "TOP currently requires an integer expression".into(),
+                ));
+            }
+        };
+        if n_i128 < 0 {
+            return Err(DbError::Custom {
+                class: 15,
+                number: 127,
+                message: "A TOP N or FETCH rowcount value may not be negative.".to_string(),
+            });
         }
+        Ok(n_i128 as usize)
     }
 }
 

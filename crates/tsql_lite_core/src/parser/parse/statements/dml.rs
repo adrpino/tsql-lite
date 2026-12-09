@@ -935,15 +935,7 @@ pub fn parse_merge(parser: &mut Parser) -> ParseResult<MergeStmt> {
                 if matches!(parser.peek(), Some(Token::LParen)) {
                     let _ = parser.next();
                     columns = crate::parser::parse::expressions::parse_comma_list(parser, |p| {
-                        if let Some(tok) = p.next() {
-                            match tok {
-                                Token::Identifier(id) => Ok(id.clone()),
-                                Token::Keyword(kw) => Ok(kw.as_ref().to_string()),
-                                _ => p.backtrack(Expected::Description("column name")),
-                            }
-                        } else {
-                            p.backtrack(Expected::Description("column name"))
-                        }
+                        p.parse_unreserved_ident("column name")
                     })?;
                     parser.expect_rparen()?;
                 }
@@ -978,6 +970,12 @@ pub fn parse_merge(parser: &mut Parser) -> ParseResult<MergeStmt> {
     }
 
     crate::parser::parse::statements::query::skip_query_option_clause(parser)?;
+
+    if !matches!(parser.peek(), Some(Token::Semicolon)) {
+        return Err(crate::parser::error::ParseError::new(parser.save()).expected(
+            Expected::Message("A MERGE statement must be terminated by a semi-colon (;)."),
+        ));
+    }
 
     Ok(MergeStmt {
         target,

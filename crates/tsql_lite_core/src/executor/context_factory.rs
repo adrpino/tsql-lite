@@ -52,7 +52,7 @@ pub(crate) fn from_session<'a, C, S>(
             trancount: 0,
             xact_state: 0,
             trigger_depth: 0,
-            insert_exec_depth: 0,
+            insert_exec_depth: session.diagnostics.insert_exec_depth,
             active_triggers: vec![],
             trigger_frames: vec![],
             module_stack: vec![],

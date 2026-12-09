@@ -446,6 +446,10 @@ pub fn parse_table_body(
         break;
     }
 
+    if columns.is_empty() && constraints.is_empty() {
+        return parser.backtrack(Expected::Description("column definition"));
+    }
+
     Ok((columns, constraints))
 }
 
@@ -562,11 +566,7 @@ pub fn parse_table_constraint(parser: &mut Parser) -> ParseResult<TableConstrain
     let mut name = None;
     if matches!(parser.peek(), Some(Token::Keyword(Keyword::Constraint))) {
         let _ = parser.next();
-        name = Some(match parser.next() {
-            Some(Token::Identifier(id)) => id.clone(),
-            Some(Token::Keyword(kw)) => kw.as_ref().to_string(),
-            _ => return parser.backtrack(Expected::Description("constraint name")),
-        });
+        name = Some(parser.parse_unreserved_ident("constraint name")?);
     }
 
     let kw = match parser.next() {
@@ -620,10 +620,8 @@ pub fn parse_table_constraint(parser: &mut Parser) -> ParseResult<TableConstrain
             parser.expect_keyword(Keyword::Key)?;
             parser.expect_lparen()?;
             let columns =
-                crate::parser::parse::expressions::parse_comma_list(parser, |p| match p.next() {
-                    Some(Token::Identifier(id)) => Ok(id.clone()),
-                    Some(Token::Keyword(kw)) => Ok(kw.as_ref().to_string()),
-                    _ => p.backtrack(Expected::Description("column name")),
+                crate::parser::parse::expressions::parse_comma_list(parser, |p| {
+                    p.parse_unreserved_ident("column name")
                 })?;
             parser.expect_rparen()?;
             parser.expect_keyword(Keyword::References)?;
@@ -632,11 +630,7 @@ pub fn parse_table_constraint(parser: &mut Parser) -> ParseResult<TableConstrain
             if matches!(parser.peek(), Some(Token::LParen)) {
                 let _ = parser.next();
                 ref_columns = crate::parser::parse::expressions::parse_comma_list(parser, |p| {
-                    match p.next() {
-                        Some(Token::Identifier(id)) => Ok(id.clone()),
-                        Some(Token::Keyword(kw)) => Ok(kw.as_ref().to_string()),
-                        _ => p.backtrack(Expected::Description("column name")),
-                    }
+                    p.parse_unreserved_ident("column name")
                 })?;
                 parser.expect_rparen()?;
             }
@@ -680,11 +674,7 @@ pub fn parse_table_constraint(parser: &mut Parser) -> ParseResult<TableConstrain
         Keyword::Default => {
             let expr = crate::parser::parse::expressions::parse_expr(parser)?;
             parser.expect_keyword(Keyword::For)?;
-            let column = match parser.next() {
-                Some(Token::Identifier(id)) => id.clone(),
-                Some(Token::Keyword(kw)) => kw.as_ref().to_string(),
-                _ => return parser.backtrack(Expected::Description("column name")),
-            };
+            let column = parser.parse_unreserved_ident("column name")?;
             Ok(TableConstraint::Default { name, column, expr })
         }
         _ => parser.backtrack(Expected::Description("constraint type")),
@@ -752,11 +742,7 @@ pub fn parse_create_index(
 }
 
 fn parse_index_column(parser: &mut Parser) -> ParseResult<IndexColumn> {
-    let name = match parser.next() {
-        Some(Token::Identifier(id)) => id.clone(),
-        Some(Token::Keyword(kw)) => kw.as_ref().to_string(),
-        _ => return parser.backtrack(Expected::Description("column name")),
-    };
+    let name = parser.parse_unreserved_ident("column name")?;
     let mut is_desc = false;
     if parser.at_keyword(Keyword::Desc) {
         let _ = parser.next();
@@ -830,11 +816,7 @@ pub fn parse_create_type(parser: &mut Parser) -> ParseResult<Statement> {
 }
 
 pub fn parse_create_schema(parser: &mut Parser) -> ParseResult<Statement> {
-    let name = match parser.next() {
-        Some(Token::Identifier(id)) => id.clone(),
-        Some(Token::Keyword(kw)) => kw.as_ref().to_string(),
-        _ => return parser.backtrack(Expected::Description("schema name")),
-    };
+    let name = parser.parse_unreserved_ident("schema name")?;
     if parser.at_keyword(Keyword::Authorization) {
         let _ = parser.next();
         match parser.next() {
@@ -928,12 +910,9 @@ fn parse_inline_fk_ref(parser: &mut Parser, name: Option<String>) -> ParseResult
     let mut ref_columns = Vec::new();
     if matches!(parser.peek(), Some(Token::LParen)) {
         let _ = parser.next();
-        ref_columns =
-            crate::parser::parse::expressions::parse_comma_list(parser, |p| match p.next() {
-                Some(Token::Identifier(id)) => Ok(id.clone()),
-                Some(Token::Keyword(kw)) => Ok(kw.as_ref().to_string()),
-                _ => p.backtrack(Expected::Description("column name")),
-            })?;
+        ref_columns = crate::parser::parse::expressions::parse_comma_list(parser, |p| {
+            p.parse_unreserved_ident("column name")
+        })?;
         parser.expect_rparen()?;
     }
     let mut on_delete = None;
@@ -992,11 +971,7 @@ fn parse_referential_action(parser: &mut Parser) -> ParseResult<ReferentialActio
 }
 
 pub fn parse_alter_table_add_constraint(parser: &mut Parser) -> ParseResult<TableConstraint> {
-    let constraint_name = match parser.next() {
-        Some(Token::Identifier(id)) => id.clone(),
-        Some(Token::Keyword(kw)) => kw.as_ref().to_string(),
-        _ => return parser.backtrack(Expected::Description("constraint name")),
-    };
+    let constraint_name = parser.parse_unreserved_ident("constraint name")?;
     let constraint = if parser.at_keyword(Keyword::Primary) {
         let _ = parser.next();
         parser.expect_keyword(Keyword::Key)?;
@@ -1042,24 +1017,18 @@ pub fn parse_alter_table_add_constraint(parser: &mut Parser) -> ParseResult<Tabl
         let _ = parser.next();
         parser.expect_keyword(Keyword::Key)?;
         parser.expect_lparen()?;
-        let columns =
-            crate::parser::parse::expressions::parse_comma_list(parser, |p| match p.next() {
-                Some(Token::Identifier(id)) => Ok(id.clone()),
-                Some(Token::Keyword(kw)) => Ok(kw.as_ref().to_string()),
-                _ => p.backtrack(Expected::Description("column name")),
-            })?;
+        let columns = crate::parser::parse::expressions::parse_comma_list(parser, |p| {
+            p.parse_unreserved_ident("column name")
+        })?;
         parser.expect_rparen()?;
         parser.expect_keyword(Keyword::References)?;
         let ref_table = super::parse_multipart_name(parser)?;
         let mut ref_columns = Vec::new();
         if matches!(parser.peek(), Some(Token::LParen)) {
             let _ = parser.next();
-            ref_columns =
-                crate::parser::parse::expressions::parse_comma_list(parser, |p| match p.next() {
-                    Some(Token::Identifier(id)) => Ok(id.clone()),
-                    Some(Token::Keyword(kw)) => Ok(kw.as_ref().to_string()),
-                    _ => p.backtrack(Expected::Description("column name")),
-                })?;
+            ref_columns = crate::parser::parse::expressions::parse_comma_list(parser, |p| {
+                p.parse_unreserved_ident("column name")
+            })?;
             parser.expect_rparen()?;
         }
         let mut on_delete = None;

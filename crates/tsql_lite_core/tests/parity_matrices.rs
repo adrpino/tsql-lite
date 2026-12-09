@@ -3112,4 +3112,123 @@ fn matrix_13_nested_insert_exec_rejected_msg_8164() {
         .unwrap()
         .unwrap();
     assert_eq!(qr_standalone.rows[0][0].to_integer_i64(), Some(1));
+
+    // 8. Host-captured INSERT ... EXEC wrapper (`execute_batch_all_results_in_insert_exec`,
+    //    matching CLR `tSQLt.ResultSetFilter` over `context connection=true`) MUST propagate
+    //    the nesting guard (Msg 8164), while standalone `execute_batch_all_results` succeeds.
+    let err_host = engine
+        .execute_batch_all_results_in_insert_exec(parse_batch("EXEC dbo.usp_m13_outer;").unwrap())
+        .unwrap_err();
+    assert_eq!(err_host.number(), 8164, "expected Msg 8164, got: {err_host}");
+    assert_eq!(
+        err_host.to_string(),
+        "An INSERT EXEC statement cannot be nested."
+    );
+    let ok_host_non_nested = engine
+        .execute_batch_all_results_in_insert_exec(parse_batch("EXEC dbo.usp_m13_inner;").unwrap())
+        .unwrap();
+    assert_eq!(ok_host_non_nested.len(), 1);
+    assert_eq!(ok_host_non_nested[0].rows[0][0].to_integer_i64(), Some(1));
+    let ok_host_standalone = engine
+        .execute_batch_all_results(parse_batch("EXEC dbo.usp_m13_outer;").unwrap())
+        .unwrap();
+    assert_eq!(ok_host_standalone.len(), 1);
+    assert_eq!(ok_host_standalone[0].rows[0][0].to_integer_i64(), Some(1));
+}
+
+// ============================================================================
+// Matrix 14: Negative Grammar, Type Facets, Compile-Time DDL & Bind-Time Rules
+// ============================================================================
+#[test]
+fn matrix_14_negative_grammar_ddl_and_bind_rules() {
+    // 1. Parse-time negative cases (reserved idents, structural traps, invalid type facets, Msg 141)
+    let parse_err_cases: &[(&str, i32)] = &[
+        ("WITH c(RowCount) AS (SELECT 1) SELECT * FROM c", 156),
+        ("CREATE VIEW dbo.v_m14 (RowCount) AS SELECT 1", 156),
+        ("CREATE INDEX IX_M14 ON dbo.T (RowCount)", 156),
+        ("CREATE SCHEMA RowCount", 156),
+        ("CREATE TABLE #T (Id INT, CONSTRAINT RowCount PRIMARY KEY (Id))", 156),
+        ("ALTER TABLE #T ALTER COLUMN RowCount INT", 156),
+        ("GOTO RowCount; RowCount: SELECT 1;", 156),
+        ("SAVE TRANSACTION RowCount", 156),
+        ("SELECT * FROM OPENJSON('{}') WITH (RowCount INT)", 156),
+        ("SELECT * FROM (SELECT 1) t(RowCount)", 156),
+        ("SELECT TOP 1 a FROM dbo.T ORDER BY a OFFSET 0 ROWS FETCH NEXT 1 ROWS ONLY", 10741),
+        ("CREATE TABLE #T ()", 102),
+        ("MERGE INTO dbo.T USING dbo.S ON dbo.T.Id = dbo.S.Id WHEN MATCHED THEN DELETE SELECT 1", 10713),
+        ("SET x = 1", 102),
+        ("WITH c AS (SELECT a FROM dbo.T ORDER BY a) SELECT * FROM c", 1033),
+        ("SELECT * FROM (SELECT a FROM dbo.T ORDER BY a) s", 1033),
+        ("CREATE VIEW dbo.v_m14_ord AS SELECT 1 AS a ORDER BY a", 1033),
+        ("DECLARE @x INT; SELECT @x = 1, 2", 141),
+        ("CREATE TABLE #T (a VARCHAR(0))", 1001),
+        ("CREATE TABLE #T (a VARCHAR(8001))", 131),
+        ("CREATE TABLE #T (a NVARCHAR(4001))", 2717),
+        ("CREATE TABLE #T (a DECIMAL(39, 0))", 2750),
+        ("CREATE TABLE #T (a DECIMAL(5, 6))", 183),
+        ("CREATE TABLE #T (a DATETIME2(8))", 1002),
+    ];
+    for &(sql, expected_num) in parse_err_cases {
+        let err = parse_batch(sql).unwrap_err();
+        assert_eq!(
+            err.number(),
+            expected_num,
+            "expected Msg {expected_num} for `{sql}`, got Msg {} ({err})",
+            err.number()
+        );
+    }
+
+    // 2. Compile-time DDL & bind-time negative cases
+    let exec_err_cases: &[(&str, &str, i32)] = &[
+        ("", "CREATE TABLE #T (a INT, A VARCHAR(10))", 2705),
+        ("", "CREATE TABLE #T (a INT PRIMARY KEY, b INT PRIMARY KEY)", 8110),
+        ("", "CREATE TABLE #T (a INT IDENTITY(1,1), b INT IDENTITY(1,1))", 2744),
+        ("", "CREATE TABLE #T (a VARCHAR(10) IDENTITY(1,1))", 2749),
+        ("", "CREATE TABLE #T (a INT IDENTITY(1,1) NULL)", 8147),
+        ("", "CREATE TABLE #T (a INT IDENTITY(1,1) DEFAULT 1)", 1754),
+        ("", "CREATE TABLE #T (a INT NULL, PRIMARY KEY (a))", 8111),
+        ("", "CREATE TABLE #T (x INT, a AS x + 1, b AS a + 1)", 1759),
+        ("", "DECLARE @t TABLE (a INT, A INT)", 2705),
+        ("", "CREATE VIEW dbo.v_m14_1 AS SELECT 1", 4511),
+        ("", "CREATE VIEW dbo.v_m14_2 AS SELECT 1 AS a, 2 AS a", 4506),
+        ("", "CREATE VIEW dbo.v_m14_3 AS SELECT 1 AS a INTO #x", 156),
+        ("", "CREATE VIEW dbo.v_m14_4 AS SELECT * FROM #tmp", 4508),
+        ("", "CREATE PROCEDURE dbo.p_m14_1 @a INT, @A INT AS BEGIN SELECT @a; END", 134),
+        ("", "CREATE FUNCTION dbo.f_m14_1(@a INT, @a INT) RETURNS INT AS BEGIN RETURN @a; END", 134),
+        ("", "CREATE FUNCTION dbo.f_m14_2() RETURNS INT AS BEGIN CREATE TABLE #T (a INT); RETURN 1; END", 2772),
+        ("", "CREATE FUNCTION dbo.f_m14_3() RETURNS INT AS BEGIN BEGIN TRY RETURN 1; END TRY BEGIN CATCH RETURN 0; END CATCH END", 443),
+        ("", "CREATE FUNCTION dbo.f_m14_4() RETURNS INT AS BEGIN DECLARE @x INT = 1; END", 455),
+        ("", "CREATE FUNCTION dbo.f_m14_5() RETURNS @t TABLE (a INT) AS BEGIN RETURN 1; END", 178),
+        ("CREATE TABLE #T (a INT, b INT); INSERT INTO #T VALUES (1, 2);", "SELECT a, b, COUNT(*) FROM #T GROUP BY a", 8120),
+        ("CREATE TABLE #T (a INT); INSERT INTO #T VALUES (1);", "SELECT SUM(COUNT(a)) FROM #T", 130),
+        ("", "WITH c (a, b) AS (SELECT 1) SELECT * FROM c", 8159),
+        ("", "WITH c (a, a) AS (SELECT 1, 2) SELECT * FROM c", 8156),
+        ("", "WITH c AS (SELECT 1) SELECT * FROM c", 8155),
+        ("", "WITH c AS (SELECT 1 AS a), c AS (SELECT 2 AS a) SELECT * FROM c", 239),
+        ("CREATE TABLE #T (a INT, b INT); INSERT INTO #T VALUES (1, 2);", "SELECT (SELECT a, b FROM #T)", 116),
+        ("CREATE TABLE #T (a INT, b INT);", "INSERT INTO #T (a, a) VALUES (1, 2)", 264),
+        ("CREATE TABLE #T (a INT, b INT); INSERT INTO #T VALUES (1, 2);", "UPDATE #T SET a = 10, a = 20", 264),
+        ("CREATE TABLE #T (Id INT IDENTITY(1,1), Name VARCHAR(10)); INSERT INTO #T (Name) VALUES ('a');", "UPDATE #T SET Id = 2", 8102),
+        ("CREATE TABLE #T (a INT); INSERT INTO #T VALUES (1);", "SELECT TOP (-1) a FROM #T", 127),
+        ("CREATE TABLE #T (a INT); INSERT INTO #T VALUES (1);", "SELECT a FROM #T ORDER BY a OFFSET -1 ROWS", 10742),
+        ("CREATE TABLE #T (a INT); INSERT INTO #T VALUES (1);", "SELECT a FROM #T ORDER BY a OFFSET 0 ROWS FETCH NEXT 0 ROWS ONLY", 10744),
+        ("", "DECLARE @x INT; DECLARE @x INT;", 134),
+    ];
+    for &(setup, sql, expected_num) in exec_err_cases {
+        let engine = Engine::new();
+        if !setup.is_empty() {
+            engine
+                .execute_batch(parse_batch(setup).unwrap())
+                .expect("setup failed");
+        }
+        let err = engine
+            .execute_batch(parse_batch(sql).unwrap())
+            .unwrap_err();
+        assert_eq!(
+            err.number(),
+            expected_num,
+            "expected Msg {expected_num} for `{sql}`, got Msg {} ({err})",
+            err.number()
+        );
+    }
 }

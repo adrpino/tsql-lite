@@ -2951,3 +2951,165 @@ fn matrix_12_reserved_keywords_rejected_unbracketed_allowed_bracketed() {
     assert!(!qr2.rows[0][2].is_null());
     assert_eq!(qr2.rows[0][3].to_string_value(), "ab");
 }
+
+// ============================================================================
+// Matrix 13: Nested INSERT ... EXEC Rejected with SQL Server Msg 8164
+// ============================================================================
+// SQL Server forbids nested INSERT ... EXEC across stored procedures, table
+// variables, dynamic SQL (`EXEC(...)` / `sp_executesql`), and DML triggers on
+// the target table, raising Msg 8164 (severity 16, state 1):
+// "An INSERT EXEC statement cannot be nested."
+
+#[test]
+fn matrix_13_nested_insert_exec_rejected_msg_8164() {
+    let engine = Engine::new();
+
+    exec_batch(
+        &engine,
+        "CREATE PROCEDURE dbo.usp_m13_inner AS BEGIN SELECT 1 AS Val; END;",
+    )
+    .unwrap();
+    exec_batch(
+        &engine,
+        "CREATE PROCEDURE dbo.usp_m13_outer AS
+         BEGIN
+             CREATE TABLE #Inner (Val INT);
+             INSERT INTO #Inner EXEC dbo.usp_m13_inner;
+             SELECT Val FROM #Inner;
+         END;",
+    )
+    .unwrap();
+    exec_batch(
+        &engine,
+        "CREATE PROCEDURE dbo.usp_m13_outer_tvar AS
+         BEGIN
+             DECLARE @Inner TABLE (Val INT);
+             INSERT INTO @Inner EXEC dbo.usp_m13_inner;
+             SELECT Val FROM @Inner;
+         END;",
+    )
+    .unwrap();
+    exec_batch(
+        &engine,
+        "CREATE PROCEDURE dbo.usp_m13_outer_catch AS
+         BEGIN
+             BEGIN TRY
+                 CREATE TABLE #Inner (Val INT);
+                 INSERT INTO #Inner EXEC dbo.usp_m13_inner;
+                 SELECT 0 AS ErrNum, '' AS ErrMsg;
+             END TRY
+             BEGIN CATCH
+                 SELECT ERROR_NUMBER() AS ErrNum, ERROR_MESSAGE() AS ErrMsg;
+             END CATCH
+         END;",
+    )
+    .unwrap();
+
+    // 1. Direct nested INSERT ... EXEC via #temp table fails with Msg 8164
+    let err = engine
+        .execute_batch(
+            parse_batch(
+                "CREATE TABLE #Outer1 (Val INT);
+                 INSERT INTO #Outer1 EXEC dbo.usp_m13_outer;",
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+    assert_eq!(err.number(), 8164, "expected Msg 8164, got: {err}");
+    assert_eq!(err.class_severity(), 16);
+    assert_eq!(err.state(), 1);
+    assert_eq!(err.to_string(), "An INSERT EXEC statement cannot be nested.");
+
+    // 2. Nested INSERT ... EXEC via @table variables fails with Msg 8164
+    let err_tv = engine
+        .execute_batch(
+            parse_batch(
+                "DECLARE @Outer2 TABLE (Val INT);
+                 INSERT INTO @Outer2 EXEC dbo.usp_m13_outer_tvar;",
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+    assert_eq!(err_tv.number(), 8164, "expected Msg 8164, got: {err_tv}");
+
+    // 3. Nested INSERT ... EXEC via EXEC(...) dynamic SQL fails with Msg 8164
+    let err_dyn = engine
+        .execute_batch(
+            parse_batch(
+                "CREATE TABLE #Outer3 (Val INT);
+                 INSERT INTO #Outer3
+                 EXEC ('CREATE TABLE #Inner3 (Val INT); INSERT INTO #Inner3 EXEC dbo.usp_m13_inner; SELECT Val FROM #Inner3;');",
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+    assert_eq!(err_dyn.number(), 8164, "expected Msg 8164, got: {err_dyn}");
+
+    // 4. Nested INSERT ... EXEC via sp_executesql fails with Msg 8164
+    let err_sp = engine
+        .execute_batch(
+            parse_batch(
+                "CREATE TABLE #Outer4 (Val INT);
+                 INSERT INTO #Outer4
+                 EXEC sp_executesql N'CREATE TABLE #Inner4 (Val INT); INSERT INTO #Inner4 EXEC dbo.usp_m13_inner; SELECT Val FROM #Inner4;';",
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+    assert_eq!(err_sp.number(), 8164, "expected Msg 8164, got: {err_sp}");
+
+    // 5. Nested INSERT ... EXEC inside an AFTER INSERT trigger on the target table fails with Msg 8164
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.m13_target (Val INT);
+         CREATE TABLE dbo.m13_log (Val INT);",
+    )
+    .unwrap();
+    exec_batch(
+        &engine,
+        "CREATE TRIGGER dbo.trg_m13_target ON dbo.m13_target AFTER INSERT AS
+         BEGIN
+             INSERT INTO dbo.m13_log EXEC dbo.usp_m13_inner;
+         END;",
+    )
+    .unwrap();
+    let err_trg = engine
+        .execute_batch(
+            parse_batch("INSERT INTO dbo.m13_target EXEC dbo.usp_m13_inner;").unwrap(),
+        )
+        .unwrap_err();
+    assert_eq!(err_trg.number(), 8164, "expected Msg 8164, got: {err_trg}");
+
+    // 6. Catchable inside inner TRY ... CATCH, allowing outer INSERT ... EXEC to receive caught row
+    let qr_catch = exec_batch(
+        &engine,
+        "CREATE TABLE #OuterCatch (ErrNum INT, ErrMsg NVARCHAR(200));
+         INSERT INTO #OuterCatch EXEC dbo.usp_m13_outer_catch;
+         SELECT ErrNum, ErrMsg FROM #OuterCatch;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(qr_catch.rows.len(), 1);
+    assert_eq!(qr_catch.rows[0][0].to_integer_i64(), Some(8164));
+    assert_eq!(
+        qr_catch.rows[0][1].to_string_value(),
+        "An INSERT EXEC statement cannot be nested."
+    );
+
+    // 7. Sequential (non-nested) INSERT ... EXEC and standalone EXEC dbo.usp_m13_outer succeed after errors
+    let qr_seq = exec_batch(
+        &engine,
+        "CREATE TABLE #SeqA (Val INT);
+         CREATE TABLE #SeqB (Val INT);
+         INSERT INTO #SeqA EXEC dbo.usp_m13_inner;
+         INSERT INTO #SeqB EXEC dbo.usp_m13_inner;
+         SELECT (SELECT Val FROM #SeqA) + (SELECT Val FROM #SeqB) AS Total;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(qr_seq.rows[0][0].to_integer_i64(), Some(2));
+    let qr_standalone = exec_batch(&engine, "EXEC dbo.usp_m13_outer;")
+        .unwrap()
+        .unwrap();
+    assert_eq!(qr_standalone.rows[0][0].to_integer_i64(), Some(1));
+}

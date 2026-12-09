@@ -20,6 +20,29 @@ impl<'a> MutationExecutor<'a> {
         stmt: &InsertStmt,
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<Option<QueryResult>, DbError> {
+        let is_insert_exec = matches!(stmt.source, crate::ast::InsertSource::Exec(_));
+        if is_insert_exec {
+            if ctx.frame.insert_exec_depth > 0 {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 8164,
+                    message: "An INSERT EXEC statement cannot be nested.".to_string(),
+                });
+            }
+            ctx.frame.insert_exec_depth += 1;
+        }
+        let result = self.execute_insert_with_context_inner(stmt, ctx);
+        if is_insert_exec {
+            ctx.frame.insert_exec_depth -= 1;
+        }
+        result
+    }
+
+    fn execute_insert_with_context_inner(
+        &mut self,
+        stmt: &InsertStmt,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Option<QueryResult>, DbError> {
         let mut target_table = stmt.table.clone();
         if let Some(mapped) = ctx.resolve_table_name(&target_table.name) {
             target_table.name = mapped;

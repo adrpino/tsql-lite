@@ -15,20 +15,8 @@ fn test_new_keywords_lexing() {
     // If they were identifiers, this would fail with "column not found".
 
     let result = engine.query(sql);
-    // If they were identifiers, this would fail with "column not found" during BINDING, not parsing.
-    // However, if they are Keywords, they will fail during PARSING because they are reserved
-    // and cannot be used as column names without 'AS'.
-    assert!(result.is_err());
-    let err_msg = format!("{:?}", result.err().unwrap());
-    eprintln!("Error message: {}", err_msg);
-    // Since our parser is becoming more robust, let's just check that it's an error.
-    // In this specific engine version, reserved keywords fail during binding as ColumnNotFound
-    // because they are not being treated as identifiers.
-    assert!(
-        err_msg.contains("ColumnNotFound"),
-        "Expected ColumnNotFound, got: {}",
-        err_msg
-    );
+    let err = result.expect_err("expected reserved keyword parse error");
+    assert_eq!(err.number(), 156, "expected Msg 156, got: {err:?}");
 }
 
 #[test]

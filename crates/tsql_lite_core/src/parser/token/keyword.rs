@@ -47,6 +47,230 @@ macro_rules! define_keywords {
             ];
         }
 
+        impl Keyword {
+            /// Returns `true` if this keyword is a SQL Server reserved keyword that cannot be
+            /// used as an unbracketed identifier (verified against SQL Server 2019).
+            pub fn is_reserved(self) -> bool {
+                matches!(
+                    self,
+                    Keyword::Add
+                        | Keyword::All
+                        | Keyword::Alter
+                        | Keyword::And
+                        | Keyword::Any
+                        | Keyword::As
+                        | Keyword::Asc
+                        | Keyword::Authorization
+                        | Keyword::Backup
+                        | Keyword::Begin
+                        | Keyword::Between
+                        | Keyword::Break
+                        | Keyword::Browse
+                        | Keyword::Bulk
+                        | Keyword::By
+                        | Keyword::Cascade
+                        | Keyword::Case
+                        | Keyword::Check
+                        | Keyword::Checkpoint
+                        | Keyword::Close
+                        | Keyword::Clustered
+                        | Keyword::Coalesce
+                        | Keyword::Collate
+                        | Keyword::Column
+                        | Keyword::Commit
+                        | Keyword::Constraint
+                        | Keyword::Continue
+                        | Keyword::Convert
+                        | Keyword::Create
+                        | Keyword::Cross
+                        | Keyword::Current
+                        | Keyword::CurrentDate
+                        | Keyword::CurrentTime
+                        | Keyword::CurrentTimestamp
+                        | Keyword::CurrentUser
+                        | Keyword::Cursor
+                        | Keyword::Database
+                        | Keyword::Deallocate
+                        | Keyword::Declare
+                        | Keyword::Default
+                        | Keyword::Delete
+                        | Keyword::Desc
+                        | Keyword::Distinct
+                        | Keyword::Distributed
+                        | Keyword::Drop
+                        | Keyword::Else
+                        | Keyword::End
+                        | Keyword::Escape
+                        | Keyword::Except
+                        | Keyword::Exec
+                        | Keyword::Execute
+                        | Keyword::Exists
+                        | Keyword::Fetch
+                        | Keyword::Fillfactor
+                        | Keyword::For
+                        | Keyword::Foreign
+                        | Keyword::From
+                        | Keyword::Full
+                        | Keyword::Function
+                        | Keyword::Group
+                        | Keyword::Having
+                        | Keyword::Holdlock
+                        | Keyword::Identity
+                        | Keyword::IdentityCol
+                        | Keyword::IdentityInsert
+                        | Keyword::If
+                        | Keyword::In
+                        | Keyword::Index
+                        | Keyword::Inner
+                        | Keyword::Insert
+                        | Keyword::Intersect
+                        | Keyword::Into
+                        | Keyword::Is
+                        | Keyword::Join
+                        | Keyword::Key
+                        | Keyword::Kill
+                        | Keyword::Left
+                        | Keyword::Like
+                        | Keyword::Merge
+                        | Keyword::National
+                        | Keyword::Nonclustered
+                        | Keyword::Not
+                        | Keyword::Null
+                        | Keyword::Nullif
+                        | Keyword::Of
+                        | Keyword::Off
+                        | Keyword::On
+                        | Keyword::Open
+                        | Keyword::Or
+                        | Keyword::Order
+                        | Keyword::Outer
+                        | Keyword::Over
+                        | Keyword::Pivot
+                        | Keyword::Primary
+                        | Keyword::Print
+                        | Keyword::Proc
+                        | Keyword::Procedure
+                        | Keyword::RaiseError
+                        | Keyword::Read
+                        | Keyword::References
+                        | Keyword::Restore
+                        | Keyword::Return
+                        | Keyword::Right
+                        | Keyword::Rollback
+                        | Keyword::Rowcount
+                        | Keyword::Save
+                        | Keyword::Schema
+                        | Keyword::Select
+                        | Keyword::SessionUser
+                        | Keyword::Set
+                        | Keyword::Shutdown
+                        | Keyword::Some
+                        | Keyword::Statistics
+                        | Keyword::SystemUser
+                        | Keyword::Table
+                        | Keyword::Textsize
+                        | Keyword::Then
+                        | Keyword::Top
+                        | Keyword::Tran
+                        | Keyword::Transaction
+                        | Keyword::Trigger
+                        | Keyword::Truncate
+                        | Keyword::TryConvert
+                        | Keyword::Union
+                        | Keyword::Unique
+                        | Keyword::Unpivot
+                        | Keyword::Update
+                        | Keyword::Use
+                        | Keyword::User
+                        | Keyword::Values
+                        | Keyword::Varying
+                        | Keyword::View
+                        | Keyword::When
+                        | Keyword::Where
+                        | Keyword::While
+                        | Keyword::With
+                )
+            }
+
+            /// Returns `true` for reserved T-SQL keywords that are valid as standalone scalar
+            /// expressions (niladic functions or special column pseudo-references like `IDENTITYCOL`),
+            /// even though they are forbidden as unbracketed column/object/alias identifiers.
+            pub fn is_bare_expression_keyword(self) -> bool {
+                matches!(
+                    self,
+                    Keyword::Default
+                        | Keyword::IdentityCol
+                        | Keyword::User
+                        | Keyword::CurrentUser
+                        | Keyword::SessionUser
+                        | Keyword::SystemUser
+                        | Keyword::CurrentTimestamp
+                        | Keyword::CurrentDate
+                        | Keyword::CurrentTime
+                )
+            }
+        }
+
+        /// Returns `true` if `s` (case-insensitive) is any SQL Server 2019 reserved T-SQL keyword,
+        /// including reserved keywords not represented as dedicated `Keyword` variants.
+        pub fn is_reserved_tsql_keyword_str(s: &str) -> bool {
+            if let Some(kw) = Keyword::parse(s) {
+                return kw.is_reserved();
+            }
+            const EXTRA_RESERVED: &[&str] = &[
+                "COMPUTE",
+                "CONTAINS",
+                "CONTAINSTABLE",
+                "DBCC",
+                "DENY",
+                "DOUBLE",
+                "ERRLVL",
+                "EXIT",
+                "EXTERNAL",
+                "FILE",
+                "FREETEXT",
+                "FREETEXTTABLE",
+                "GOTO",
+                "GRANT",
+                "LINENO",
+                "NOCHECK",
+                "OFFSETS",
+                "OPENDATASOURCE",
+                "OPENQUERY",
+                "OPENROWSET",
+                "OPENXML",
+                "OPTION",
+                "PERCENT",
+                "PLAN",
+                "PUBLIC",
+                "READTEXT",
+                "RECONFIGURE",
+                "REPLICATION",
+                "RESTRICT",
+                "REVERT",
+                "REVOKE",
+                "ROWGUIDCOL",
+                "RULE",
+                "SEMANTICKEYPHRASETABLE",
+                "SEMANTICSIMILARITYDETAILSTABLE",
+                "SEMANTICSIMILARITYTABLE",
+                "SETUSER",
+                "TABLESAMPLE",
+                "TO",
+                "TSEQUAL",
+                "UPDATETEXT",
+                "WAITFOR",
+                "WRITETEXT",
+            ];
+            EXTRA_RESERVED.iter().any(|kw| s.eq_ignore_ascii_case(kw))
+        }
+
+        /// Returns `true` for reserved keyword strings (lexed as `Token::Identifier`) that are
+        /// valid as bare expressions (e.g. `SELECT ROWGUIDCOL FROM #T`).
+        pub fn is_bare_expression_keyword_str(s: &str) -> bool {
+            s.eq_ignore_ascii_case("ROWGUIDCOL") || s.eq_ignore_ascii_case("IDENTITYCOL")
+        }
+
         impl fmt::Display for Keyword {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(self.as_sql())

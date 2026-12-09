@@ -235,11 +235,7 @@ pub fn parse_alter(parser: &mut Parser) -> ParseResult<Statement> {
         } else if parser.at_keyword(Keyword::Drop) {
             let _ = parser.next();
             let parse_ident = |p: &mut Parser, desc: &'static str| -> ParseResult<String> {
-                match p.next() {
-                    Some(Token::Identifier(id)) => Ok(id.clone()),
-                    Some(Token::Keyword(k)) => Ok(k.as_ref().to_string()),
-                    _ => p.backtrack(Expected::Description(desc)),
-                }
+                p.parse_unreserved_ident(desc)
             };
             if parser.at_keyword(Keyword::Column) {
                 let _ = parser.next();

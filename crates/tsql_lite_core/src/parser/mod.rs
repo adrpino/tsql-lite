@@ -110,10 +110,10 @@ pub mod statements {
 
         pub fn parse_routine_params(input: &str) -> Result<Vec<crate::ast::RoutineParam>, DbError> {
             let mut sql_ref = input;
-            let tokens = lexer::lex(&mut sql_ref, true)
+            let (tokens, delimited) = lexer::lex_with_delimited(&mut sql_ref, true)
                 .map_err(|e| DbError::Parse(format!("Lexer error: {:?}", e)))?;
             crate::parser::validate_identifier_lengths(&tokens)?;
-            let mut parser = Parser::new(tokens);
+            let mut parser = Parser::new_with_delimited(tokens, delimited);
             let params =
                 inner_parse::parse_comma_list(&mut parser, inner_parse::parse_routine_param)
                     .map_err(|e| DbError::Parse(e.to_string()))?;
@@ -131,10 +131,10 @@ pub fn parse_expr_with_quoted_ident(
     quoted_identifier: bool,
 ) -> Result<crate::ast::Expr, DbError> {
     let mut sql_ref = input;
-    let tokens = lexer::lex(&mut sql_ref, quoted_identifier)
+    let (tokens, delimited) = lexer::lex_with_delimited(&mut sql_ref, quoted_identifier)
         .map_err(|e| DbError::Parse(format!("Lexer error: {:?}", e)))?;
     validate_identifier_lengths(&tokens)?;
-    let mut parser = Parser::new(tokens);
+    let mut parser = Parser::new_with_delimited(tokens, delimited);
     let expr = inner_parse::expressions::parse_expr(&mut parser)
         .map_err(|e| DbError::Parse(e.to_string()))?;
     lower::lower_expr(expr)
@@ -215,10 +215,10 @@ pub fn parse_batch_with_quoted_ident(
     quoted_identifier: bool,
 ) -> Result<Vec<Statement>, DbError> {
     let mut sql_ref = sql;
-    let tokens = lexer::lex(&mut sql_ref, quoted_identifier)
+    let (tokens, delimited) = lexer::lex_with_delimited(&mut sql_ref, quoted_identifier)
         .map_err(|e| DbError::Parse(format!("Lexer error: {:?}", e)))?;
     validate_identifier_lengths(&tokens)?;
-    let mut parser = Parser::new(tokens);
+    let mut parser = Parser::new_with_delimited(tokens, delimited);
     let stmts = inner_parse::parse_batch(&mut parser).map_err(|e| DbError::Parse(e.to_string()))?;
     let mut lowered = lower::lower_batch(stmts)?;
     if lowered.len() == 1 {

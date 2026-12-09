@@ -83,6 +83,7 @@ pub struct FrameState {
     pub(crate) trancount: u32,
     pub(crate) xact_state: i8,
     pub(crate) trigger_depth: usize,
+    pub(crate) insert_exec_depth: usize,
     pub(crate) active_triggers: Vec<(String, String)>,
     pub(crate) trigger_frames: Vec<TriggerIntrospectionFrame>,
     pub(crate) module_stack: Vec<ModuleFrame>,

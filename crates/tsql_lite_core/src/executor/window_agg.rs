@@ -108,23 +108,17 @@ impl AggState {
         match (self, other) {
             (Self::Count(a), Self::Count(b)) => *a += *b,
             (Self::Sum(a), Self::Sum(b)) | (Self::Avg(a), Self::Avg(b)) => a.merge(b),
-            (Self::Min(a), Self::Min(b)) => {
-                if let Some(bv) = b {
-                    if a.as_ref()
-                        .is_none_or(|av| compare_values(bv, av) == Ordering::Less)
-                    {
-                        *a = Some(bv.clone());
-                    }
-                }
+            (Self::Min(a), Self::Min(Some(bv)))
+                if a.as_ref()
+                    .is_none_or(|av| compare_values(bv, av) == Ordering::Less) =>
+            {
+                *a = Some(bv.clone());
             }
-            (Self::Max(a), Self::Max(b)) => {
-                if let Some(bv) = b {
-                    if a.as_ref()
-                        .is_none_or(|av| compare_values(bv, av) == Ordering::Greater)
-                    {
-                        *a = Some(bv.clone());
-                    }
-                }
+            (Self::Max(a), Self::Max(Some(bv)))
+                if a.as_ref()
+                    .is_none_or(|av| compare_values(bv, av) == Ordering::Greater) =>
+            {
+                *a = Some(bv.clone());
             }
             _ => {}
         }
@@ -346,16 +340,15 @@ pub(super) fn eval_window_aggregate_partition(
     if let Some(kind) = FastAggKind::from_name_and_args(name, args) {
         match pattern {
             FramePattern::PrefixRows => {
+                if matches!(kind, FastAggKind::CountStar) {
+                    return Ok((1..=n).map(|c| Value::BigInt(c as i64)).collect());
+                }
                 let vals =
                     eval_partition_arg_values(kind, args, rows, ctx, catalog, storage, clock)?;
                 let mut state = AggState::empty(kind);
                 let mut out = Vec::with_capacity(n);
-                for i in 0..n {
-                    if matches!(kind, FastAggKind::CountStar) {
-                        state.push_count_star();
-                    } else {
-                        state.push_value(&vals[i])?;
-                    }
+                for v in &vals {
+                    state.push_value(v)?;
                     out.push(state.finish());
                 }
                 return Ok(out);
@@ -368,11 +361,13 @@ pub(super) fn eval_window_aggregate_partition(
                 let mut i = 0;
                 while i < n {
                     let (_, peer_end) = peer_bounds[i];
-                    for k in i..peer_end {
-                        if matches!(kind, FastAggKind::CountStar) {
+                    if matches!(kind, FastAggKind::CountStar) {
+                        for _ in i..peer_end {
                             state.push_count_star();
-                        } else {
-                            state.push_value(&vals[k])?;
+                        }
+                    } else {
+                        for v in &vals[i..peer_end] {
+                            state.push_value(v)?;
                         }
                     }
                     let res = state.finish();
@@ -384,16 +379,15 @@ pub(super) fn eval_window_aggregate_partition(
                 return Ok(out);
             }
             FramePattern::SuffixRows => {
+                if matches!(kind, FastAggKind::CountStar) {
+                    return Ok((0..n).map(|i| Value::BigInt((n - i) as i64)).collect());
+                }
                 let vals =
                     eval_partition_arg_values(kind, args, rows, ctx, catalog, storage, clock)?;
                 let mut state = AggState::empty(kind);
                 let mut out = vec![Value::Null; n];
                 for i in (0..n).rev() {
-                    if matches!(kind, FastAggKind::CountStar) {
-                        state.push_count_star();
-                    } else {
-                        state.push_value(&vals[i])?;
-                    }
+                    state.push_value(&vals[i])?;
                     out[i] = state.finish();
                 }
                 return Ok(out);
@@ -406,11 +400,13 @@ pub(super) fn eval_window_aggregate_partition(
                 let mut i = n;
                 while i > 0 {
                     let (peer_start, peer_end) = peer_bounds[i - 1];
-                    for k in peer_start..peer_end {
-                        if matches!(kind, FastAggKind::CountStar) {
+                    if matches!(kind, FastAggKind::CountStar) {
+                        for _ in peer_start..peer_end {
                             state.push_count_star();
-                        } else {
-                            state.push_value(&vals[k])?;
+                        }
+                    } else {
+                        for v in &vals[peer_start..peer_end] {
+                            state.push_value(v)?;
                         }
                     }
                     let res = state.finish();

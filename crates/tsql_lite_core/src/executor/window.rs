@@ -200,7 +200,7 @@ impl<'a> WindowExecutor<'a> {
                         ctx,
                     )?;
                     if let Some(out_col) = results_map.get_mut(key) {
-                        for (w_row, val) in partition.iter().zip(part_vals.into_iter()) {
+                        for (w_row, val) in partition.iter().zip(part_vals) {
                             out_col[w_row.original_idx] = val;
                         }
                     }

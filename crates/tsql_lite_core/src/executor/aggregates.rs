@@ -332,8 +332,8 @@ fn dedup_aggregate_values(values: Vec<Value>) -> Vec<Value> {
     out
 }
 
-#[derive(Default)]
-struct SumAcc {
+#[derive(Clone, Default)]
+pub(crate) struct SumAcc {
     sum_i64: i64,
     sum_f64: f64,
     sum_i128: i128,
@@ -347,7 +347,7 @@ struct SumAcc {
 
 impl SumAcc {
     #[inline]
-    fn push(&mut self, val: &Value) -> Result<(), DbError> {
+    pub(crate) fn push(&mut self, val: &Value) -> Result<(), DbError> {
         if self.count == 0 {
             match val {
                 Value::Decimal(_, s) => {
@@ -401,7 +401,31 @@ impl SumAcc {
         Ok(())
     }
 
-    fn finish_sum(&self) -> Value {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        if other.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = other.clone();
+            return;
+        }
+        self.count += other.count;
+        self.sum_i64 += other.sum_i64;
+        self.sum_f64 += other.sum_f64;
+        if self.is_decimal || other.is_decimal {
+            let max_scale = self.current_scale.max(other.current_scale);
+            self.sum_i128 = rescale_raw(self.sum_i128, self.current_scale, max_scale)
+                + rescale_raw(other.sum_i128, other.current_scale, max_scale);
+            self.current_scale = max_scale;
+        } else {
+            self.sum_i128 += other.sum_i128;
+        }
+        self.is_decimal |= other.is_decimal;
+        self.is_float |= other.is_float;
+        self.is_money |= other.is_money;
+    }
+
+    pub(crate) fn finish_sum(&self) -> Value {
         if self.count == 0 {
             return Value::Null;
         }
@@ -416,7 +440,7 @@ impl SumAcc {
         }
     }
 
-    fn finish_avg(&self) -> Value {
+    pub(crate) fn finish_avg(&self) -> Value {
         if self.count == 0 {
             return Value::Null;
         }

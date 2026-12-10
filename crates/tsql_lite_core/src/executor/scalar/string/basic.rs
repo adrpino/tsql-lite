@@ -77,19 +77,21 @@ pub(crate) fn eval_substring(
 
     let s = val.to_string_value();
 
-    let chars: Vec<char> = s.chars().collect();
     let start_idx = if start_i <= 0 {
         0
     } else {
-        ((start_i - 1) as usize).min(chars.len())
+        (start_i - 1) as usize
     };
     let adj_len = if start_i <= 0 {
         (len_i + start_i - 1).max(0) as usize
     } else {
         len_i as usize
     };
-    let end_idx = start_idx.saturating_add(adj_len).min(chars.len());
-    let result: String = chars[start_idx..end_idx].iter().collect();
+    let result: String = if adj_len == 0 {
+        String::new()
+    } else {
+        s.chars().skip(start_idx).take(adj_len).collect()
+    };
 
     match val {
         Value::NVarChar(_) | Value::NChar(_) => Ok(Value::NVarChar(result)),
@@ -190,9 +192,13 @@ pub(crate) fn eval_trim(
     Ok(Value::VarChar(result.to_string()))
 }
 
-fn replace_case_insensitive(source: &str, needle: &str, replacement: &str) -> String {
+fn replace_case_insensitive(
+    source: &str,
+    needle: &str,
+    replacement: &str,
+) -> Result<String, DbError> {
     if needle.is_empty() {
-        return source.to_string();
+        return Ok(source.to_string());
     }
     let src_chars: Vec<char> = source.chars().collect();
     let needle_lower: Vec<char> = needle.to_lowercase().chars().collect();
@@ -202,20 +208,31 @@ fn replace_case_insensitive(source: &str, needle: &str, replacement: &str) -> St
         .collect();
     let nlen = needle_lower.len();
     if nlen == 0 || nlen > src_chars.len() {
-        return source.to_string();
+        return Ok(source.to_string());
     }
-    let mut out = String::with_capacity(source.len());
+    let mut out = String::with_capacity(source.len().min(super::MAX_STRING_RESULT_BYTES));
     let mut i = 0;
     while i < src_chars.len() {
         if i + nlen <= src_chars.len() && src_lower[i..i + nlen] == needle_lower[..] {
+            if out.len().saturating_add(replacement.len()) > super::MAX_STRING_RESULT_BYTES {
+                return Err(DbError::Execution(
+                    "REPLACE result exceeds maximum allowed string size".into(),
+                ));
+            }
             out.push_str(replacement);
             i += nlen;
         } else {
-            out.push(src_chars[i]);
+            let ch = src_chars[i];
+            if out.len().saturating_add(ch.len_utf8()) > super::MAX_STRING_RESULT_BYTES {
+                return Err(DbError::Execution(
+                    "REPLACE result exceeds maximum allowed string size".into(),
+                ));
+            }
+            out.push(ch);
             i += 1;
         }
     }
-    out
+    Ok(out)
 }
 
 pub(crate) fn eval_replace(
@@ -240,7 +257,7 @@ pub(crate) fn eval_replace(
     let s = val.to_string_value();
     let f = from.to_string_value();
     let t = to.to_string_value();
-    Ok(Value::VarChar(replace_case_insensitive(&s, &f, &t)))
+    Ok(Value::VarChar(replace_case_insensitive(&s, &f, &t)?))
 }
 
 pub(crate) fn eval_left(

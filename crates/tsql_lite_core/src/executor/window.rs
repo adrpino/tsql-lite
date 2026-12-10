@@ -1,17 +1,14 @@
-use crate::ast::{
-    Expr, OrderByExpr, SelectItem, WindowFrame, WindowFrameBound, WindowFrameExtent,
-    WindowFrameUnits, WindowFunc,
-};
+use crate::ast::{Expr, OrderByExpr, SelectItem, WindowFrame, WindowFunc};
 use crate::error::DbError;
 use crate::types::Value;
 
-use super::aggregates::dispatch_aggregate;
 use super::clock::Clock;
 use super::context::ExecutionContext;
 use super::evaluator::eval_expr;
 use super::model::{Group, JoinedRow};
 use super::value_helpers::value_to_f64;
 use super::value_ops::compare_values;
+use super::window_agg::{eval_window_aggregate_partition, resolve_frame_bounds};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -173,442 +170,39 @@ impl<'a> WindowExecutor<'a> {
             partition_starts.push(window_rows.len());
 
             // 4. Calculate window functions for each partition
+            let win_keys: Vec<String> = win_exprs.iter().map(|e| format!("{:?}", e)).collect();
+            for key in &win_keys {
+                results_map
+                    .entry(key.clone())
+                    .or_insert_with(|| vec![Value::Null; rows.len()]);
+            }
+
             for p in 0..partition_starts.len() - 1 {
                 let start = partition_starts[p];
                 let end = partition_starts[p + 1];
                 let partition = &window_rows[start..end];
+                let part_len = partition.len();
+                if part_len == 0 {
+                    continue;
+                }
 
-                let mut current_rank = 1;
-                let mut current_dense_rank = 1;
+                // Precompute peer group bounds [peer_start, peer_end) in O(n) once per partition.
+                let peer_bounds = self.compute_peer_bounds(partition, &spec.order_by);
+                let part_rows: Vec<&JoinedRow> = partition.iter().map(|w| w.row).collect();
 
-                for (i, w_row) in partition.iter().enumerate() {
-                    // Update rank/dense_rank if not the first row and not a peer of the previous row
-                    if i > 0 {
-                        let is_peer = self.are_peers(&partition[i - 1], w_row);
-                        if !is_peer {
-                            current_rank = (i + 1) as i32;
-                            current_dense_rank += 1;
+                for (win_expr, key) in win_exprs.iter().zip(win_keys.iter()) {
+                    let part_vals = self.eval_window_expr_for_partition(
+                        win_expr,
+                        partition,
+                        &part_rows,
+                        &peer_bounds,
+                        spec,
+                        ctx,
+                    )?;
+                    if let Some(out_col) = results_map.get_mut(key) {
+                        for (w_row, val) in partition.iter().zip(part_vals) {
+                            out_col[w_row.original_idx] = val;
                         }
-                    }
-
-                    for win_expr in win_exprs {
-                        let val = match win_expr {
-                            Expr::WindowFunction(wf) => {
-                                let crate::ast::WindowFunctionExpr {
-                                    func,
-                                    args,
-                                    ignore_nulls,
-                                    ..
-                                } = wf.as_ref();
-                                let ignore_nulls = *ignore_nulls;
-                                match func {
-                                    WindowFunc::RowNumber => Value::Int((i + 1) as i32),
-                                    WindowFunc::Rank => Value::Int(current_rank),
-                                    WindowFunc::DenseRank => Value::Int(current_dense_rank),
-                                    WindowFunc::Lag => {
-                                        let offset = args
-                                            .get(1)
-                                            .and_then(|e| {
-                                                if let Expr::Integer(n) = e {
-                                                    Some(*n as usize)
-                                                } else {
-                                                    None
-                                                }
-                                            })
-                                            .unwrap_or(1);
-                                        let found = if offset == 0 {
-                                            Some(
-                                                eval_expr(
-                                                    &args[0],
-                                                    w_row.row,
-                                                    ctx,
-                                                    self.catalog,
-                                                    self.storage,
-                                                    self.clock,
-                                                )
-                                                .unwrap_or(Value::Null),
-                                            )
-                                        } else if ignore_nulls {
-                                            let mut seen = 0usize;
-                                            let mut hit = None;
-                                            for k in (0..i).rev() {
-                                                let v = eval_expr(
-                                                    &args[0],
-                                                    partition[k].row,
-                                                    ctx,
-                                                    self.catalog,
-                                                    self.storage,
-                                                    self.clock,
-                                                )
-                                                .unwrap_or(Value::Null);
-                                                if !v.is_null() {
-                                                    seen += 1;
-                                                    if seen == offset {
-                                                        hit = Some(v);
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            hit
-                                        } else if i >= offset {
-                                            Some(
-                                                eval_expr(
-                                                    &args[0],
-                                                    partition[i - offset].row,
-                                                    ctx,
-                                                    self.catalog,
-                                                    self.storage,
-                                                    self.clock,
-                                                )
-                                                .unwrap_or(Value::Null),
-                                            )
-                                        } else {
-                                            None
-                                        };
-                                        match found {
-                                            Some(v) => v,
-                                            None => args
-                                                .get(2)
-                                                .map(|e| {
-                                                    eval_expr(
-                                                        e,
-                                                        w_row.row,
-                                                        ctx,
-                                                        self.catalog,
-                                                        self.storage,
-                                                        self.clock,
-                                                    )
-                                                    .unwrap_or(Value::Null)
-                                                })
-                                                .unwrap_or(Value::Null),
-                                        }
-                                    }
-                                    WindowFunc::Lead => {
-                                        let offset = args
-                                            .get(1)
-                                            .and_then(|e| {
-                                                if let Expr::Integer(n) = e {
-                                                    Some(*n as usize)
-                                                } else {
-                                                    None
-                                                }
-                                            })
-                                            .unwrap_or(1);
-                                        let found = if offset == 0 {
-                                            Some(
-                                                eval_expr(
-                                                    &args[0],
-                                                    w_row.row,
-                                                    ctx,
-                                                    self.catalog,
-                                                    self.storage,
-                                                    self.clock,
-                                                )
-                                                .unwrap_or(Value::Null),
-                                            )
-                                        } else if ignore_nulls {
-                                            let mut seen = 0usize;
-                                            let mut hit = None;
-                                            for item in partition.iter().skip(i + 1) {
-                                                let v = eval_expr(
-                                                    &args[0],
-                                                    item.row,
-                                                    ctx,
-                                                    self.catalog,
-                                                    self.storage,
-                                                    self.clock,
-                                                )
-                                                .unwrap_or(Value::Null);
-                                                if !v.is_null() {
-                                                    seen += 1;
-                                                    if seen == offset {
-                                                        hit = Some(v);
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            hit
-                                        } else if i + offset < partition.len() {
-                                            Some(
-                                                eval_expr(
-                                                    &args[0],
-                                                    partition[i + offset].row,
-                                                    ctx,
-                                                    self.catalog,
-                                                    self.storage,
-                                                    self.clock,
-                                                )
-                                                .unwrap_or(Value::Null),
-                                            )
-                                        } else {
-                                            None
-                                        };
-                                        match found {
-                                            Some(v) => v,
-                                            None => args
-                                                .get(2)
-                                                .map(|e| {
-                                                    eval_expr(
-                                                        e,
-                                                        w_row.row,
-                                                        ctx,
-                                                        self.catalog,
-                                                        self.storage,
-                                                        self.clock,
-                                                    )
-                                                    .unwrap_or(Value::Null)
-                                                })
-                                                .unwrap_or(Value::Null),
-                                        }
-                                    }
-                                    WindowFunc::FirstValue => {
-                                        let frame_rows = self.get_frame_rows_optimized(
-                                            partition,
-                                            i,
-                                            &spec.frame,
-                                            &spec.order_by,
-                                            ctx,
-                                        );
-                                        if frame_rows.is_empty() {
-                                            Value::Null
-                                        } else if ignore_nulls {
-                                            let mut found = Value::Null;
-                                            for r in frame_rows {
-                                                let v = eval_expr(
-                                                    &args[0],
-                                                    r,
-                                                    ctx,
-                                                    self.catalog,
-                                                    self.storage,
-                                                    self.clock,
-                                                )
-                                                .unwrap_or(Value::Null);
-                                                if !v.is_null() {
-                                                    found = v;
-                                                    break;
-                                                }
-                                            }
-                                            found
-                                        } else {
-                                            eval_expr(
-                                                &args[0],
-                                                frame_rows[0],
-                                                ctx,
-                                                self.catalog,
-                                                self.storage,
-                                                self.clock,
-                                            )
-                                            .unwrap_or(Value::Null)
-                                        }
-                                    }
-                                    WindowFunc::LastValue => {
-                                        let frame_rows = self.get_frame_rows_optimized(
-                                            partition,
-                                            i,
-                                            &spec.frame,
-                                            &spec.order_by,
-                                            ctx,
-                                        );
-                                        if frame_rows.is_empty() {
-                                            Value::Null
-                                        } else if ignore_nulls {
-                                            let mut found = Value::Null;
-                                            for r in frame_rows.into_iter().rev() {
-                                                let v = eval_expr(
-                                                    &args[0],
-                                                    r,
-                                                    ctx,
-                                                    self.catalog,
-                                                    self.storage,
-                                                    self.clock,
-                                                )
-                                                .unwrap_or(Value::Null);
-                                                if !v.is_null() {
-                                                    found = v;
-                                                    break;
-                                                }
-                                            }
-                                            found
-                                        } else {
-                                            eval_expr(
-                                                &args[0],
-                                                frame_rows[frame_rows.len() - 1],
-                                                ctx,
-                                                self.catalog,
-                                                self.storage,
-                                                self.clock,
-                                            )
-                                            .unwrap_or(Value::Null)
-                                        }
-                                    }
-                                    WindowFunc::NTile => {
-                                        let n_buckets = if let Some(e) = args.first() {
-                                            match eval_expr(
-                                                e,
-                                                w_row.row,
-                                                ctx,
-                                                self.catalog,
-                                                self.storage,
-                                                self.clock,
-                                            ) {
-                                                Ok(Value::Int(n)) => n as i64,
-                                                Ok(Value::BigInt(n)) => n,
-                                                Ok(Value::TinyInt(n)) => n as i64,
-                                                Ok(Value::SmallInt(n)) => n as i64,
-                                                _ => 1,
-                                            }
-                                        } else {
-                                            1
-                                        };
-
-                                        if n_buckets <= 0 {
-                                            Value::Null
-                                        } else {
-                                            let partition_size = partition.len() as i64;
-                                            let bucket_size = partition_size / n_buckets;
-                                            let remainder = partition_size % n_buckets;
-
-                                            let mut current_row = 0i64;
-                                            let mut found_bucket = 1i64;
-                                            for b in 1..=n_buckets {
-                                                let rows_in_this_bucket = bucket_size
-                                                    + if b <= remainder { 1 } else { 0 };
-                                                if (i as i64) >= current_row
-                                                    && (i as i64)
-                                                        < current_row + rows_in_this_bucket
-                                                {
-                                                    found_bucket = b;
-                                                    break;
-                                                }
-                                                current_row += rows_in_this_bucket;
-                                            }
-                                            Value::BigInt(found_bucket)
-                                        }
-                                    }
-                                    WindowFunc::PercentileCont | WindowFunc::PercentileDisc => {
-                                        let percentile = if let Some(e) = args.first() {
-                                            match eval_expr(
-                                                e,
-                                                w_row.row,
-                                                ctx,
-                                                self.catalog,
-                                                self.storage,
-                                                self.clock,
-                                            ) {
-                                                Ok(Value::Float(v)) => f64::from_bits(v),
-                                                Ok(v) => value_to_f64(&v).unwrap_or(f64::NAN),
-                                                _ => f64::NAN,
-                                            }
-                                        } else {
-                                            f64::NAN
-                                        };
-
-                                        if percentile.is_nan() || !(0.0..=1.0).contains(&percentile)
-                                        {
-                                            Value::Null
-                                        } else {
-                                            let mut values: Vec<f64> = Vec::new();
-                                            for p_row in partition.iter() {
-                                                if !p_row.order_values.is_empty() {
-                                                    if let Ok(f) =
-                                                        value_to_f64(&p_row.order_values[0])
-                                                    {
-                                                        values.push(f);
-                                                    }
-                                                }
-                                            }
-
-                                            values.sort_by(|a, b| {
-                                                a.partial_cmp(b).unwrap_or(Ordering::Equal)
-                                            });
-
-                                            if values.is_empty() {
-                                                Value::Null
-                                            } else {
-                                                let n = values.len();
-                                                let exact_index = percentile * (n - 1) as f64;
-                                                let lo = exact_index.floor() as usize;
-                                                let hi = exact_index.ceil() as usize;
-
-                                                if func == &WindowFunc::PercentileDisc {
-                                                    Value::Float(values[hi].to_bits())
-                                                } else if lo == hi {
-                                                    Value::Float(values[lo].to_bits())
-                                                } else {
-                                                    let frac = exact_index - lo as f64;
-                                                    let result = values[lo] * (1.0 - frac)
-                                                        + values[hi] * frac;
-                                                    Value::Float(result.to_bits())
-                                                }
-                                            }
-                                        }
-                                    }
-                                    WindowFunc::PercentileRank => {
-                                        if partition.len() <= 1 {
-                                            Value::Float(0.0f64.to_bits())
-                                        } else {
-                                            let result = (current_rank - 1) as f64
-                                                / (partition.len() - 1) as f64;
-                                            Value::Float(result.to_bits())
-                                        }
-                                    }
-                                    WindowFunc::CumeDist => {
-                                        if partition.is_empty() {
-                                            Value::Float(0.0f64.to_bits())
-                                        } else if spec.order_by.is_empty() {
-                                            Value::Float(1.0f64.to_bits())
-                                        } else {
-                                            let mut peer_end = i;
-                                            while peer_end + 1 < partition.len()
-                                                && self.are_peers(
-                                                    &partition[i],
-                                                    &partition[peer_end + 1],
-                                                )
-                                            {
-                                                peer_end += 1;
-                                            }
-                                            let result =
-                                                (peer_end + 1) as f64 / partition.len() as f64;
-                                            Value::Float(result.to_bits())
-                                        }
-                                    }
-                                    WindowFunc::Aggregate(name) => {
-                                        let frame_rows = self.get_frame_rows_optimized(
-                                            partition,
-                                            i,
-                                            &spec.frame,
-                                            &spec.order_by,
-                                            ctx,
-                                        );
-                                        let group = Group {
-                                            key: vec![],
-                                            rows: frame_rows.into_iter().cloned().collect(),
-                                        };
-                                        let res = dispatch_aggregate(
-                                            name.as_str(),
-                                            args,
-                                            None,
-                                            &group,
-                                            ctx,
-                                            self.catalog,
-                                            self.storage,
-                                            self.clock,
-                                        );
-                                        match res {
-                                            Some(Ok(v)) => v,
-                                            Some(Err(e)) => return Err(e),
-                                            None => Value::Null,
-                                        }
-                                    }
-                                }
-                            }
-                            _ => Value::Null,
-                        };
-                        let key = format!("{:?}", win_expr);
-                        results_map
-                            .entry(key)
-                            .or_insert_with(|| vec![Value::Null; rows.len()])[w_row.original_idx] =
-                            val;
                     }
                 }
             }
@@ -700,6 +294,469 @@ impl<'a> WindowExecutor<'a> {
             is_procedure: false,
             return_status: None,
         })
+    }
+
+    fn compute_peer_bounds(
+        &self,
+        partition: &[WindowRow],
+        order_by: &[OrderByExpr],
+    ) -> Vec<(usize, usize)> {
+        let n = partition.len();
+        if order_by.is_empty() {
+            return vec![(0, n); n];
+        }
+        let mut bounds = vec![(0, 0); n];
+        let mut start = 0;
+        while start < n {
+            let mut end = start + 1;
+            while end < n && self.are_peers(&partition[start], &partition[end]) {
+                end += 1;
+            }
+            for item in bounds.iter_mut().take(end).skip(start) {
+                *item = (start, end);
+            }
+            start = end;
+        }
+        bounds
+    }
+
+    fn eval_window_expr_for_partition(
+        &self,
+        win_expr: &Expr,
+        partition: &[WindowRow<'a>],
+        part_rows: &[&'a JoinedRow],
+        peer_bounds: &[(usize, usize)],
+        spec: &WindowSpec,
+        ctx: &mut ExecutionContext,
+    ) -> Result<Vec<Value>, DbError> {
+        let n = partition.len();
+        let wf = match win_expr {
+            Expr::WindowFunction(wf) => wf.as_ref(),
+            _ => return Ok(vec![Value::Null; n]),
+        };
+        let crate::ast::WindowFunctionExpr {
+            func,
+            args,
+            ignore_nulls,
+            ..
+        } = wf;
+        let ignore_nulls = *ignore_nulls;
+
+        match func {
+            WindowFunc::RowNumber => Ok((1..=n).map(|i| Value::Int(i as i32)).collect()),
+            WindowFunc::Rank => Ok(peer_bounds
+                .iter()
+                .map(|(peer_start, _)| Value::Int((*peer_start + 1) as i32))
+                .collect()),
+            WindowFunc::DenseRank => {
+                let mut out = Vec::with_capacity(n);
+                let mut dense = 0i32;
+                let mut prev_start = usize::MAX;
+                for &(peer_start, _) in peer_bounds {
+                    if peer_start != prev_start {
+                        dense += 1;
+                        prev_start = peer_start;
+                    }
+                    out.push(Value::Int(dense));
+                }
+                Ok(out)
+            }
+            WindowFunc::PercentileRank => {
+                if n <= 1 {
+                    Ok(vec![Value::Float(0.0f64.to_bits()); n])
+                } else {
+                    let denom = (n - 1) as f64;
+                    Ok(peer_bounds
+                        .iter()
+                        .map(|(peer_start, _)| Value::Float((*peer_start as f64 / denom).to_bits()))
+                        .collect())
+                }
+            }
+            WindowFunc::CumeDist => {
+                if spec.order_by.is_empty() {
+                    Ok(vec![Value::Float(1.0f64.to_bits()); n])
+                } else {
+                    let denom = n as f64;
+                    Ok(peer_bounds
+                        .iter()
+                        .map(|(_, peer_end)| Value::Float((*peer_end as f64 / denom).to_bits()))
+                        .collect())
+                }
+            }
+            WindowFunc::NTile => {
+                let partition_size = n as i64;
+                let mut out = Vec::with_capacity(n);
+                for (i, w_row) in partition.iter().enumerate() {
+                    let n_buckets = if let Some(e) = args.first() {
+                        match eval_expr(e, w_row.row, ctx, self.catalog, self.storage, self.clock) {
+                            Ok(Value::Int(v)) => v as i64,
+                            Ok(Value::BigInt(v)) => v,
+                            Ok(Value::TinyInt(v)) => v as i64,
+                            Ok(Value::SmallInt(v)) => v as i64,
+                            _ => 1,
+                        }
+                    } else {
+                        1
+                    };
+                    if n_buckets <= 0 {
+                        out.push(Value::Null);
+                    } else {
+                        let bucket_size = partition_size / n_buckets;
+                        let remainder = partition_size % n_buckets;
+                        let large_rows = remainder * (bucket_size + 1);
+                        let idx = i as i64;
+                        let bucket = if idx < large_rows {
+                            idx / (bucket_size + 1) + 1
+                        } else {
+                            remainder + (idx - large_rows) / bucket_size + 1
+                        };
+                        out.push(Value::BigInt(bucket));
+                    }
+                }
+                Ok(out)
+            }
+            WindowFunc::Lag => {
+                let offset = args
+                    .get(1)
+                    .and_then(|e| {
+                        if let Expr::Integer(v) = e {
+                            Some(*v as usize)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(1);
+                let mut out = Vec::with_capacity(n);
+                if ignore_nulls && offset > 0 {
+                    // O(n): evaluate args[0] once per row and track non-null values in a stack.
+                    let mut non_nulls: Vec<Value> = Vec::new();
+                    for w_row in partition {
+                        let found = if non_nulls.len() >= offset {
+                            Some(non_nulls[non_nulls.len() - offset].clone())
+                        } else {
+                            None
+                        };
+                        let cur_v = eval_expr(
+                            &args[0],
+                            w_row.row,
+                            ctx,
+                            self.catalog,
+                            self.storage,
+                            self.clock,
+                        )
+                        .unwrap_or(Value::Null);
+                        if !cur_v.is_null() {
+                            non_nulls.push(cur_v);
+                        }
+                        let val = match found {
+                            Some(v) => v,
+                            None => self.eval_lag_lead_default(args, w_row.row, ctx),
+                        };
+                        out.push(val);
+                    }
+                } else {
+                    for (i, w_row) in partition.iter().enumerate() {
+                        let found = if offset == 0 {
+                            Some(
+                                eval_expr(
+                                    &args[0],
+                                    w_row.row,
+                                    ctx,
+                                    self.catalog,
+                                    self.storage,
+                                    self.clock,
+                                )
+                                .unwrap_or(Value::Null),
+                            )
+                        } else if i >= offset {
+                            Some(
+                                eval_expr(
+                                    &args[0],
+                                    partition[i - offset].row,
+                                    ctx,
+                                    self.catalog,
+                                    self.storage,
+                                    self.clock,
+                                )
+                                .unwrap_or(Value::Null),
+                            )
+                        } else {
+                            None
+                        };
+                        out.push(match found {
+                            Some(v) => v,
+                            None => self.eval_lag_lead_default(args, w_row.row, ctx),
+                        });
+                    }
+                }
+                Ok(out)
+            }
+            WindowFunc::Lead => {
+                let offset = args
+                    .get(1)
+                    .and_then(|e| {
+                        if let Expr::Integer(v) = e {
+                            Some(*v as usize)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(1);
+                if ignore_nulls && offset > 0 {
+                    // O(n): reverse scan tracking non-null values seen ahead.
+                    let mut out = vec![Value::Null; n];
+                    let mut non_nulls: Vec<Value> = Vec::new();
+                    for i in (0..n).rev() {
+                        let w_row = &partition[i];
+                        let found = if non_nulls.len() >= offset {
+                            Some(non_nulls[non_nulls.len() - offset].clone())
+                        } else {
+                            None
+                        };
+                        let cur_v = eval_expr(
+                            &args[0],
+                            w_row.row,
+                            ctx,
+                            self.catalog,
+                            self.storage,
+                            self.clock,
+                        )
+                        .unwrap_or(Value::Null);
+                        if !cur_v.is_null() {
+                            non_nulls.push(cur_v);
+                        }
+                        out[i] = match found {
+                            Some(v) => v,
+                            None => self.eval_lag_lead_default(args, w_row.row, ctx),
+                        };
+                    }
+                    Ok(out)
+                } else {
+                    let mut out = Vec::with_capacity(n);
+                    for (i, w_row) in partition.iter().enumerate() {
+                        let found = if offset == 0 {
+                            Some(
+                                eval_expr(
+                                    &args[0],
+                                    w_row.row,
+                                    ctx,
+                                    self.catalog,
+                                    self.storage,
+                                    self.clock,
+                                )
+                                .unwrap_or(Value::Null),
+                            )
+                        } else if i + offset < n {
+                            Some(
+                                eval_expr(
+                                    &args[0],
+                                    partition[i + offset].row,
+                                    ctx,
+                                    self.catalog,
+                                    self.storage,
+                                    self.clock,
+                                )
+                                .unwrap_or(Value::Null),
+                            )
+                        } else {
+                            None
+                        };
+                        out.push(match found {
+                            Some(v) => v,
+                            None => self.eval_lag_lead_default(args, w_row.row, ctx),
+                        });
+                    }
+                    Ok(out)
+                }
+            }
+            WindowFunc::FirstValue => {
+                let mut out = Vec::with_capacity(n);
+                if ignore_nulls {
+                    // Pre-evaluate args[0] once and build next_non_null index array in O(n)
+                    // so every frame [start, end) resolves its first non-null in O(1)!
+                    let vals: Vec<Value> = partition
+                        .iter()
+                        .map(|w| {
+                            eval_expr(&args[0], w.row, ctx, self.catalog, self.storage, self.clock)
+                                .unwrap_or(Value::Null)
+                        })
+                        .collect();
+                    let mut next_non_null = vec![n; n + 1];
+                    for i in (0..n).rev() {
+                        next_non_null[i] = if !vals[i].is_null() {
+                            i
+                        } else {
+                            next_non_null[i + 1]
+                        };
+                    }
+                    for i in 0..n {
+                        let (s, e) =
+                            resolve_frame_bounds(n, i, peer_bounds, &spec.frame, &spec.order_by);
+                        if s >= e {
+                            out.push(Value::Null);
+                        } else {
+                            let idx = next_non_null[s];
+                            out.push(if idx < e {
+                                vals[idx].clone()
+                            } else {
+                                Value::Null
+                            });
+                        }
+                    }
+                } else {
+                    for i in 0..n {
+                        let (s, e) =
+                            resolve_frame_bounds(n, i, peer_bounds, &spec.frame, &spec.order_by);
+                        if s >= e {
+                            out.push(Value::Null);
+                        } else {
+                            out.push(
+                                eval_expr(
+                                    &args[0],
+                                    partition[s].row,
+                                    ctx,
+                                    self.catalog,
+                                    self.storage,
+                                    self.clock,
+                                )
+                                .unwrap_or(Value::Null),
+                            );
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            WindowFunc::LastValue => {
+                let mut out = Vec::with_capacity(n);
+                if ignore_nulls {
+                    // Pre-evaluate args[0] once and build prev_non_null index array in O(n)
+                    // so every frame [start, end) resolves its last non-null in O(1)!
+                    let vals: Vec<Value> = partition
+                        .iter()
+                        .map(|w| {
+                            eval_expr(&args[0], w.row, ctx, self.catalog, self.storage, self.clock)
+                                .unwrap_or(Value::Null)
+                        })
+                        .collect();
+                    let mut prev_non_null: Vec<Option<usize>> = vec![None; n];
+                    let mut last_seen = None;
+                    for i in 0..n {
+                        if !vals[i].is_null() {
+                            last_seen = Some(i);
+                        }
+                        prev_non_null[i] = last_seen;
+                    }
+                    for i in 0..n {
+                        let (s, e) =
+                            resolve_frame_bounds(n, i, peer_bounds, &spec.frame, &spec.order_by);
+                        if s >= e {
+                            out.push(Value::Null);
+                        } else {
+                            match prev_non_null[e - 1] {
+                                Some(idx) if idx >= s => out.push(vals[idx].clone()),
+                                _ => out.push(Value::Null),
+                            }
+                        }
+                    }
+                } else {
+                    for i in 0..n {
+                        let (s, e) =
+                            resolve_frame_bounds(n, i, peer_bounds, &spec.frame, &spec.order_by);
+                        if s >= e {
+                            out.push(Value::Null);
+                        } else {
+                            out.push(
+                                eval_expr(
+                                    &args[0],
+                                    partition[e - 1].row,
+                                    ctx,
+                                    self.catalog,
+                                    self.storage,
+                                    self.clock,
+                                )
+                                .unwrap_or(Value::Null),
+                            );
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            WindowFunc::PercentileCont | WindowFunc::PercentileDisc => {
+                // Extract & sort partition order values ONCE per partition (O(n log n) instead of O(n^2 log n)).
+                let mut values: Vec<f64> = Vec::with_capacity(n);
+                for p_row in partition {
+                    if !p_row.order_values.is_empty() {
+                        if let Ok(f) = value_to_f64(&p_row.order_values[0]) {
+                            values.push(f);
+                        }
+                    }
+                }
+                values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+
+                let mut out = Vec::with_capacity(n);
+                for w_row in partition {
+                    let percentile = if let Some(e) = args.first() {
+                        match eval_expr(e, w_row.row, ctx, self.catalog, self.storage, self.clock) {
+                            Ok(Value::Float(v)) => f64::from_bits(v),
+                            Ok(v) => value_to_f64(&v).unwrap_or(f64::NAN),
+                            _ => f64::NAN,
+                        }
+                    } else {
+                        f64::NAN
+                    };
+
+                    if percentile.is_nan()
+                        || !(0.0..=1.0).contains(&percentile)
+                        || values.is_empty()
+                    {
+                        out.push(Value::Null);
+                    } else {
+                        let len = values.len();
+                        let exact_index = percentile * (len - 1) as f64;
+                        let lo = exact_index.floor() as usize;
+                        let hi = exact_index.ceil() as usize;
+
+                        let res = if func == &WindowFunc::PercentileDisc {
+                            Value::Float(values[hi].to_bits())
+                        } else if lo == hi {
+                            Value::Float(values[lo].to_bits())
+                        } else {
+                            let frac = exact_index - lo as f64;
+                            let result = values[lo] * (1.0 - frac) + values[hi] * frac;
+                            Value::Float(result.to_bits())
+                        };
+                        out.push(res);
+                    }
+                }
+                Ok(out)
+            }
+            WindowFunc::Aggregate(name) => eval_window_aggregate_partition(
+                name.as_str(),
+                args,
+                part_rows,
+                peer_bounds,
+                &spec.frame,
+                &spec.order_by,
+                ctx,
+                self.catalog,
+                self.storage,
+                self.clock,
+            ),
+        }
+    }
+
+    fn eval_lag_lead_default(
+        &self,
+        args: &[Expr],
+        row: &JoinedRow,
+        ctx: &mut ExecutionContext,
+    ) -> Value {
+        args.get(2)
+            .map(|e| {
+                eval_expr(e, row, ctx, self.catalog, self.storage, self.clock)
+                    .unwrap_or(Value::Null)
+            })
+            .unwrap_or(Value::Null)
     }
 
     fn are_peers(&self, a: &WindowRow, b: &WindowRow) -> bool {
@@ -797,117 +854,6 @@ impl<'a> WindowExecutor<'a> {
                 self.collect_window_exprs(inner, window_specs);
             }
             _ => {}
-        }
-    }
-
-    fn get_frame_rows_optimized<'b>(
-        &self,
-        partition: &'b [WindowRow<'a>],
-        current_idx: usize,
-        frame_spec: &Option<WindowFrame>,
-        order_by: &[OrderByExpr],
-        _ctx: &mut ExecutionContext,
-    ) -> Vec<&'a JoinedRow> {
-        let (start_idx, end_idx) = match frame_spec {
-            None => {
-                if order_by.is_empty() {
-                    (0, partition.len())
-                } else {
-                    (
-                        0,
-                        self.resolve_bound_optimized(
-                            partition,
-                            current_idx,
-                            &WindowFrameBound::CurrentRow,
-                            true,
-                            WindowFrameUnits::Range,
-                        ),
-                    )
-                }
-            }
-            Some(f) => match &f.extent {
-                WindowFrameExtent::Bound(b) => (
-                    self.resolve_bound_optimized(partition, current_idx, b, false, f.units),
-                    self.resolve_bound_optimized(
-                        partition,
-                        current_idx,
-                        &WindowFrameBound::CurrentRow,
-                        true,
-                        f.units,
-                    ),
-                ),
-                WindowFrameExtent::Between(b1, b2) => (
-                    self.resolve_bound_optimized(partition, current_idx, b1, false, f.units),
-                    self.resolve_bound_optimized(partition, current_idx, b2, true, f.units),
-                ),
-            },
-        };
-
-        let start_clamped = start_idx.min(partition.len());
-        let end_clamped = end_idx.min(partition.len());
-
-        if start_clamped >= end_clamped {
-            return vec![];
-        }
-
-        partition[start_clamped..end_clamped]
-            .iter()
-            .map(|w| w.row)
-            .collect()
-    }
-
-    fn resolve_bound_optimized(
-        &self,
-        partition: &[WindowRow],
-        current_idx: usize,
-        bound: &WindowFrameBound,
-        is_end: bool,
-        units: WindowFrameUnits,
-    ) -> usize {
-        match units {
-            WindowFrameUnits::Rows => match bound {
-                WindowFrameBound::UnboundedPreceding => 0,
-                WindowFrameBound::Preceding(n) => {
-                    current_idx.saturating_sub(n.unwrap_or(0) as usize)
-                }
-                WindowFrameBound::CurrentRow => {
-                    if is_end {
-                        current_idx + 1
-                    } else {
-                        current_idx
-                    }
-                }
-                WindowFrameBound::Following(n) => current_idx + n.unwrap_or(0) as usize + 1,
-                WindowFrameBound::UnboundedFollowing => partition.len(),
-            },
-            WindowFrameUnits::Range | WindowFrameUnits::Groups => match bound {
-                WindowFrameBound::UnboundedPreceding => 0,
-                WindowFrameBound::UnboundedFollowing => partition.len(),
-                WindowFrameBound::CurrentRow => {
-                    if is_end {
-                        let mut i = current_idx;
-                        while i + 1 < partition.len()
-                            && self.are_peers(&partition[i], &partition[i + 1])
-                        {
-                            i += 1;
-                        }
-                        i + 1
-                    } else {
-                        let mut i = current_idx;
-                        while i > 0 && self.are_peers(&partition[i], &partition[i - 1]) {
-                            i -= 1;
-                        }
-                        i
-                    }
-                }
-                _ => {
-                    if is_end {
-                        current_idx + 1
-                    } else {
-                        current_idx
-                    }
-                }
-            },
         }
     }
 

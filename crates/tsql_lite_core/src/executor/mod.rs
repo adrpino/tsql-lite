@@ -54,6 +54,7 @@ pub(crate) mod value_ops;
 #[cfg(feature = "checkpoint")]
 pub mod wal;
 pub(crate) mod window;
+pub(crate) mod window_agg;
 
 pub use aggregates::is_aggregate_function;
 pub use metadata::system_vars::is_system_variable_registered;

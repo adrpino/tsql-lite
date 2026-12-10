@@ -368,7 +368,13 @@ pub(crate) fn eval_replicate(
         return Ok(Value::Null);
     }
     let s = val.to_string_value();
-    Ok(Value::VarChar(s.repeat(n_raw as usize)))
+    let n = n_raw as usize;
+    if s.len().saturating_mul(n) > super::MAX_STRING_RESULT_BYTES {
+        return Err(DbError::Execution(
+            "REPLICATE result exceeds maximum allowed string size".into(),
+        ));
+    }
+    Ok(Value::VarChar(s.repeat(n)))
 }
 
 pub(crate) fn eval_reverse(
@@ -449,7 +455,13 @@ pub(crate) fn eval_space(
     if n_raw < 0 {
         return Ok(Value::Null);
     }
-    Ok(Value::VarChar(" ".repeat(n_raw as usize)))
+    let n = n_raw as usize;
+    if n > super::MAX_STRING_RESULT_BYTES {
+        return Err(DbError::Execution(
+            "SPACE result exceeds maximum allowed string size".into(),
+        ));
+    }
+    Ok(Value::VarChar(" ".repeat(n)))
 }
 
 pub(crate) fn eval_translate(

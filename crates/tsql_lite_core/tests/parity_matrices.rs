@@ -3232,3 +3232,144 @@ fn matrix_14_negative_grammar_ddl_and_bind_rules() {
         );
     }
 }
+
+// ============================================================================
+// Matrix 15: Local #Temp Table Scoping Across Procedures & Host Scopes
+// ============================================================================
+#[test]
+fn matrix_15_temp_table_scoping_across_procedures_and_host_scopes() {
+    let engine = Engine::new();
+
+    // 1. Child proc creating #Actual via CREATE TABLE auto-drops on exit (repeated calls succeed)
+    exec_batch(
+        &engine,
+        "CREATE PROCEDURE dbo.usp_m15_helper AS
+         BEGIN
+             CREATE TABLE #Actual (Id INT);
+             INSERT INTO #Actual VALUES (1);
+             SELECT Id FROM #Actual;
+         END;",
+    )
+    .unwrap();
+    let r1 = exec_batch(&engine, "EXEC dbo.usp_m15_helper;").unwrap().unwrap();
+    let r2 = exec_batch(&engine, "EXEC dbo.usp_m15_helper;").unwrap().unwrap();
+    assert_eq!(r1.rows[0][0].to_integer_i64(), Some(1));
+    assert_eq!(r2.rows[0][0].to_integer_i64(), Some(1));
+    // #Actual must NOT leak into caller scope
+    assert!(engine
+        .execute_batch(parse_batch("SELECT * FROM #Actual;").unwrap())
+        .is_err());
+
+    // 2. Child proc creating #Actual via SELECT ... INTO auto-drops on exit
+    exec_batch(
+        &engine,
+        "CREATE PROCEDURE dbo.usp_m15_select_into AS
+         BEGIN
+             SELECT 7 AS Id INTO #Actual;
+             SELECT Id FROM #Actual;
+         END;",
+    )
+    .unwrap();
+    exec_batch(&engine, "EXEC dbo.usp_m15_select_into;").unwrap();
+    exec_batch(&engine, "EXEC dbo.usp_m15_select_into;").unwrap();
+
+    // 3. Duplicate CREATE TABLE #Actual inside the SAME child proc fails with Msg 2714
+    exec_batch(
+        &engine,
+        "CREATE PROCEDURE dbo.usp_m15_dup AS
+         BEGIN
+             CREATE TABLE #Dup (Id INT);
+             CREATE TABLE #Dup (Id INT);
+         END;",
+    )
+    .unwrap();
+    let err_dup = engine
+        .execute_batch(parse_batch("EXEC dbo.usp_m15_dup;").unwrap())
+        .unwrap_err();
+    assert_eq!(err_dup.number(), 2714, "expected Msg 2714, got: {err_dup}");
+
+    // 4. Child proc shadows caller's #Actual, reads caller's #Expected, and restores caller's #Actual
+    //    even if the child explicitly runs DROP TABLE #Actual before returning.
+    exec_batch(
+        &engine,
+        "CREATE PROCEDURE dbo.usp_m15_shadow AS
+         BEGIN
+             CREATE TABLE #Actual (Val INT);
+             INSERT INTO #Actual SELECT Val * 2 FROM #Expected;
+             SELECT Val FROM #Actual;
+         END;",
+    )
+    .unwrap();
+    exec_batch(
+        &engine,
+        "CREATE PROCEDURE dbo.usp_m15_shadow_and_drop AS
+         BEGIN
+             CREATE TABLE #Actual (Val INT);
+             INSERT INTO #Actual VALUES (999);
+             DROP TABLE #Actual;
+         END;",
+    )
+    .unwrap();
+    exec_batch(
+        &engine,
+        "CREATE TABLE #Expected (Val INT);
+         INSERT INTO #Expected VALUES (21);
+         CREATE TABLE #Actual (Val INT);
+         INSERT INTO #Actual VALUES (10);",
+    )
+    .unwrap();
+    let sh = exec_batch(&engine, "EXEC dbo.usp_m15_shadow;").unwrap().unwrap();
+    assert_eq!(sh.rows[0][0].to_integer_i64(), Some(42));
+    exec_batch(&engine, "EXEC dbo.usp_m15_shadow_and_drop;").unwrap();
+    let outer_after = exec_batch(&engine, "SELECT Val FROM #Actual;")
+        .unwrap()
+        .unwrap();
+    assert_eq!(outer_after.rows[0][0].to_integer_i64(), Some(10));
+
+    // 5. Host-managed scopes (`push_temp_table_scope` / `pop_temp_table_scope`) preserve
+    //    outer visibility, isolate & auto-drop inner #temp tables, restore shadowed outer
+    //    #temp tables, reject duplicates within the same host scope, and nest cleanly.
+    engine.push_temp_table_scope();
+    exec_batch(
+        &engine,
+        "CREATE TABLE #HostOnly (V INT);
+         INSERT INTO #HostOnly SELECT Val FROM #Expected;",
+    )
+    .unwrap();
+    // Duplicate in same host scope fails with Msg 2714
+    let err_hdup = engine
+        .execute_batch(parse_batch("CREATE TABLE #HostOnly (V INT);").unwrap())
+        .unwrap_err();
+    assert_eq!(err_hdup.number(), 2714, "expected Msg 2714, got: {err_hdup}");
+
+    // Shadow outer #Actual inside host scope
+    exec_batch(&engine, "CREATE TABLE #Actual (Val INT); INSERT INTO #Actual VALUES (77);").unwrap();
+    // Nested host scope shadowing #Actual again
+    engine.push_temp_table_scope();
+    exec_batch(&engine, "CREATE TABLE #Actual (Val INT); INSERT INTO #Actual VALUES (88);").unwrap();
+    let lvl2 = exec_batch(&engine, "SELECT Val FROM #Actual;").unwrap().unwrap();
+    assert_eq!(lvl2.rows[0][0].to_integer_i64(), Some(88));
+    engine.pop_temp_table_scope();
+
+    let lvl1 = exec_batch(&engine, "SELECT Val FROM #Actual;").unwrap().unwrap();
+    assert_eq!(lvl1.rows[0][0].to_integer_i64(), Some(77));
+    let host_only = exec_batch(&engine, "SELECT V FROM #HostOnly;").unwrap().unwrap();
+    assert_eq!(host_only.rows[0][0].to_integer_i64(), Some(21));
+    engine.pop_temp_table_scope();
+
+    // After popping outer host scope: #HostOnly is gone, outer #Actual is restored to 10
+    assert!(engine
+        .execute_batch(parse_batch("SELECT * FROM #HostOnly;").unwrap())
+        .is_err());
+    let outer_restored = exec_batch(&engine, "SELECT Val FROM #Actual;")
+        .unwrap()
+        .unwrap();
+    assert_eq!(outer_restored.rows[0][0].to_integer_i64(), Some(10));
+
+    // Re-entering a second host scope can recreate #HostOnly cleanly
+    engine.push_temp_table_scope();
+    exec_batch(&engine, "CREATE TABLE #HostOnly (V INT); INSERT INTO #HostOnly VALUES (5);").unwrap();
+    let again = exec_batch(&engine, "SELECT V FROM #HostOnly;").unwrap().unwrap();
+    assert_eq!(again.rows[0][0].to_integer_i64(), Some(5));
+    engine.pop_temp_table_scope();
+}

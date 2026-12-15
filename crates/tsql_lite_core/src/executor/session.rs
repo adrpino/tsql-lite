@@ -200,6 +200,7 @@ pub struct SessionExtras {
     pub(crate) app_locks: super::applock::SharedAppLocks,
     pub(crate) cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) row_locks: Option<super::locks::row_runtime::RowLockRuntime>,
+    pub(crate) host_temp_scopes: Vec<Vec<(String, Option<String>, String)>>,
 }
 
 impl SessionExtras {
@@ -212,11 +213,13 @@ impl SessionExtras {
             app_locks: super::applock::SharedAppLocks::new(),
             cancel_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             row_locks: None,
+            host_temp_scopes: Vec::new(),
         }
     }
 
     pub fn reset(&mut self) {
         self.impersonation_stack.clear();
+        self.host_temp_scopes.clear();
         self.xml_documents.clear();
         self.next_xml_handle = 1;
         self.mutation_target_id = None;

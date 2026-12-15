@@ -251,6 +251,69 @@ where
         self.executor().execute_session_batch(session_id, stmts)
     }
 
+    /// Pushes a host-managed local `#temp` table scope frame onto the session.
+    /// Any `#temp` tables created while this frame is active are isolated from
+    /// outer scopes (shadowing outer `#temp` tables of the same name while still
+    /// allowing outer `#temp` tables to be read) and automatically dropped on
+    /// `pop_session_temp_table_scope`.
+    pub fn push_session_temp_table_scope(&self, session_id: SessionId) {
+        if let Some(entry) = self.inner.get_session(session_id) {
+            entry.lock().extras.host_temp_scopes.push(Vec::new());
+        }
+    }
+
+    /// Pops the innermost host-managed `#temp` table scope frame, dropping all
+    /// physical `#temp` tables created in that scope and restoring any shadowed
+    /// outer `#temp` mappings.
+    pub fn pop_session_temp_table_scope(&self, session_id: SessionId) {
+        let mut dropped_physical = Vec::new();
+        if let Some(entry) = self.inner.get_session(session_id) {
+            let mut guard = entry.lock();
+            if let Some(temps) = guard.extras.host_temp_scopes.pop() {
+                for (norm_logical, prev_physical, physical) in temps.into_iter().rev() {
+                    let current_matches_or_dropped = match guard.tables.temp_map.get(&norm_logical)
+                    {
+                        Some(cur) => cur.eq_ignore_ascii_case(&physical),
+                        None => true,
+                    };
+                    if current_matches_or_dropped {
+                        if let Some(prev) = prev_physical {
+                            guard.tables.temp_map.insert(norm_logical, prev);
+                        } else {
+                            guard.tables.temp_map.remove(&norm_logical);
+                        }
+                    }
+                    dropped_physical.push(physical);
+                }
+            }
+        }
+        if !dropped_physical.is_empty() {
+            let mut storage = self.inner.storage.write();
+            for table_name in dropped_physical {
+                let Some(table) = storage
+                    .catalog
+                    .get_tables()
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(&table_name))
+                    .cloned()
+                else {
+                    continue;
+                };
+                let schema_name = table.schema_name.clone();
+                let _ = storage.catalog.drop_table(&schema_name, &table_name);
+                let _ = storage.storage.remove_table(table.id);
+                let key = format!(
+                    "{}.{}",
+                    crate::executor::string_norm::normalize_identifier(&schema_name),
+                    crate::executor::string_norm::normalize_identifier(&table_name)
+                );
+                if storage.table_versions.contains_key(&key) {
+                    std::sync::Arc::make_mut(&mut storage.table_versions).remove(&key);
+                }
+            }
+        }
+    }
+
     pub fn execute_session_batch_all_results(
         &self,
         session_id: SessionId,

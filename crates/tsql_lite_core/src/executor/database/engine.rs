@@ -176,6 +176,20 @@ impl EngineInner<CatalogImpl, InMemoryStorage> {
             .execute_session_batch_all_results_in_insert_exec(self.default_session, stmts)
     }
 
+    /// Pushes a host-managed local `#temp` table scope frame (matching SQL Server
+    /// child stored-procedure `#temp` lifetime/shadowing semantics for host-inlined
+    /// procedures).
+    pub fn push_temp_table_scope(&self) {
+        self.db.push_session_temp_table_scope(self.default_session);
+    }
+
+    /// Pops the innermost host-managed `#temp` table scope frame, dropping all
+    /// `#temp` tables created inside it and restoring any shadowed outer `#temp`
+    /// tables.
+    pub fn pop_temp_table_scope(&self) {
+        self.db.pop_session_temp_table_scope(self.default_session);
+    }
+
     pub fn execute_session_batch_sql(
         &self,
         session_id: SessionId,

@@ -41,6 +41,14 @@ where
         for table in session.tables.temp_map.values() {
             physical_tables.insert(table.clone());
         }
+        for scope in &session.extras.host_temp_scopes {
+            for (_, prev, phys) in scope {
+                physical_tables.insert(phys.clone());
+                if let Some(p) = prev {
+                    physical_tables.insert(p.clone());
+                }
+            }
+        }
         for table in session.tables.var_map.values() {
             physical_tables.insert(table.clone());
         }

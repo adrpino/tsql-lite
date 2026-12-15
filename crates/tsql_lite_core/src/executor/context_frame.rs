@@ -82,11 +82,11 @@ impl FrameState {
         if self.scoped_temp_tables.len() > 1 {
             if let Some(temps) = self.scoped_temp_tables.pop() {
                 for (norm_logical, prev_physical, physical) in temps.into_iter().rev() {
-                    if session
-                        .temp_map
-                        .get(&norm_logical)
-                        .is_some_and(|cur| cur.eq_ignore_ascii_case(&physical))
-                    {
+                    let current_matches_or_dropped = match session.temp_map.get(&norm_logical) {
+                        Some(cur) => cur.eq_ignore_ascii_case(&physical),
+                        None => true,
+                    };
+                    if current_matches_or_dropped {
                         if let Some(prev) = prev_physical {
                             session.temp_map.insert(norm_logical, prev);
                         } else {
@@ -114,10 +114,42 @@ impl FrameState {
         let norm = normalize_identifier(logical_name);
         let base = logical_name.trim_start_matches('#');
         if self.scoped_temp_tables.len() > 1 {
+            if let Some(scope) = self.scoped_temp_tables.last() {
+                if let Some((_, _, existing_phys)) = scope.iter().rev().find(|(n, _, _)| n == &norm)
+                {
+                    if session
+                        .temp_map
+                        .get(&norm)
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(existing_phys))
+                    {
+                        return existing_phys.clone();
+                    }
+                }
+            }
             *session.var_counter += 1;
             let physical = format!("__temp_{}_{}", base, *session.var_counter);
             let prev = session.temp_map.insert(norm.clone(), physical.clone());
             if let Some(scope) = self.scoped_temp_tables.last_mut() {
+                scope.push((norm, prev, physical.clone()));
+            }
+            physical
+        } else if !session.extras.host_temp_scopes.is_empty() {
+            if let Some(scope) = session.extras.host_temp_scopes.last() {
+                if let Some((_, _, existing_phys)) = scope.iter().rev().find(|(n, _, _)| n == &norm)
+                {
+                    if session
+                        .temp_map
+                        .get(&norm)
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(existing_phys))
+                    {
+                        return existing_phys.clone();
+                    }
+                }
+            }
+            *session.var_counter += 1;
+            let physical = format!("__temp_{}_{}", base, *session.var_counter);
+            let prev = session.temp_map.insert(norm.clone(), physical.clone());
+            if let Some(scope) = session.extras.host_temp_scopes.last_mut() {
                 scope.push((norm, prev, physical.clone()));
             }
             physical

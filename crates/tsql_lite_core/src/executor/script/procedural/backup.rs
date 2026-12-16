@@ -1,0 +1,1103 @@
+use super::ScriptExecutor;
+use crate::ast::{
+    BackupDatabaseStmt, DbNameTarget, DbccShrinkFileStmt, RestoreDatabaseStmt, RestoreInspectKind,
+    RestoreInspectStmt,
+};
+use crate::catalog::{DatabaseCatalogSnapshot, DatabaseFileDef};
+use crate::error::DbError;
+use crate::executor::context::ExecutionContext;
+use crate::executor::database_catalog::{
+    current_database_id_in, current_database_name, database_id_for_name_in,
+};
+use crate::executor::evaluator::eval_expr;
+use crate::executor::result::QueryResult;
+use crate::storage::StoredRow;
+use crate::types::{DataType, Value};
+
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+use serde::{Deserialize, Serialize};
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+use sha2::{Digest, Sha256};
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+use std::collections::HashMap;
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+use std::io::{Read, Write};
+
+const MAGIC_HEADER: &[u8; 8] = b"TSQLBAK\x01";
+const MAGIC_FOOTER: &[u8; 8] = b"TSQLEND\x01";
+
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupFileHeader {
+    backup_name: Option<String>,
+    backup_description: Option<String>,
+    /// 1 = Database (FULL), 5 = Database Differential
+    backup_type: u8,
+    compressed: bool,
+    has_backup_checksums: bool,
+    is_copy_only: bool,
+    database_name: String,
+    server_name: String,
+    machine_name: String,
+    user_name: String,
+    collation: String,
+    recovery_model: String,
+    compatibility_level: u8,
+    backup_start_date: chrono::NaiveDateTime,
+    backup_finish_date: chrono::NaiveDateTime,
+    first_lsn: u64,
+    last_lsn: u64,
+    checkpoint_lsn: u64,
+    database_backup_lsn: u64,
+    backup_size: i64,
+    compressed_backup_size: i64,
+    backup_set_guid: String,
+    family_guid: String,
+    binding_id: String,
+    recovery_fork_id: String,
+    files: Vec<DatabaseFileDef>,
+}
+
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupPayload {
+    catalog: DatabaseCatalogSnapshot,
+    table_rows: HashMap<u32, Vec<StoredRow>>,
+}
+
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+enum ParsedBackup {
+    Complete {
+        header: BackupFileHeader,
+        payload_bytes: Vec<u8>,
+    },
+    Mtf(super::mtf::MtfParseResult),
+    Incomplete,
+}
+
+fn msg_3013(cmd: &str, detail: &str) -> DbError {
+    DbError::Custom {
+        class: 16,
+        number: 3013,
+        message: format!("{} {} is terminating abnormally.", detail, cmd),
+    }
+}
+
+fn resolve_db_target(
+    exec: &ScriptExecutor<'_>,
+    target: &DbNameTarget,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<String, DbError> {
+    match target {
+        DbNameTarget::Literal(s) => Ok(s.clone()),
+        DbNameTarget::Variable(var) => {
+            let val = eval_expr(
+                &crate::ast::Expr::Identifier(var.clone()),
+                &[],
+                ctx,
+                exec.catalog,
+                exec.storage,
+                exec.clock,
+            )?;
+            if val.is_null() {
+                return Err(DbError::Execution("Database name cannot be NULL.".into()));
+            }
+            Ok(val.to_string_value())
+        }
+    }
+}
+
+fn eval_string_expr(
+    exec: &ScriptExecutor<'_>,
+    expr: &crate::ast::Expr,
+    ctx: &mut ExecutionContext<'_>,
+    label: &str,
+) -> Result<String, DbError> {
+    let val = eval_expr(expr, &[], ctx, exec.catalog, exec.storage, exec.clock)?;
+    if val.is_null() {
+        return Err(DbError::Execution(format!("{} cannot be NULL.", label)));
+    }
+    Ok(val.to_string_value())
+}
+
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+fn write_backup_file(
+    path: &str,
+    mut header: BackupFileHeader,
+    payload: &BackupPayload,
+) -> Result<(), DbError> {
+    let raw_json = serde_json::to_vec(payload)
+        .map_err(|e| DbError::Execution(format!("Failed to serialize backup payload: {}", e)))?;
+    let uncompressed_len = raw_json.len() as i64;
+    let payload_bytes = if header.compressed {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw_json)
+            .map_err(|e| DbError::Execution(format!("Failed to compress backup payload: {}", e)))?;
+        enc.finish()
+            .map_err(|e| DbError::Execution(format!("Failed to finish backup compression: {}", e)))?
+    } else {
+        raw_json
+    };
+
+    header.backup_size = uncompressed_len.max(1);
+    header.compressed_backup_size = payload_bytes.len() as i64;
+
+    let header_json = serde_json::to_vec(&header)
+        .map_err(|e| DbError::Execution(format!("Failed to serialize backup header: {}", e)))?;
+
+    let mut body = Vec::with_capacity(
+        MAGIC_HEADER.len() + 4 + header_json.len() + 8 + payload_bytes.len() + 32 + MAGIC_FOOTER.len(),
+    );
+    body.extend_from_slice(MAGIC_HEADER);
+    body.extend_from_slice(&(header_json.len() as u32).to_le_bytes());
+    body.extend_from_slice(&header_json);
+    body.extend_from_slice(&(payload_bytes.len() as u64).to_le_bytes());
+    body.extend_from_slice(&payload_bytes);
+
+    let mut hasher = Sha256::new();
+    hasher.update(&body);
+    let digest = hasher.finalize();
+
+    body.extend_from_slice(&digest);
+    body.extend_from_slice(MAGIC_FOOTER);
+
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    std::fs::write(path, &body).map_err(|e| {
+        msg_3013(
+            "BACKUP DATABASE",
+            &format!("Cannot open backup device '{}'. Operating system error: {}.", path, e),
+        )
+    })
+}
+
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+fn read_and_validate_backup(path: &str, cmd: &str) -> Result<ParsedBackup, DbError> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        msg_3013(
+            cmd,
+            &format!("Cannot open backup device '{}'. Operating system error: {}.", path, e),
+        )
+    })?;
+
+    if bytes.len() >= 4 && &bytes[..4] == super::mtf::MTF_TAPE_MAGIC {
+        let mtf = super::mtf::parse_mtf_backup(&bytes);
+        return Ok(ParsedBackup::Mtf(mtf));
+    }
+
+    if bytes.len() < MAGIC_HEADER.len() + 4 {
+        return Err(msg_3013(
+            cmd,
+            &format!("The media family on device '{}' is incorrectly formed.", path),
+        ));
+    }
+    if &bytes[..MAGIC_HEADER.len()] != MAGIC_HEADER {
+        return Err(msg_3013(
+            cmd,
+            &format!("The media family on device '{}' is incorrectly formed.", path),
+        ));
+    }
+
+    let header_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let header_start: usize = 12;
+    let header_end = header_start.saturating_add(header_len);
+    if bytes.len() < header_end {
+        return Ok(ParsedBackup::Incomplete);
+    }
+
+    let header: BackupFileHeader = match serde_json::from_slice(&bytes[header_start..header_end]) {
+        Ok(h) => h,
+        Err(_) => return Ok(ParsedBackup::Incomplete),
+    };
+
+    let payload_len_end = header_end.saturating_add(8);
+    if bytes.len() < payload_len_end {
+        return Ok(ParsedBackup::Incomplete);
+    }
+    let payload_len = u64::from_le_bytes([
+        bytes[header_end],
+        bytes[header_end + 1],
+        bytes[header_end + 2],
+        bytes[header_end + 3],
+        bytes[header_end + 4],
+        bytes[header_end + 5],
+        bytes[header_end + 6],
+        bytes[header_end + 7],
+    ]) as usize;
+
+    let payload_start = payload_len_end;
+    let payload_end = payload_start.saturating_add(payload_len);
+    let digest_end = payload_end.saturating_add(32);
+    let total_expected = digest_end.saturating_add(MAGIC_FOOTER.len());
+
+    if bytes.len() != total_expected {
+        return Ok(ParsedBackup::Incomplete);
+    }
+    if &bytes[digest_end..total_expected] != MAGIC_FOOTER {
+        return Ok(ParsedBackup::Incomplete);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes[..payload_end]);
+    let computed = hasher.finalize();
+    if computed.as_slice() != &bytes[payload_end..digest_end] {
+        return Ok(ParsedBackup::Incomplete);
+    }
+
+    Ok(ParsedBackup::Complete {
+        header,
+        payload_bytes: bytes[payload_start..payload_end].to_vec(),
+    })
+}
+
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+fn decode_payload(
+    header: &BackupFileHeader,
+    payload_bytes: &[u8],
+    cmd: &str,
+) -> Result<BackupPayload, DbError> {
+    let raw = if header.compressed {
+        let mut dec = ZlibDecoder::new(payload_bytes);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out)
+            .map_err(|e| msg_3013(cmd, &format!("Backup stream decompression failed: {}.", e)))?;
+        out
+    } else {
+        payload_bytes.to_vec()
+    };
+
+    let mut de = serde_json::Deserializer::from_slice(&raw);
+    de.disable_recursion_limit();
+    serde::Deserialize::deserialize(&mut de)
+        .map_err(|e| msg_3013(cmd, &format!("Backup payload is corrupted: {}.", e)))
+}
+
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+fn headeronly_schema() -> (Vec<String>, Vec<DataType>, Vec<bool>) {
+    let cols: Vec<(&str, DataType, bool)> = vec![
+        ("BackupName", DataType::NVarChar { max_len: 128 }, true),
+        ("BackupDescription", DataType::NVarChar { max_len: 255 }, true),
+        ("BackupType", DataType::TinyInt, true),
+        ("ExpirationDate", DataType::DateTime, true),
+        ("Compressed", DataType::TinyInt, true),
+        ("Position", DataType::SmallInt, true),
+        ("DeviceType", DataType::TinyInt, true),
+        ("UserName", DataType::NVarChar { max_len: 128 }, true),
+        ("ServerName", DataType::NVarChar { max_len: 128 }, true),
+        ("DatabaseName", DataType::NVarChar { max_len: 128 }, true),
+        ("DatabaseVersion", DataType::Int, true),
+        ("DatabaseCreationDate", DataType::DateTime, true),
+        ("BackupSize", DataType::BigInt, true),
+        ("FirstLSN", DataType::Decimal { precision: 25, scale: 0 }, true),
+        ("LastLSN", DataType::Decimal { precision: 25, scale: 0 }, true),
+        ("CheckpointLSN", DataType::Decimal { precision: 25, scale: 0 }, true),
+        ("DatabaseBackupLSN", DataType::Decimal { precision: 25, scale: 0 }, true),
+        ("BackupStartDate", DataType::DateTime, true),
+        ("BackupFinishDate", DataType::DateTime, true),
+        ("SortOrder", DataType::SmallInt, true),
+        ("CodePage", DataType::SmallInt, true),
+        ("UnicodeLocaleId", DataType::Int, true),
+        ("UnicodeComparisonStyle", DataType::Int, true),
+        ("CompatibilityLevel", DataType::TinyInt, true),
+        ("SoftwareVendorId", DataType::Int, true),
+        ("SoftwareVersionMajor", DataType::Int, true),
+        ("SoftwareVersionMinor", DataType::Int, true),
+        ("SoftwareVersionBuild", DataType::Int, true),
+        ("MachineName", DataType::NVarChar { max_len: 128 }, true),
+        ("Flags", DataType::Int, true),
+        ("BindingID", DataType::UniqueIdentifier, true),
+        ("RecoveryForkID", DataType::UniqueIdentifier, true),
+        ("Collation", DataType::NVarChar { max_len: 128 }, true),
+        ("FamilyGUID", DataType::UniqueIdentifier, true),
+        ("HasBulkLoggedData", DataType::Bit, true),
+        ("IsSnapshot", DataType::Bit, true),
+        ("IsReadOnly", DataType::Bit, true),
+        ("IsSingleUser", DataType::Bit, true),
+        ("HasBackupChecksums", DataType::Bit, true),
+        ("IsDamaged", DataType::Bit, true),
+        ("BeginsLogChain", DataType::Bit, true),
+        ("HasIncompleteMetaData", DataType::Bit, true),
+        ("IsForceOffline", DataType::Bit, true),
+        ("IsCopyOnly", DataType::Bit, true),
+        ("FirstRecoveryForkID", DataType::UniqueIdentifier, true),
+        ("ForkPointLSN", DataType::Decimal { precision: 25, scale: 0 }, true),
+        ("RecoveryModel", DataType::NVarChar { max_len: 60 }, true),
+        ("DifferentialBaseLSN", DataType::Decimal { precision: 25, scale: 0 }, true),
+        ("DifferentialBaseGUID", DataType::UniqueIdentifier, true),
+        ("BackupTypeDescription", DataType::NVarChar { max_len: 60 }, true),
+        ("BackupSetGUID", DataType::UniqueIdentifier, true),
+        ("CompressedBackupSize", DataType::BigInt, true),
+        ("Containment", DataType::TinyInt, true),
+    ];
+    let names = cols.iter().map(|(n, _, _)| (*n).to_string()).collect();
+    let types = cols.iter().map(|(_, t, _)| t.clone()).collect();
+    let nulls = cols.iter().map(|(_, _, b)| *b).collect();
+    (names, types, nulls)
+}
+
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+fn headeronly_result(parsed: ParsedBackup) -> QueryResult {
+    let (columns, column_types, column_nullabilities) = headeronly_schema();
+    let rows = match parsed {
+        ParsedBackup::Incomplete => {
+            let mut r = vec![Value::Null; columns.len()];
+            r[0] = Value::NVarChar("*** INCOMPLETE ***".to_string());
+            vec![r]
+        }
+        ParsedBackup::Mtf(mtf) if !mtf.valid => {
+            let mut r = vec![Value::Null; columns.len()];
+            r[0] = Value::NVarChar("*** INCOMPLETE ***".to_string());
+            vec![r]
+        }
+        ParsedBackup::Mtf(mtf) => {
+            let mut out = Vec::with_capacity(mtf.sets.len());
+            for set in mtf.sets {
+                let mut r = vec![Value::Null; columns.len()];
+                r[0] = set
+                    .backup_name
+                    .map(Value::NVarChar)
+                    .unwrap_or(Value::Null);
+                r[1] = set
+                    .backup_description
+                    .map(Value::NVarChar)
+                    .unwrap_or(Value::Null);
+                r[2] = Value::TinyInt(1); // Database
+                r[4] = Value::TinyInt(if set.compressed { 1 } else { 0 });
+                r[5] = Value::SmallInt(set.position);
+                r[6] = Value::TinyInt(2); // Disk
+                r[7] = Value::NVarChar(set.user_name);
+                r[8] = Value::NVarChar(set.server_name.clone());
+                r[9] = Value::NVarChar(set.database_name);
+                r[11] = Value::DateTime(set.backup_start_date);
+                r[12] = Value::BigInt(set.backup_size);
+                r[17] = Value::DateTime(set.backup_start_date);
+                r[18] = Value::DateTime(set.backup_finish_date);
+                r[25] = Value::Int(set.software_major as i32);
+                r[26] = Value::Int(set.software_minor as i32);
+                r[28] = Value::NVarChar(set.server_name);
+                r[48] = Value::NVarChar("Database".to_string());
+                r[50] = Value::BigInt(set.backup_size);
+                out.push(r);
+            }
+            out
+        }
+        ParsedBackup::Complete { header, .. } => {
+            let type_desc = match header.backup_type {
+                5 => "Database Differential",
+                _ => "Database",
+            };
+            let diff_base_lsn = if header.backup_type == 5 {
+                Value::Decimal(header.database_backup_lsn as i128, 0)
+            } else {
+                Value::Null
+            };
+            vec![vec![
+                header
+                    .backup_name
+                    .map(Value::NVarChar)
+                    .unwrap_or(Value::Null),
+                header
+                    .backup_description
+                    .map(Value::NVarChar)
+                    .unwrap_or(Value::Null),
+                Value::TinyInt(header.backup_type),
+                Value::Null, // ExpirationDate
+                Value::TinyInt(if header.compressed { 1 } else { 0 }),
+                Value::SmallInt(1), // Position
+                Value::TinyInt(2),  // DeviceType = Disk
+                Value::NVarChar(header.user_name),
+                Value::NVarChar(header.server_name),
+                Value::NVarChar(header.database_name),
+                Value::Int(957), // DatabaseVersion (SQL Server 2022)
+                Value::DateTime(header.backup_start_date),
+                Value::BigInt(header.backup_size),
+                Value::Decimal(header.first_lsn as i128, 0),
+                Value::Decimal(header.last_lsn as i128, 0),
+                Value::Decimal(header.checkpoint_lsn as i128, 0),
+                Value::Decimal(header.database_backup_lsn as i128, 0),
+                Value::DateTime(header.backup_start_date),
+                Value::DateTime(header.backup_finish_date),
+                Value::SmallInt(52),   // SortOrder
+                Value::SmallInt(0),    // CodePage
+                Value::Int(1033),      // UnicodeLocaleId
+                Value::Int(196609),    // UnicodeComparisonStyle
+                Value::TinyInt(header.compatibility_level),
+                Value::Int(4608),      // SoftwareVendorId
+                Value::Int(16),        // SoftwareVersionMajor
+                Value::Int(0),         // SoftwareVersionMinor
+                Value::Int(1000),      // SoftwareVersionBuild
+                Value::NVarChar(header.machine_name),
+                Value::Int(if header.has_backup_checksums { 512 } else { 0 }),
+                Value::UniqueIdentifier(
+                    uuid::Uuid::parse_str(&header.binding_id).unwrap_or_else(|_| uuid::Uuid::nil()),
+                ),
+                Value::UniqueIdentifier(
+                    uuid::Uuid::parse_str(&header.recovery_fork_id)
+                        .unwrap_or_else(|_| uuid::Uuid::nil()),
+                ),
+                Value::NVarChar(header.collation),
+                Value::UniqueIdentifier(
+                    uuid::Uuid::parse_str(&header.family_guid).unwrap_or_else(|_| uuid::Uuid::nil()),
+                ),
+                Value::Bit(false), // HasBulkLoggedData
+                Value::Bit(false), // IsSnapshot
+                Value::Bit(false), // IsReadOnly
+                Value::Bit(false), // IsSingleUser
+                Value::Bit(header.has_backup_checksums),
+                Value::Bit(false), // IsDamaged
+                Value::Bit(false), // BeginsLogChain
+                Value::Bit(false), // HasIncompleteMetaData
+                Value::Bit(false), // IsForceOffline
+                Value::Bit(header.is_copy_only),
+                Value::UniqueIdentifier(
+                    uuid::Uuid::parse_str(&header.recovery_fork_id)
+                        .unwrap_or_else(|_| uuid::Uuid::nil()),
+                ),
+                Value::Null, // ForkPointLSN
+                Value::NVarChar(header.recovery_model),
+                diff_base_lsn,
+                Value::Null, // DifferentialBaseGUID
+                Value::NVarChar(type_desc.to_string()),
+                Value::UniqueIdentifier(
+                    uuid::Uuid::parse_str(&header.backup_set_guid)
+                        .unwrap_or_else(|_| uuid::Uuid::nil()),
+                ),
+                Value::BigInt(header.compressed_backup_size),
+                Value::TinyInt(0), // Containment
+            ]]
+        }
+    };
+    QueryResult {
+        columns,
+        column_types,
+        column_nullabilities,
+        rows,
+        return_status: None,
+        is_procedure: false,
+    }
+}
+
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+fn filelistonly_result_from_files(
+    files: &[DatabaseFileDef],
+    backup_type: u8,
+    database_backup_lsn: u64,
+    backup_size: i64,
+) -> QueryResult {
+    let cols: Vec<(&str, DataType, bool)> = vec![
+        ("LogicalName", DataType::NVarChar { max_len: 128 }, false),
+        ("PhysicalName", DataType::NVarChar { max_len: 260 }, false),
+        ("Type", DataType::Char { len: 1 }, false),
+        ("FileGroupName", DataType::NVarChar { max_len: 128 }, true),
+        ("Size", DataType::BigInt, false),
+        ("MaxSize", DataType::BigInt, false),
+        ("FileId", DataType::BigInt, false),
+        ("CreateLSN", DataType::Decimal { precision: 25, scale: 0 }, false),
+        ("DropLSN", DataType::Decimal { precision: 25, scale: 0 }, true),
+        ("UniqueId", DataType::UniqueIdentifier, false),
+        ("ReadOnlyLSN", DataType::Decimal { precision: 25, scale: 0 }, true),
+        ("ReadWriteLSN", DataType::Decimal { precision: 25, scale: 0 }, true),
+        ("BackupSizeInBytes", DataType::BigInt, false),
+        ("SourceBlockSize", DataType::Int, false),
+        ("FileGroupId", DataType::Int, false),
+        ("LogGroupGUID", DataType::UniqueIdentifier, true),
+        ("DifferentialBaseLSN", DataType::Decimal { precision: 25, scale: 0 }, true),
+        ("DifferentialBaseGUID", DataType::UniqueIdentifier, true),
+        ("IsReadOnly", DataType::Bit, false),
+        ("IsPresent", DataType::Bit, false),
+        ("TDEThumbprint", DataType::VarBinary { max_len: 32 }, true),
+        ("SnapshotUrl", DataType::NVarChar { max_len: 360 }, true),
+    ];
+    let columns = cols.iter().map(|(n, _, _)| (*n).to_string()).collect();
+    let column_types = cols.iter().map(|(_, t, _)| t.clone()).collect();
+    let column_nullabilities = cols.iter().map(|(_, _, b)| *b).collect();
+
+    let rows = files
+        .iter()
+        .map(|f| {
+            let fg_id = if f.file_type.eq_ignore_ascii_case("D") {
+                1
+            } else {
+                0
+            };
+            let diff_lsn = if backup_type == 5 {
+                Value::Decimal(database_backup_lsn as i128, 0)
+            } else {
+                Value::Null
+            };
+            vec![
+                Value::NVarChar(f.logical_name.clone()),
+                Value::NVarChar(f.physical_name.clone()),
+                Value::Char(f.file_type.clone()),
+                f.filegroup_name
+                    .clone()
+                    .map(Value::NVarChar)
+                    .unwrap_or(Value::Null),
+                Value::BigInt(f.size_bytes),
+                Value::BigInt(f.max_size_bytes),
+                Value::BigInt(f.file_id as i64),
+                Value::Decimal(0, 0),
+                Value::Null,
+                Value::UniqueIdentifier(uuid::Uuid::new_v4()),
+                Value::Null,
+                Value::Null,
+                Value::BigInt(backup_size),
+                Value::Int(512),
+                Value::Int(fg_id),
+                Value::Null,
+                diff_lsn,
+                Value::Null,
+                Value::Bit(false),
+                Value::Bit(true),
+                Value::Null,
+                Value::Null,
+            ]
+        })
+        .collect();
+
+    QueryResult {
+        columns,
+        column_types,
+        column_nullabilities,
+        rows,
+        return_status: None,
+        is_procedure: false,
+    }
+}
+
+impl<'a> ScriptExecutor<'a> {
+    pub(crate) fn execute_backup_database(
+        &mut self,
+        stmt: BackupDatabaseStmt,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Option<QueryResult>, DbError> {
+        #[cfg(not(all(feature = "checkpoint", not(target_arch = "wasm32"))))]
+        {
+            let _ = (stmt, ctx);
+            return Err(DbError::Execution(
+                "BACKUP DATABASE is not supported on this build target.".into(),
+            ));
+        }
+
+        #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+        {
+            let db_name = resolve_db_target(self, &stmt.database, ctx)?;
+            let disk_path = eval_string_expr(self, &stmt.disk_path, ctx, "BACKUP DISK path")?;
+            let backup_name = match &stmt.name {
+                Some(e) => Some(eval_string_expr(self, e, ctx, "BACKUP NAME")?),
+                None => Some(format!("{}-{} Database Backup", db_name, if stmt.differential { "Diff" } else { "Full" })),
+            };
+            let backup_description = match &stmt.description {
+                Some(e) => Some(eval_string_expr(self, e, ctx, "BACKUP DESCRIPTION")?),
+                None => None,
+            };
+
+            if database_id_for_name_in(self.catalog, &db_name).is_none() {
+                return Err(msg_3013(
+                    "BACKUP DATABASE",
+                    &format!("Database '{}' does not exist.", db_name),
+                ));
+            }
+            let opts = self.catalog.get_database_options(&db_name);
+            if opts.state == 1 {
+                return Err(msg_3013(
+                    "BACKUP DATABASE",
+                    &format!("Database '{}' cannot be backed up because it is in RESTORING state.", db_name),
+                ));
+            }
+
+            let start_dt = self.clock.now_datetime_literal();
+            let snapshot = self.catalog.extract_database_snapshot(&db_name)?;
+            let mut table_rows: HashMap<u32, Vec<StoredRow>> = HashMap::new();
+            for tbl in &snapshot.tables {
+                let rows: Vec<StoredRow> = self
+                    .storage
+                    .scan_rows(tbl.id)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                table_rows.insert(tbl.id, rows);
+            }
+
+            let (first_lsn, last_lsn, checkpoint_lsn, database_backup_lsn) =
+                self.catalog
+                    .record_database_backup(&db_name, stmt.differential, stmt.copy_only)?;
+
+            let files = self.catalog.get_database_files(&db_name);
+            let finish_dt = self.clock.now_datetime_literal();
+            let header = BackupFileHeader {
+                backup_name,
+                backup_description,
+                backup_type: if stmt.differential { 5 } else { 1 },
+                compressed: stmt.compression,
+                has_backup_checksums: stmt.checksum,
+                is_copy_only: stmt.copy_only,
+                database_name: db_name,
+                server_name: "localhost".to_string(),
+                machine_name: "localhost".to_string(),
+                user_name: ctx
+                    .metadata
+                    .user
+                    .clone()
+                    .unwrap_or_else(|| "sa".to_string()),
+                collation: "SQL_Latin1_General_CP1_CI_AS".to_string(),
+                recovery_model: opts.recovery_model,
+                compatibility_level: opts.compatibility_level,
+                backup_start_date: start_dt,
+                backup_finish_date: finish_dt,
+                first_lsn,
+                last_lsn,
+                checkpoint_lsn,
+                database_backup_lsn,
+                backup_size: 0,
+                compressed_backup_size: 0,
+                backup_set_guid: uuid::Uuid::new_v4().to_string(),
+                family_guid: uuid::Uuid::new_v4().to_string(),
+                binding_id: uuid::Uuid::new_v4().to_string(),
+                recovery_fork_id: uuid::Uuid::new_v4().to_string(),
+                files,
+            };
+
+            let payload = BackupPayload {
+                catalog: snapshot,
+                table_rows,
+            };
+            write_backup_file(&disk_path, header, &payload)?;
+            ctx.set_last_rowcount(0);
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn execute_restore_inspect(
+        &mut self,
+        stmt: RestoreInspectStmt,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Option<QueryResult>, DbError> {
+        #[cfg(not(all(feature = "checkpoint", not(target_arch = "wasm32"))))]
+        {
+            let _ = (stmt, ctx);
+            return Err(DbError::Execution(
+                "RESTORE inspection commands are not supported on this build target.".into(),
+            ));
+        }
+
+        #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+        {
+            let disk_path = eval_string_expr(self, &stmt.disk_path, ctx, "RESTORE DISK path")?;
+            let cmd = match stmt.kind {
+                RestoreInspectKind::HeaderOnly => "RESTORE HEADERONLY",
+                RestoreInspectKind::FilelistOnly => "RESTORE FILELISTONLY",
+                RestoreInspectKind::VerifyOnly => "RESTORE VERIFYONLY",
+            };
+
+            let parsed = read_and_validate_backup(&disk_path, cmd)?;
+            match stmt.kind {
+                RestoreInspectKind::HeaderOnly => {
+                    let res = headeronly_result(parsed);
+                    ctx.set_last_rowcount(res.rows.len());
+                    Ok(Some(res))
+                }
+                RestoreInspectKind::FilelistOnly => match parsed {
+                    ParsedBackup::Complete { header, .. } => {
+                        let res = filelistonly_result_from_files(
+                            &header.files,
+                            header.backup_type,
+                            header.database_backup_lsn,
+                            header.backup_size,
+                        );
+                        ctx.set_last_rowcount(res.rows.len());
+                        Ok(Some(res))
+                    }
+                    ParsedBackup::Mtf(mtf) => {
+                        if !mtf.valid {
+                            return Err(msg_3013(
+                                cmd,
+                                &mtf.error_detail.unwrap_or_else(|| {
+                                    format!("The backup file '{}' is truncated or corrupt.", disk_path)
+                                }),
+                            ));
+                        }
+                        let (files, bsize) = mtf
+                            .sets
+                            .first()
+                            .map(|s| (s.files.as_slice(), s.backup_size))
+                            .unwrap_or((&[], 0));
+                        let res = filelistonly_result_from_files(files, 1, 0, bsize);
+                        ctx.set_last_rowcount(res.rows.len());
+                        Ok(Some(res))
+                    }
+                    ParsedBackup::Incomplete => Err(msg_3013(
+                        cmd,
+                        &format!("The backup file '{}' is truncated or corrupt.", disk_path),
+                    )),
+                },
+                RestoreInspectKind::VerifyOnly => match parsed {
+                    ParsedBackup::Complete {
+                        header,
+                        payload_bytes,
+                    } => {
+                        // Fully decompress & deserialize to verify stream integrity
+                        let _ = decode_payload(&header, &payload_bytes, cmd)?;
+                        ctx.set_last_rowcount(0);
+                        Ok(None)
+                    }
+                    ParsedBackup::Mtf(mtf) => {
+                        if !mtf.valid {
+                            return Err(msg_3013(
+                                cmd,
+                                &mtf.error_detail.unwrap_or_else(|| {
+                                    format!("MTF backup verification failed for '{}'.", disk_path)
+                                }),
+                            ));
+                        }
+                        ctx.set_last_rowcount(0);
+                        Ok(None)
+                    }
+                    ParsedBackup::Incomplete => Err(msg_3013(
+                        cmd,
+                        &format!("Backup verification failed for '{}': checksum or stream error.", disk_path),
+                    )),
+                },
+            }
+        }
+    }
+
+    pub(crate) fn execute_restore_database(
+        &mut self,
+        stmt: RestoreDatabaseStmt,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Option<QueryResult>, DbError> {
+        #[cfg(not(all(feature = "checkpoint", not(target_arch = "wasm32"))))]
+        {
+            let _ = (stmt, ctx);
+            return Err(DbError::Execution(
+                "RESTORE DATABASE is not supported on this build target.".into(),
+            ));
+        }
+
+        #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+        {
+            let target_db = resolve_db_target(self, &stmt.database, ctx)?;
+            let Some(ref disk_expr) = stmt.disk_path else {
+                // `RESTORE DATABASE <db> WITH RECOVERY` — finalize a RESTORING database
+                if database_id_for_name_in(self.catalog, &target_db).is_none() {
+                    return Err(msg_3013(
+                        "RESTORE DATABASE",
+                        &format!("Database '{}' does not exist.", target_db),
+                    ));
+                }
+                let opts = self.catalog.get_database_options(&target_db);
+                if opts.state != 1 {
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 3117,
+                        message: format!(
+                            "The database '{}' is not in RESTORING state.",
+                            target_db
+                        ),
+                    });
+                }
+                if stmt.recovery {
+                    self.catalog
+                        .set_database_restore_state(&target_db, false, None, None)?;
+                }
+                return Ok(None);
+            };
+            let disk_path = eval_string_expr(self, disk_expr, ctx, "RESTORE DISK path")?;
+
+            let mut move_map: Vec<(String, String)> = Vec::with_capacity(stmt.moves.len());
+            for mv in &stmt.moves {
+                let logical = eval_string_expr(self, &mv.logical_name, ctx, "MOVE logical name")?;
+                let physical = eval_string_expr(self, &mv.physical_name, ctx, "MOVE physical name")?;
+                move_map.push((logical, physical));
+            }
+
+            let parsed = read_and_validate_backup(&disk_path, "RESTORE DATABASE")?;
+            let (header, payload) = match parsed {
+                ParsedBackup::Complete {
+                    header,
+                    payload_bytes,
+                } => {
+                    let payload = decode_payload(&header, &payload_bytes, "RESTORE DATABASE")?;
+                    (header, payload)
+                }
+                ParsedBackup::Mtf(mtf) => {
+                    if !mtf.valid {
+                        return Err(msg_3013(
+                            "RESTORE DATABASE",
+                            &mtf.error_detail.unwrap_or_else(|| {
+                                format!("MTF backup '{}' is truncated or corrupt.", disk_path)
+                            }),
+                        ));
+                    }
+                    let set = mtf.sets.into_iter().next().ok_or_else(|| {
+                        msg_3013("RESTORE DATABASE", "MTF backup contains no backup sets.")
+                    })?;
+                    let (catalog, table_rows) =
+                        super::mdf::extract_database_from_mdf_streams(&set.mqda_streams).map_err(
+                            |e| {
+                                msg_3013(
+                                    "RESTORE DATABASE",
+                                    &format!(
+                                        "Failed to extract MDF pages from Microsoft SQL Server MTF backup '{}' (database '{}', MQDA {} bytes): {}",
+                                        disk_path, set.database_name, set.mqda_length, e
+                                    ),
+                                )
+                            },
+                        )?;
+                    let synthetic_header = BackupFileHeader {
+                        backup_name: set.backup_name,
+                        backup_description: set.backup_description,
+                        backup_type: 1,
+                        compressed: set.compressed,
+                        has_backup_checksums: false,
+                        is_copy_only: false,
+                        database_name: set.database_name,
+                        server_name: set.server_name.clone(),
+                        machine_name: set.server_name,
+                        user_name: set.user_name,
+                        collation: "SQL_Latin1_General_CP1_CI_AS".to_string(),
+                        recovery_model: "FULL".to_string(),
+                        compatibility_level: 160,
+                        backup_start_date: set.backup_start_date,
+                        backup_finish_date: set.backup_finish_date,
+                        first_lsn: 1,
+                        last_lsn: 1,
+                        checkpoint_lsn: 1,
+                        database_backup_lsn: 0,
+                        backup_size: set.backup_size,
+                        compressed_backup_size: set.backup_size,
+                        backup_set_guid: uuid::Uuid::new_v4().to_string(),
+                        family_guid: uuid::Uuid::new_v4().to_string(),
+                        binding_id: uuid::Uuid::new_v4().to_string(),
+                        recovery_fork_id: uuid::Uuid::new_v4().to_string(),
+                        files: set.files,
+                    };
+                    (
+                        synthetic_header,
+                        BackupPayload {
+                            catalog,
+                            table_rows,
+                        },
+                    )
+                }
+                ParsedBackup::Incomplete => {
+                    return Err(msg_3013(
+                        "RESTORE DATABASE",
+                        &format!("The backup file '{}' is truncated or corrupt.", disk_path),
+                    ));
+                }
+            };
+
+            let target_exists = database_id_for_name_in(self.catalog, &target_db).is_some();
+            if header.backup_type == 5 {
+                // Differential restore: target DB must exist and be in RESTORING state with matching CheckpointLSN
+                if !target_exists {
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 3117,
+                        message: format!(
+                            "The differential backup cannot be restored because database '{}' does not exist or is not in RESTORING state.",
+                            target_db
+                        ),
+                    });
+                }
+                let opts = self.catalog.get_database_options(&target_db);
+                if opts.state != 1 {
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 3117,
+                        message: "The log or differential backup cannot be restored because no files are ready to rollforward.".to_string(),
+                    });
+                }
+                if opts.restoring_checkpoint_lsn != Some(header.database_backup_lsn) {
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 3136,
+                        message: "This differential backup cannot be restored because the database has not been restored to the correct earlier state.".to_string(),
+                    });
+                }
+            }
+
+            // Apply catalog snapshot
+            let restore_map = self.catalog.restore_database_snapshot(
+                &target_db,
+                payload.catalog,
+                stmt.replace || header.backup_type == 5,
+            )?;
+
+            for tid in restore_map.dropped_table_ids {
+                let _ = self.storage.remove_table(tid);
+            }
+
+            for (old_tid, new_tid) in &restore_map.table_pairs {
+                let rows = payload
+                    .table_rows
+                    .get(old_tid)
+                    .cloned()
+                    .unwrap_or_default();
+                self.storage.ensure_table(*new_tid)?;
+                self.storage.replace_table(*new_tid, rows)?;
+            }
+
+            // Rebuild indexes on restored tables if storage supports indexes
+            let restored_tids: std::collections::HashSet<u32> =
+                restore_map.table_pairs.iter().map(|(_, new_id)| *new_id).collect();
+            let restored_indexes: Vec<_> = self
+                .catalog
+                .get_indexes()
+                .iter()
+                .filter(|i| restored_tids.contains(&i.table_id))
+                .map(|i| i.as_ref().clone())
+                .collect();
+            for idx in restored_indexes {
+                let tbl_opt = self
+                    .catalog
+                    .get_tables()
+                    .iter()
+                    .find(|t| t.id == idx.table_id)
+                    .map(|t| t.as_ref().clone());
+                if let Some(tbl) = tbl_opt {
+                    let rows: Vec<_> = self
+                        .storage
+                        .scan_rows(tbl.id)?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if let Some(idx_stor) = self.storage.as_index_storage_mut() {
+                        let col_positions: Vec<u32> = idx
+                            .column_ids
+                            .iter()
+                            .filter_map(|&cid| {
+                                tbl.columns
+                                    .iter()
+                                    .position(|c| c.id == cid)
+                                    .map(|p| p as u32)
+                            })
+                            .collect();
+                        if !col_positions.is_empty() {
+                            idx_stor.register_index(
+                                tbl.id,
+                                idx.id,
+                                col_positions,
+                                idx.is_unique,
+                                idx.is_clustered,
+                            );
+                            if let Some(bi) = idx_stor.get_index_mut(tbl.id, idx.id) {
+                                let row_refs: Vec<(usize, &[crate::types::Value])> = rows
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, r)| !r.deleted)
+                                    .map(|(i, r)| (i, r.values.as_slice()))
+                                    .collect();
+                                let _ = bi.rebuild_from_rows(&row_refs);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Compute file list with MOVE overrides
+            let mut restored_files = header.files.clone();
+            for (logical, physical) in &move_map {
+                if let Some(f) = restored_files
+                    .iter_mut()
+                    .find(|f| f.logical_name.eq_ignore_ascii_case(logical))
+                {
+                    f.physical_name = physical.clone();
+                }
+            }
+
+            let restoring = !stmt.recovery;
+            let next_checkpoint_lsn = if restoring {
+                if header.backup_type == 1 {
+                    Some(header.checkpoint_lsn)
+                } else {
+                    // Keep the full base checkpoint LSN if another diff is applied
+                    Some(header.database_backup_lsn)
+                }
+            } else {
+                None
+            };
+
+            self.catalog.set_database_restore_state(
+                &target_db,
+                restoring,
+                next_checkpoint_lsn,
+                Some(restored_files),
+            )?;
+
+            ctx.set_last_rowcount(0);
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn execute_dbcc_shrinkfile(
+        &mut self,
+        stmt: DbccShrinkFileStmt,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Option<QueryResult>, DbError> {
+        let file_val = eval_expr(&stmt.file, &[], ctx, self.catalog, self.storage, self.clock)?;
+        let _target_val = match &stmt.target_size {
+            Some(e) => Some(eval_expr(e, &[], ctx, self.catalog, self.storage, self.clock)?),
+            None => None,
+        };
+
+        let db_name = current_database_name(ctx).to_string();
+        let db_id = current_database_id_in(self.catalog, ctx);
+        let files = self.catalog.get_database_files(&db_name);
+
+        let file_id = match &file_val {
+            Value::Int(i) => *i,
+            Value::BigInt(i) => *i as i32,
+            Value::SmallInt(i) => *i as i32,
+            Value::TinyInt(i) => *i as i32,
+            _ => {
+                let fname = file_val.to_string_value();
+                files
+                    .iter()
+                    .find(|f| f.logical_name.eq_ignore_ascii_case(&fname))
+                    .map(|f| f.file_id)
+                    .unwrap_or(1)
+            }
+        };
+
+        if stmt.no_infomsgs {
+            ctx.set_last_rowcount(0);
+            return Ok(None);
+        }
+
+        let res = QueryResult {
+            columns: vec![
+                "DbId".to_string(),
+                "FileId".to_string(),
+                "CurrentSize".to_string(),
+                "MinimumSize".to_string(),
+                "UsedPages".to_string(),
+                "EstimatedPages".to_string(),
+            ],
+            column_types: vec![
+                DataType::Int,
+                DataType::Int,
+                DataType::Int,
+                DataType::Int,
+                DataType::Int,
+                DataType::Int,
+            ],
+            column_nullabilities: vec![false; 6],
+            rows: vec![vec![
+                Value::Int(db_id),
+                Value::Int(file_id),
+                Value::Int(1024),
+                Value::Int(1024),
+                Value::Int(128),
+                Value::Int(128),
+            ]],
+            return_status: None,
+            is_procedure: false,
+        };
+        ctx.set_last_rowcount(1);
+        Ok(Some(res))
+    }
+}

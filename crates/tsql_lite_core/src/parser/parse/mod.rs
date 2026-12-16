@@ -895,6 +895,14 @@ fn parse_statement_inner(parser: &mut Parser) -> ParseResult<Statement> {
                 }
                 Ok(Statement::Session(SessionStatement::Checkpoint))
             }
+            Keyword::Backup => {
+                let _ = parser.next();
+                statements::backup::parse_backup_database(parser)
+            }
+            Keyword::Restore => {
+                let _ = parser.next();
+                statements::backup::parse_restore_stmt(parser)
+            }
             _ => parser.backtrack(Expected::Description("statement keyword")),
         },
         Some(Token::Identifier(id)) if id.eq_ignore_ascii_case("REVERT") => {
@@ -959,6 +967,9 @@ fn parse_statement_inner(parser: &mut Parser) -> ParseResult<Statement> {
                 Some(Token::Keyword(k)) => k.as_sql().to_string(),
                 _ => return parser.backtrack(Expected::Description("DBCC command")),
             };
+            if cmd.eq_ignore_ascii_case("SHRINKFILE") {
+                return statements::backup::parse_dbcc_shrinkfile(parser);
+            }
             if !cmd.eq_ignore_ascii_case("CHECKIDENT") {
                 return parser.backtrack(Expected::Description("supported DBCC command"));
             }

@@ -97,6 +97,10 @@ pub enum ProceduralStatement {
     Throw(Box<ThrowStmt>),
     TryCatch(Box<TryCatchStmt>),
     DbccCheckIdent(Box<DbccCheckIdentStmt>),
+    DbccShrinkFile(Box<DbccShrinkFileStmt>),
+    BackupDatabase(Box<BackupDatabaseStmt>),
+    RestoreDatabase(Box<RestoreDatabaseStmt>),
+    RestoreInspect(Box<RestoreInspectStmt>),
     WaitFor(Box<WaitForStmt>),
 }
 

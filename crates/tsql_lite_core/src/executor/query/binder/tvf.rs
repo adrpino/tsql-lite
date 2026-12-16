@@ -45,6 +45,10 @@ pub(super) fn bind_builtin_tvf(
         return bind_fn_my_permissions(tref);
     }
 
+    if upper.starts_with("DM_OS_VOLUME_STATS(") {
+        return bind_dm_os_volume_stats(catalog, storage, clock, tref, ctx, name);
+    }
+
     if upper.starts_with("GENERATE_SERIES(") {
         return bind_generate_series(catalog, storage, clock, tref, ctx, name);
     }
@@ -1078,6 +1082,144 @@ fn make_permission_column_def(id: u32, name: &str) -> ColumnDef {
         ansi_padding_on: true,
         is_rowversion: false,
     }
+}
+
+fn make_tvf_col(id: u32, name: &str, data_type: crate::types::DataType, nullable: bool) -> ColumnDef {
+    ColumnDef {
+        id,
+        name: name.to_string(),
+        data_type,
+        nullable,
+        primary_key: false,
+        unique: false,
+        identity: None,
+        default: None,
+        default_constraint_name: None,
+        check: None,
+        check_constraint_name: None,
+        computed_expr: None,
+        collation: None,
+        is_clustered: false,
+        ansi_padding_on: true,
+        is_rowversion: false,
+    }
+}
+
+fn bind_dm_os_volume_stats(
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+    tref: &TableRef,
+    ctx: &mut ExecutionContext,
+    raw_name: &str,
+) -> Result<Option<BoundTable>, DbError> {
+    let open_idx = raw_name.find('(').ok_or_else(|| {
+        DbError::Parse("sys.dm_os_volume_stats requires (database_id, file_id)".into())
+    })?;
+    let inner = raw_name[open_idx + 1..]
+        .strip_suffix(')')
+        .ok_or_else(|| {
+            DbError::Parse("sys.dm_os_volume_stats requires (database_id, file_id)".into())
+        })?;
+
+    let parts = crate::parser::utils::split_csv_top_level(inner);
+    if parts.len() != 2 {
+        return Err(DbError::Parse(
+            "sys.dm_os_volume_stats requires exactly 2 arguments (database_id, file_id)".into(),
+        ));
+    }
+
+    let db_id_expr = parse_expr_subquery_aware(&parts[0])?;
+    let file_id_expr = parse_expr_subquery_aware(&parts[1])?;
+    let db_id_val = eval_expr(&db_id_expr, &[], ctx, catalog, storage, clock)?;
+    let file_id_val = eval_expr(&file_id_expr, &[], ctx, catalog, storage, clock)?;
+
+    let columns = vec![
+        make_tvf_col(1, "volume_mount_point", crate::types::DataType::NVarChar { max_len: 512 }, false),
+        make_tvf_col(2, "volume_id", crate::types::DataType::NVarChar { max_len: 512 }, false),
+        make_tvf_col(3, "logical_volume_name", crate::types::DataType::NVarChar { max_len: 512 }, true),
+        make_tvf_col(4, "file_system_type", crate::types::DataType::NVarChar { max_len: 512 }, false),
+        make_tvf_col(5, "total_bytes", crate::types::DataType::BigInt, false),
+        make_tvf_col(6, "available_bytes", crate::types::DataType::BigInt, false),
+        make_tvf_col(7, "supports_compression", crate::types::DataType::TinyInt, false),
+        make_tvf_col(8, "supports_alternate_streams", crate::types::DataType::TinyInt, false),
+        make_tvf_col(9, "supports_sparse_files", crate::types::DataType::TinyInt, false),
+        make_tvf_col(10, "is_read_only", crate::types::DataType::TinyInt, false),
+        make_tvf_col(11, "is_compressed", crate::types::DataType::TinyInt, false),
+        make_tvf_col(12, "incompatibilities", crate::types::DataType::Int, true),
+    ];
+
+    let mut rows = Vec::new();
+    let db_id_opt = match db_id_val {
+        Value::Int(v) => Some(v as i64),
+        Value::BigInt(v) => Some(v),
+        Value::SmallInt(v) => Some(v as i64),
+        Value::TinyInt(v) => Some(v as i64),
+        _ => None,
+    };
+    let file_id_opt = match file_id_val {
+        Value::Int(v) => Some(v as i64),
+        Value::BigInt(v) => Some(v),
+        Value::SmallInt(v) => Some(v as i64),
+        Value::TinyInt(v) => Some(v as i64),
+        _ => None,
+    };
+    if let (Some(db_id), Some(file_id)) = (db_id_opt, file_id_opt) {
+        if let Some(db_name) =
+            crate::executor::database_catalog::database_name_for_id_in(catalog, db_id as i32)
+        {
+            let files = catalog.get_database_files(&db_name);
+            if let Some(file_def) = files.iter().find(|f| f.file_id == file_id as i32) {
+                let mount_point = if file_def.physical_name.len() >= 3
+                    && file_def.physical_name.as_bytes()[1] == b':'
+                {
+                    format!("{}\\", &file_def.physical_name[..2])
+                } else {
+                    "/".to_string()
+                };
+                let total_bytes: i64 = 100 * 1024 * 1024 * 1024; // 100 GiB
+                let available_bytes: i64 = 50 * 1024 * 1024 * 1024; // 50 GiB
+                rows.push(StoredRow {
+                    values: vec![
+                        Value::NVarChar(mount_point),
+                        Value::NVarChar("\\\\?\\Volume{00000000-0000-0000-0000-000000000001}\\".to_string()),
+                        Value::NVarChar("tsql_lite".to_string()),
+                        Value::NVarChar("APFS".to_string()),
+                        Value::BigInt(total_bytes),
+                        Value::BigInt(available_bytes),
+                        Value::TinyInt(1),
+                        Value::TinyInt(0),
+                        Value::TinyInt(1),
+                        Value::TinyInt(0),
+                        Value::TinyInt(0),
+                        Value::Int(0),
+                    ],
+                    deleted: false,
+                });
+            }
+        }
+    }
+
+    let alias = tref
+        .alias
+        .clone()
+        .unwrap_or_else(|| "dm_os_volume_stats".to_string());
+    let table_def = TableDef {
+        id: 0,
+        schema_id: 0,
+        schema_name: "sys".to_string(),
+        name: alias.clone(),
+        columns,
+        foreign_keys: Vec::new(),
+        check_constraints: Vec::new(),
+        unique_constraints: Vec::new(),
+    };
+
+    Ok(Some(BoundTable {
+        table: std::sync::Arc::new(table_def),
+        alias: std::sync::Arc::from(alias.as_str()),
+        virtual_rows: Some(rows),
+    }))
 }
 
 fn bind_fn_my_permissions(tref: &TableRef) -> Result<Option<BoundTable>, DbError> {

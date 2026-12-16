@@ -67,6 +67,16 @@ where
                         .unwrap_or_else(|| database.clone());
                 let db_opts = catalog.get_database_options(&canonical_name);
                 drop(storage_guard);
+                if db_opts.state == 1 {
+                    return Some(Err(DbError::Custom {
+                        class: 14,
+                        number: 927,
+                        message: format!(
+                            "Database '{}' cannot be opened. It is in the middle of a restore.",
+                            canonical_name
+                        ),
+                    }));
+                }
                 if db_opts.user_access == 1
                     && has_other_session_in_database(state, session_id, &canonical_name)
                 {

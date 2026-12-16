@@ -70,6 +70,19 @@ pub struct FilegroupDef {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "checkpoint", derive(Serialize, Deserialize))]
+pub struct DatabaseFileDef {
+    pub file_id: i32,
+    pub logical_name: String,
+    pub physical_name: String,
+    /// `"D"` (ROWS) or `"L"` (LOG)
+    pub file_type: String,
+    pub size_bytes: i64,
+    pub max_size_bytes: i64,
+    pub filegroup_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "checkpoint", derive(Serialize, Deserialize))]
 pub struct UserDatabaseDef {
     pub id: i32,
     pub name: String,
@@ -85,6 +98,17 @@ pub struct UserDatabaseDef {
     pub allow_snapshot_isolation: bool,
     #[cfg_attr(feature = "checkpoint", serde(default))]
     pub source_database_id: Option<i32>,
+    /// 0 = ONLINE, 1 = RESTORING
+    #[cfg_attr(feature = "checkpoint", serde(default))]
+    pub state: u8,
+    #[cfg_attr(feature = "checkpoint", serde(default))]
+    pub last_lsn: u64,
+    #[cfg_attr(feature = "checkpoint", serde(default))]
+    pub last_full_checkpoint_lsn: Option<u64>,
+    #[cfg_attr(feature = "checkpoint", serde(default))]
+    pub restoring_checkpoint_lsn: Option<u64>,
+    #[cfg_attr(feature = "checkpoint", serde(default))]
+    pub files: Vec<DatabaseFileDef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +120,12 @@ pub struct DatabaseRuntimeOptions {
     pub source_database_id: Option<i32>,
     pub recovery_model: String,
     pub compatibility_level: u8,
+    /// 0 = ONLINE, 1 = RESTORING
+    pub state: u8,
+    pub last_lsn: u64,
+    pub last_full_checkpoint_lsn: Option<u64>,
+    pub restoring_checkpoint_lsn: Option<u64>,
+    pub files: Vec<DatabaseFileDef>,
 }
 
 impl Default for DatabaseRuntimeOptions {
@@ -108,8 +138,40 @@ impl Default for DatabaseRuntimeOptions {
             source_database_id: None,
             recovery_model: "FULL".to_string(),
             compatibility_level: 160,
+            state: 0,
+            last_lsn: 0,
+            last_full_checkpoint_lsn: None,
+            restoring_checkpoint_lsn: None,
+            files: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "checkpoint", derive(Serialize, Deserialize))]
+pub struct DatabaseCatalogSnapshot {
+    pub source_database: String,
+    pub source_is_user_db: bool,
+    pub compatibility_level: u8,
+    pub recovery_model: String,
+    pub read_committed_snapshot: bool,
+    pub allow_snapshot_isolation: bool,
+    pub schemas: Vec<String>,
+    pub tables: Vec<TableDef>,
+    pub indexes: Vec<IndexDef>,
+    pub views: Vec<ViewDef>,
+    pub routines: Vec<RoutineDef>,
+    pub triggers: Vec<TriggerDef>,
+    pub sequences: Vec<SequenceDef>,
+    pub synonyms: Vec<SynonymDef>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DatabaseRestoreMap {
+    /// `(snapshot_table_id, new_catalog_table_id)` pairs for loading rows into Storage.
+    pub table_pairs: Vec<(u32, u32)>,
+    /// Old table IDs removed from the target database that must be deleted from Storage.
+    pub dropped_table_ids: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

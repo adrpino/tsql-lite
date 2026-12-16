@@ -329,6 +329,96 @@ pub fn lower_procedural(
                 },
             )),
         )),
+        ast::ProceduralStatement::DbccShrinkFile {
+            file,
+            target_size,
+            no_infomsgs,
+        } => Ok(executor_ast::Statement::Procedural(
+            executor_ast::statements::ProceduralStatement::DbccShrinkFile(Box::new(
+                executor_ast::statements::procedural::DbccShrinkFileStmt {
+                    file: lower_expr(file)?,
+                    target_size: target_size.map(lower_expr).transpose()?,
+                    no_infomsgs,
+                },
+            )),
+        )),
+        ast::ProceduralStatement::BackupDatabase {
+            database,
+            database_is_var,
+            disk_path,
+            differential,
+            compression,
+            checksum,
+            init,
+            format,
+            copy_only,
+            name,
+            description,
+        } => Ok(executor_ast::Statement::Procedural(
+            executor_ast::statements::ProceduralStatement::BackupDatabase(Box::new(
+                executor_ast::statements::procedural::BackupDatabaseStmt {
+                    database: if database_is_var {
+                        executor_ast::statements::procedural::DbNameTarget::Variable(database)
+                    } else {
+                        executor_ast::statements::procedural::DbNameTarget::Literal(database)
+                    },
+                    disk_path: lower_expr(disk_path)?,
+                    differential,
+                    compression,
+                    checksum,
+                    init,
+                    format,
+                    copy_only,
+                    name: name.map(lower_expr).transpose()?,
+                    description: description.map(lower_expr).transpose()?,
+                },
+            )),
+        )),
+        ast::ProceduralStatement::RestoreDatabase {
+            database,
+            database_is_var,
+            disk_path,
+            replace,
+            recovery,
+            checksum,
+            moves,
+        } => Ok(executor_ast::Statement::Procedural(
+            executor_ast::statements::ProceduralStatement::RestoreDatabase(Box::new(
+                executor_ast::statements::procedural::RestoreDatabaseStmt {
+                    database: if database_is_var {
+                        executor_ast::statements::procedural::DbNameTarget::Variable(database)
+                    } else {
+                        executor_ast::statements::procedural::DbNameTarget::Literal(database)
+                    },
+                    disk_path: disk_path.map(lower_expr).transpose()?,
+                    replace,
+                    recovery,
+                    checksum,
+                    moves: moves
+                        .into_iter()
+                        .map(|(l, p)| {
+                            Ok(executor_ast::statements::procedural::RestoreMoveClause {
+                                logical_name: lower_expr(l)?,
+                                physical_name: lower_expr(p)?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, DbError>>()?,
+                },
+            )),
+        )),
+        ast::ProceduralStatement::RestoreInspect {
+            kind,
+            disk_path,
+            checksum,
+        } => Ok(executor_ast::Statement::Procedural(
+            executor_ast::statements::ProceduralStatement::RestoreInspect(Box::new(
+                executor_ast::statements::procedural::RestoreInspectStmt {
+                    kind,
+                    disk_path: lower_expr(disk_path)?,
+                    checksum,
+                },
+            )),
+        )),
     }
 }
 

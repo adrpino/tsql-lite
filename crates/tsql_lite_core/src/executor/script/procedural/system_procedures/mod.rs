@@ -54,6 +54,7 @@ const SYSTEM_PROCEDURES: &[&str] = &[
     "sp_xml_preparedocument",
     "sp_xml_removedocument",
     "sp_msforeachtable",
+    "xp_delete_files",
 ];
 
 pub(crate) fn is_system_procedure(name: &str) -> bool {
@@ -166,6 +167,8 @@ pub(crate) fn execute_system_procedure(
         execute_sp_xml_removedocument(stmt, ctx, exec)?
     } else if name.eq_ignore_ascii_case("sp_msforeachtable") {
         execute_sp_msforeachtable(stmt, ctx, exec)?
+    } else if name.eq_ignore_ascii_case("xp_delete_files") {
+        execute_xp_delete_files(&args)?
     } else {
         return Err(DbError::Execution(format!(
             "unknown system procedure '{}'",
@@ -190,6 +193,50 @@ fn eval_args(
         result.push(val.to_string_value());
     }
     Ok(result)
+}
+
+fn execute_xp_delete_files(args: &[String]) -> Result<QueryResult, DbError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        for pattern in args {
+            let trimmed = pattern.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains('*') {
+                let path = std::path::Path::new(trimmed);
+                if let (Some(parent), Some(file_pat)) =
+                    (path.parent(), path.file_name().and_then(|s| s.to_str()))
+                {
+                    if let Ok(entries) = std::fs::read_dir(parent) {
+                        let parts: Vec<&str> = file_pat.split('*').collect();
+                        for entry in entries.flatten() {
+                            if let Some(fname) = entry.file_name().to_str() {
+                                let matches = if parts.len() == 2 {
+                                    fname.starts_with(parts[0]) && fname.ends_with(parts[1])
+                                } else {
+                                    parts.iter().all(|p| p.is_empty() || fname.contains(p))
+                                };
+                                if matches && entry.path().is_file() {
+                                    let _ = std::fs::remove_file(entry.path());
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let path = std::path::Path::new(trimmed);
+                if path.is_file() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = args;
+    }
+    Ok(QueryResult::default())
 }
 
 fn execute_sp_tableoption(

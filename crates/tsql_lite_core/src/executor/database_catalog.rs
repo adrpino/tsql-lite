@@ -22,6 +22,89 @@ pub(crate) struct DatabaseEntry {
     pub read_committed_snapshot: bool,
     pub allow_snapshot_isolation: bool,
     pub source_database_id: Option<i32>,
+    pub state: u8,
+}
+
+pub(crate) fn default_data_path() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut p = std::env::temp_dir()
+            .join("tsql_lite")
+            .join("data")
+            .to_string_lossy()
+            .into_owned();
+        if !p.ends_with(std::path::MAIN_SEPARATOR) {
+            p.push(std::path::MAIN_SEPARATOR);
+        }
+        p
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        "/var/opt/mssql/data/".to_string()
+    }
+}
+
+pub(crate) fn default_log_path() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut p = std::env::temp_dir()
+            .join("tsql_lite")
+            .join("log")
+            .to_string_lossy()
+            .into_owned();
+        if !p.ends_with(std::path::MAIN_SEPARATOR) {
+            p.push(std::path::MAIN_SEPARATOR);
+        }
+        p
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        "/var/opt/mssql/log/".to_string()
+    }
+}
+
+pub(crate) fn default_backup_path() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut p = std::env::temp_dir()
+            .join("tsql_lite")
+            .join("backup")
+            .to_string_lossy()
+            .into_owned();
+        if !p.ends_with(std::path::MAIN_SEPARATOR) {
+            p.push(std::path::MAIN_SEPARATOR);
+        }
+        p
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        "/var/opt/mssql/backup/".to_string()
+    }
+}
+
+pub(crate) fn default_database_files(db_name: &str) -> Vec<crate::catalog::DatabaseFileDef> {
+    let data_dir = default_data_path();
+    let log_dir = default_log_path();
+    vec![
+        crate::catalog::DatabaseFileDef {
+            file_id: 1,
+            logical_name: db_name.to_string(),
+            physical_name: format!("{}{}.mdf", data_dir, db_name),
+            file_type: "D".to_string(),
+            size_bytes: 8 * 1024 * 1024,
+            max_size_bytes: 35_184_372_080_640,
+            filegroup_name: Some("PRIMARY".to_string()),
+        },
+        crate::catalog::DatabaseFileDef {
+            file_id: 2,
+            logical_name: format!("{}_log", db_name),
+            physical_name: format!("{}{}_log.ldf", log_dir, db_name),
+            file_type: "L".to_string(),
+            size_bytes: 8 * 1024 * 1024,
+            max_size_bytes: 2_199_023_255_552,
+            filegroup_name: None,
+        },
+    ]
 }
 
 const BUILTIN_DATABASES: &[DatabaseDef] = &[
@@ -82,6 +165,7 @@ pub(crate) fn all_databases(catalog: &dyn Catalog) -> Vec<DatabaseEntry> {
                 read_committed_snapshot: opts.read_committed_snapshot,
                 allow_snapshot_isolation: opts.allow_snapshot_isolation,
                 source_database_id: opts.source_database_id,
+                state: opts.state,
             }
         })
         .collect();
@@ -96,6 +180,7 @@ pub(crate) fn all_databases(catalog: &dyn Catalog) -> Vec<DatabaseEntry> {
             read_committed_snapshot: udb.read_committed_snapshot,
             allow_snapshot_isolation: udb.allow_snapshot_isolation,
             source_database_id: udb.source_database_id,
+            state: udb.state,
         });
     }
     out

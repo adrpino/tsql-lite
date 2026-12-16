@@ -101,7 +101,7 @@ pub struct DiffSuite {
     pub steps: &'static [DiffStep],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DiffValue {
     Null,
     Bool(bool),

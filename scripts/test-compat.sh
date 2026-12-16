@@ -20,6 +20,9 @@ cleanup() {
         echo "Cleaning up disposable container $CONTAINER_NAME..."
         "$RUNTIME" rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
     fi
+    if [ -n "${BAK_SHARE_HOST:-}" ] && [ -d "$BAK_SHARE_HOST" ]; then
+        rm -rf "$BAK_SHARE_HOST" >/dev/null 2>&1 || true
+    fi
 }
 trap cleanup EXIT
 
@@ -39,10 +42,16 @@ if [ -z "${SQLSERVER_HOST:-}" ]; then
         PLATFORM_ARG=(--platform linux/amd64)
     fi
 
+    BAK_SHARE_HOST="$(mktemp -d "${TMPDIR:-/tmp}/tsql_lite_bak_share.XXXXXX")"
+    chmod 777 "$BAK_SHARE_HOST" || true
+    export SQLSERVER_BAK_HOST_DIR="$BAK_SHARE_HOST"
+    export SQLSERVER_BAK_CONTAINER_DIR="/tmp/tsql_lite_bak_share"
+
     "$RUNTIME" run -d --name "$CONTAINER_NAME" \
         "${PLATFORM_ARG[@]}" \
         -e ACCEPT_EULA=Y \
         -e MSSQL_SA_PASSWORD="$PASSWORD" \
+        -v "${BAK_SHARE_HOST}:/tmp/tsql_lite_bak_share" \
         -p "127.0.0.1:${PORT}:1433" \
         "$IMAGE" >/dev/null
     MANAGED_CONTAINER=true

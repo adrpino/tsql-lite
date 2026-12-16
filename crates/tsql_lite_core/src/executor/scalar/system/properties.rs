@@ -41,10 +41,16 @@ pub(crate) fn eval_serverproperty(
         "PRODUCTBUILDTYPE" => Value::NVarChar("RTM".to_string()),
         "MACHINENAME" | "COMPUTERNAMEPHYSICALNETBIOS" => Value::NVarChar("localhost".to_string()),
         "SERVERNAME" => Value::NVarChar("localhost".to_string()),
-        "INSTANCENAME"
-        | "INSTANCEDEFAULTDATAPATH"
-        | "INSTANCEDEFAULTLOGPATH"
-        | "INSTANCEDEFAULTBACKUPPATH" => Value::Null,
+        "INSTANCENAME" => Value::Null,
+        "INSTANCEDEFAULTDATAPATH" => {
+            Value::NVarChar(crate::executor::database_catalog::default_data_path())
+        }
+        "INSTANCEDEFAULTLOGPATH" => {
+            Value::NVarChar(crate::executor::database_catalog::default_log_path())
+        }
+        "INSTANCEDEFAULTBACKUPPATH" => {
+            Value::NVarChar(crate::executor::database_catalog::default_backup_path())
+        }
         "COLLATION" | "SQLCOLLATION" => Value::NVarChar("SQL_Latin1_General_CP1_CI_AS".to_string()),
         "SQLCHARSETNAME" => Value::NVarChar("iso_1".to_string()),
         "SQLSORTORDERNAME" => Value::NVarChar("nocase_iso".to_string()),

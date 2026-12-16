@@ -92,25 +92,34 @@ impl VirtualTable for SysMasterFiles {
         )
     }
 
-    fn rows(&self, _catalog: &dyn Catalog, _ctx: &ExecutionContext) -> Vec<StoredRow> {
-        DATABASE_IDS
-            .iter()
-            .map(|&db_id| StoredRow {
-                values: vec![
-                    Value::Int(db_id),
-                    Value::Int(1),
-                    Value::TinyInt(0), // ROWS
-                    Value::NVarChar("ROWS".to_string()),
-                    Value::NVarChar(format!("db_{}", db_id)),
-                    Value::NVarChar(format!("C:\\data\\db_{}.mdf", db_id)),
-                    Value::TinyInt(0), // ONLINE
-                    Value::NVarChar("ONLINE".to_string()),
-                    Value::Int(1024),
-                    Value::Int(1),
-                ],
-                deleted: false,
-            })
-            .collect()
+    fn rows(&self, catalog: &dyn Catalog, _ctx: &ExecutionContext) -> Vec<StoredRow> {
+        let mut rows = Vec::new();
+        for db in crate::executor::database_catalog::all_databases(catalog) {
+            let state_desc = match db.state {
+                1 => "RESTORING",
+                _ => "ONLINE",
+            };
+            for f in catalog.get_database_files(&db.name) {
+                let is_log = f.file_type.eq_ignore_ascii_case("L");
+                let size_pages = (f.size_bytes / 8192).max(1) as i32;
+                rows.push(StoredRow {
+                    values: vec![
+                        Value::Int(db.id),
+                        Value::Int(f.file_id),
+                        Value::TinyInt(if is_log { 1 } else { 0 }),
+                        Value::NVarChar(if is_log { "LOG" } else { "ROWS" }.to_string()),
+                        Value::NVarChar(f.logical_name),
+                        Value::NVarChar(f.physical_name),
+                        Value::TinyInt(db.state),
+                        Value::NVarChar(state_desc.to_string()),
+                        Value::Int(size_pages),
+                        Value::Int(if is_log { 0 } else { 1 }),
+                    ],
+                    deleted: false,
+                });
+            }
+        }
+        rows
     }
 }
 

@@ -136,24 +136,27 @@ fn test_sys_master_files_lists_all_catalog_databases() {
     let result = engine_exec(
         &mut engine,
         "SELECT database_id, file_id, type_desc, name, physical_name, state_desc, size \
-         FROM sys.master_files ORDER BY database_id",
+         FROM sys.master_files ORDER BY database_id, file_id",
     )
     .unwrap();
 
-    assert_eq!(result.rows.len(), 5);
+    // 5 initial databases (master, tempdb, model, msdb, default) x 2 files (ROWS + LOG)
+    assert_eq!(result.rows.len(), 10);
     assert_eq!(result.rows[0][0], Value::Int(1));
     assert_eq!(result.rows[0][1], Value::Int(1));
     assert_eq!(result.rows[0][2], Value::NVarChar("ROWS".to_string()));
-    assert_eq!(result.rows[0][3], Value::NVarChar("db_1".to_string()));
-    assert_eq!(
-        result.rows[0][4],
-        Value::NVarChar("C:\\data\\db_1.mdf".to_string())
-    );
+    assert_eq!(result.rows[0][3], Value::NVarChar("master".to_string()));
     assert_eq!(result.rows[0][5], Value::NVarChar("ONLINE".to_string()));
     assert_eq!(result.rows[0][6], Value::Int(1024));
 
-    assert_eq!(result.rows[4][0], Value::Int(5));
-    assert_eq!(result.rows[4][3], Value::NVarChar("db_5".to_string()));
+    assert_eq!(result.rows[1][0], Value::Int(1));
+    assert_eq!(result.rows[1][1], Value::Int(2));
+    assert_eq!(result.rows[1][2], Value::NVarChar("LOG".to_string()));
+    assert_eq!(result.rows[1][3], Value::NVarChar("master_log".to_string()));
+
+    assert_eq!(result.rows[8][0], Value::Int(5));
+    assert_eq!(result.rows[8][1], Value::Int(1));
+    assert_eq!(result.rows[8][2], Value::NVarChar("ROWS".to_string()));
 }
 
 #[test]

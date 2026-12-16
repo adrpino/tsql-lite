@@ -16,9 +16,10 @@ use cow_registry::CowRegistry;
 pub use cow_registry::{CowRegistryIter, CowRegistryView};
 pub use metadata_registry::{
     ColumnEncryptionKeyDef, ColumnEncryptionKeyValueDef, ColumnMasterKeyDef,
-    DatabaseRuntimeOptions, FilegroupDef, MaskedColumnDef, PartitionFunctionDef,
-    PartitionSchemeDef, PermissionDef, PrincipalDef, RoleMemberDef, SecurityBlockOp,
-    SecurityPolicyDef, SecurityPredicateDef, SecurityPredicateKind, UserDatabaseDef,
+    DatabaseCatalogSnapshot, DatabaseFileDef, DatabaseRestoreMap, DatabaseRuntimeOptions,
+    FilegroupDef, MaskedColumnDef, PartitionFunctionDef, PartitionSchemeDef, PermissionDef,
+    PrincipalDef, RoleMemberDef, SecurityBlockOp, SecurityPolicyDef, SecurityPredicateDef,
+    SecurityPredicateKind, UserDatabaseDef,
 };
 
 use crate::ast::Expr;
@@ -738,6 +739,44 @@ pub trait Catalog:
     }
     fn drop_database(&mut self, _name: &str, _if_exists: bool) -> Result<Vec<u32>, DbError> {
         Ok(Vec::new())
+    }
+    fn record_database_backup(
+        &mut self,
+        _db_name: &str,
+        _is_diff: bool,
+        _copy_only: bool,
+    ) -> Result<(u64, u64, u64, u64), DbError> {
+        Ok((1, 2, 1, 0))
+    }
+    fn set_database_restore_state(
+        &mut self,
+        _db_name: &str,
+        _restoring: bool,
+        _checkpoint_lsn: Option<u64>,
+        _files: Option<Vec<DatabaseFileDef>>,
+    ) -> Result<(), DbError> {
+        Ok(())
+    }
+    fn get_database_files(&self, db_name: &str) -> Vec<DatabaseFileDef> {
+        crate::executor::database_catalog::default_database_files(db_name)
+    }
+    fn extract_database_snapshot(
+        &self,
+        _db_name: &str,
+    ) -> Result<DatabaseCatalogSnapshot, DbError> {
+        Err(DbError::Execution(
+            "extract_database_snapshot not supported by catalog".into(),
+        ))
+    }
+    fn restore_database_snapshot(
+        &mut self,
+        _target_db: &str,
+        _snapshot: DatabaseCatalogSnapshot,
+        _replace: bool,
+    ) -> Result<DatabaseRestoreMap, DbError> {
+        Err(DbError::Execution(
+            "restore_database_snapshot not supported by catalog".into(),
+        ))
     }
     fn set_column_mask(
         &mut self,
@@ -1536,6 +1575,11 @@ impl Catalog for CatalogImpl {
                 source_database_id: udb.source_database_id,
                 recovery_model: udb.recovery_model.clone(),
                 compatibility_level: udb.compatibility_level,
+                state: udb.state,
+                last_lsn: udb.last_lsn,
+                last_full_checkpoint_lsn: udb.last_full_checkpoint_lsn,
+                restoring_checkpoint_lsn: udb.restoring_checkpoint_lsn,
+                files: udb.files.clone(),
             };
         }
         if let Some(bdb) = self
@@ -1551,6 +1595,11 @@ impl Catalog for CatalogImpl {
                 source_database_id: bdb.source_database_id,
                 recovery_model: bdb.recovery_model.clone(),
                 compatibility_level: bdb.compatibility_level,
+                state: bdb.state,
+                last_lsn: bdb.last_lsn,
+                last_full_checkpoint_lsn: bdb.last_full_checkpoint_lsn,
+                restoring_checkpoint_lsn: bdb.restoring_checkpoint_lsn,
+                files: bdb.files.clone(),
             };
         }
         if let Some(def) = crate::executor::database_catalog::builtin_databases()
@@ -1564,6 +1613,11 @@ impl Catalog for CatalogImpl {
                 source_database_id: None,
                 recovery_model: def.recovery_model.to_string(),
                 compatibility_level: def.compatibility_level,
+                state: 0,
+                last_lsn: 0,
+                last_full_checkpoint_lsn: None,
+                restoring_checkpoint_lsn: None,
+                files: Vec::new(),
             };
         }
         DatabaseRuntimeOptions::default()
@@ -1622,6 +1676,11 @@ impl Catalog for CatalogImpl {
                     read_committed_snapshot: false,
                     allow_snapshot_isolation: false,
                     source_database_id: None,
+                    state: 0,
+                    last_lsn: 0,
+                    last_full_checkpoint_lsn: None,
+                    restoring_checkpoint_lsn: None,
+                    files: Vec::new(),
                 };
                 apply_opt(&mut entry, opt);
                 list.push(entry);
@@ -1648,7 +1707,7 @@ impl Catalog for CatalogImpl {
         let dbo_key = crate::executor::database_catalog::db_schema_key(&name, "dbo");
         Arc::make_mut(&mut self.user_databases).push(UserDatabaseDef {
             id: next_id,
-            name,
+            name: name.clone(),
             compatibility_level: 160,
             recovery_model: "FULL".to_string(),
             user_access: 0,
@@ -1656,6 +1715,11 @@ impl Catalog for CatalogImpl {
             read_committed_snapshot: false,
             allow_snapshot_isolation: false,
             source_database_id: None,
+            state: 0,
+            last_lsn: 0,
+            last_full_checkpoint_lsn: None,
+            restoring_checkpoint_lsn: None,
+            files: crate::executor::database_catalog::default_database_files(&name),
         });
         if self.get_schema_id(&dbo_key).is_none() {
             let _ = self.create_schema(&dbo_key);
@@ -1950,6 +2014,571 @@ impl Catalog for CatalogImpl {
 
         Arc::make_mut(&mut self.user_databases).retain(|d| !d.name.eq_ignore_ascii_case(name));
         Ok(dropped_table_ids)
+    }
+    fn record_database_backup(
+        &mut self,
+        db_name: &str,
+        is_diff: bool,
+        copy_only: bool,
+    ) -> Result<(u64, u64, u64, u64), DbError> {
+        let update = |db: &mut UserDatabaseDef| -> Result<(u64, u64, u64, u64), DbError> {
+            let base = if db.last_lsn == 0 {
+                37_000_000_000_000_000u64
+            } else {
+                db.last_lsn
+            };
+            let first_lsn = base + 1;
+            let checkpoint_lsn = base + 1;
+            let last_lsn = base + 2;
+            let database_backup_lsn = if is_diff {
+                db.last_full_checkpoint_lsn.ok_or_else(|| DbError::Custom {
+                    class: 16,
+                    number: 3035,
+                    message: format!(
+                        "Cannot perform a differential backup for database '{}', because a current database backup does not exist.",
+                        db.name
+                    ),
+                })?
+            } else {
+                db.last_full_checkpoint_lsn.unwrap_or(0)
+            };
+            db.last_lsn = last_lsn;
+            if !is_diff && !copy_only {
+                db.last_full_checkpoint_lsn = Some(checkpoint_lsn);
+            }
+            Ok((first_lsn, last_lsn, checkpoint_lsn, database_backup_lsn))
+        };
+
+        if self
+            .user_databases
+            .iter()
+            .any(|d| d.name.eq_ignore_ascii_case(db_name))
+        {
+            let list = Arc::make_mut(&mut self.user_databases);
+            if let Some(db) = list
+                .iter_mut()
+                .find(|d| d.name.eq_ignore_ascii_case(db_name))
+            {
+                return update(db);
+            }
+        }
+        if let Some(bdef) = crate::executor::database_catalog::builtin_databases()
+            .find(|d| d.name.eq_ignore_ascii_case(db_name))
+        {
+            let list = Arc::make_mut(&mut self.builtin_db_options);
+            if let Some(db) = list
+                .iter_mut()
+                .find(|d| d.name.eq_ignore_ascii_case(db_name))
+            {
+                return update(db);
+            }
+            let mut entry = UserDatabaseDef {
+                id: bdef.id,
+                name: bdef.name.to_string(),
+                compatibility_level: bdef.compatibility_level,
+                recovery_model: bdef.recovery_model.to_string(),
+                user_access: 0,
+                is_read_only: false,
+                read_committed_snapshot: false,
+                allow_snapshot_isolation: false,
+                source_database_id: None,
+                state: 0,
+                last_lsn: 0,
+                last_full_checkpoint_lsn: None,
+                restoring_checkpoint_lsn: None,
+                files: crate::executor::database_catalog::default_database_files(bdef.name),
+            };
+            let res = update(&mut entry)?;
+            list.push(entry);
+            return Ok(res);
+        }
+        Err(DbError::DatabaseNotFound {
+            database: db_name.to_string(),
+        })
+    }
+    fn set_database_restore_state(
+        &mut self,
+        db_name: &str,
+        restoring: bool,
+        checkpoint_lsn: Option<u64>,
+        files: Option<Vec<DatabaseFileDef>>,
+    ) -> Result<(), DbError> {
+        let apply = |db: &mut UserDatabaseDef| {
+            db.state = if restoring { 1 } else { 0 };
+            db.restoring_checkpoint_lsn = if restoring { checkpoint_lsn } else { None };
+            if let Some(f) = files.clone() {
+                db.files = f;
+            }
+        };
+        if self
+            .user_databases
+            .iter()
+            .any(|d| d.name.eq_ignore_ascii_case(db_name))
+        {
+            let list = Arc::make_mut(&mut self.user_databases);
+            if let Some(db) = list
+                .iter_mut()
+                .find(|d| d.name.eq_ignore_ascii_case(db_name))
+            {
+                apply(db);
+            }
+            return Ok(());
+        }
+        if let Some(bdef) = crate::executor::database_catalog::builtin_databases()
+            .find(|d| d.name.eq_ignore_ascii_case(db_name))
+        {
+            let list = Arc::make_mut(&mut self.builtin_db_options);
+            if let Some(db) = list
+                .iter_mut()
+                .find(|d| d.name.eq_ignore_ascii_case(db_name))
+            {
+                apply(db);
+            } else {
+                let mut entry = UserDatabaseDef {
+                    id: bdef.id,
+                    name: bdef.name.to_string(),
+                    compatibility_level: bdef.compatibility_level,
+                    recovery_model: bdef.recovery_model.to_string(),
+                    user_access: 0,
+                    is_read_only: false,
+                    read_committed_snapshot: false,
+                    allow_snapshot_isolation: false,
+                    source_database_id: None,
+                    state: 0,
+                    last_lsn: 0,
+                    last_full_checkpoint_lsn: None,
+                    restoring_checkpoint_lsn: None,
+                    files: crate::executor::database_catalog::default_database_files(bdef.name),
+                };
+                apply(&mut entry);
+                list.push(entry);
+            }
+            return Ok(());
+        }
+        Err(DbError::DatabaseNotFound {
+            database: db_name.to_string(),
+        })
+    }
+    fn get_database_files(&self, db_name: &str) -> Vec<DatabaseFileDef> {
+        let opts = self.get_database_options(db_name);
+        if !opts.files.is_empty() {
+            opts.files
+        } else {
+            crate::executor::database_catalog::default_database_files(db_name)
+        }
+    }
+    fn extract_database_snapshot(
+        &self,
+        db_name: &str,
+    ) -> Result<DatabaseCatalogSnapshot, DbError> {
+        if crate::executor::database_catalog::database_id_for_name_in(self, db_name).is_none() {
+            return Err(DbError::DatabaseNotFound {
+                database: db_name.to_string(),
+            });
+        }
+        let opts = self.get_database_options(db_name);
+        let source_is_user = crate::executor::database_catalog::is_user_database(self, db_name);
+        let belongs_to_source = |raw_schema: &str| -> bool {
+            let (owner_db, _) = crate::executor::database_catalog::split_db_schema(raw_schema);
+            if source_is_user {
+                matches!(owner_db, Some(d) if d.eq_ignore_ascii_case(db_name))
+            } else {
+                owner_db.is_none()
+            }
+        };
+
+        let schemas: Vec<String> = self
+            .get_schemas()
+            .iter()
+            .filter(|s| belongs_to_source(&s.name))
+            .map(|s| s.name.clone())
+            .collect();
+
+        let tables: Vec<TableDef> = self
+            .get_tables()
+            .iter()
+            .filter(|t| {
+                belongs_to_source(&t.schema_name)
+                    && !t.name.starts_with('#')
+                    && !t.name.starts_with("__temp_")
+                    && !t.name.starts_with("__var_")
+                    && !t.name.starts_with("__tvp_")
+            })
+            .map(|t| t.as_ref().clone())
+            .collect();
+
+        let table_ids: std::collections::HashSet<u32> = tables.iter().map(|t| t.id).collect();
+        let indexes: Vec<IndexDef> = self
+            .get_indexes()
+            .iter()
+            .filter(|idx| table_ids.contains(&idx.table_id))
+            .map(|idx| idx.as_ref().clone())
+            .collect();
+
+        let views: Vec<ViewDef> = self
+            .get_views()
+            .iter()
+            .filter(|v| belongs_to_source(&v.schema))
+            .map(|v| v.as_ref().clone())
+            .collect();
+
+        let routines: Vec<RoutineDef> = self
+            .get_routines()
+            .iter()
+            .filter(|r| belongs_to_source(&r.schema))
+            .map(|r| r.as_ref().clone())
+            .collect();
+
+        let triggers: Vec<TriggerDef> = self
+            .get_triggers()
+            .iter()
+            .filter(|t| belongs_to_source(&t.schema))
+            .map(|t| t.as_ref().clone())
+            .collect();
+
+        let sequences: Vec<SequenceDef> = self
+            .get_sequences()
+            .iter()
+            .filter(|s| belongs_to_source(&s.schema))
+            .cloned()
+            .collect();
+
+        let synonyms: Vec<SynonymDef> = self
+            .get_synonyms()
+            .iter()
+            .filter(|s| belongs_to_source(&s.schema))
+            .cloned()
+            .collect();
+
+        Ok(DatabaseCatalogSnapshot {
+            source_database: db_name.to_string(),
+            source_is_user_db: source_is_user,
+            compatibility_level: opts.compatibility_level,
+            recovery_model: opts.recovery_model,
+            read_committed_snapshot: opts.read_committed_snapshot,
+            allow_snapshot_isolation: opts.allow_snapshot_isolation,
+            schemas,
+            tables,
+            indexes,
+            views,
+            routines,
+            triggers,
+            sequences,
+            synonyms,
+        })
+    }
+    fn restore_database_snapshot(
+        &mut self,
+        target_db: &str,
+        snapshot: DatabaseCatalogSnapshot,
+        replace: bool,
+    ) -> Result<DatabaseRestoreMap, DbError> {
+        let target_is_builtin = crate::executor::database_catalog::is_builtin_database(target_db);
+        let target_exists =
+            crate::executor::database_catalog::database_id_for_name_in(self, target_db).is_some();
+
+        let mut dropped_table_ids = Vec::new();
+        if target_exists {
+            let existing_opts = self.get_database_options(target_db);
+            if existing_opts.state != 1 && !replace {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 3154,
+                    message: format!(
+                        "The backup set holds a backup of a database other than the existing '{}' database. Use WITH REPLACE to overwrite.",
+                        target_db
+                    ),
+                });
+            }
+            if target_is_builtin {
+                // Clear user objects in builtin database
+                let is_builtin_schema = |raw_schema: &str| {
+                    let (owner_db, _) =
+                        crate::executor::database_catalog::split_db_schema(raw_schema);
+                    owner_db.is_none()
+                };
+                let tables_to_drop: Vec<(String, String, u32)> = self
+                    .get_tables()
+                    .iter()
+                    .filter(|t| {
+                        is_builtin_schema(&t.schema_name)
+                            && !t.name.starts_with('#')
+                            && !t.name.starts_with("__temp_")
+                            && !t.name.starts_with("__var_")
+                            && !t.name.starts_with("__tvp_")
+                    })
+                    .map(|t| (t.schema_name.clone(), t.name.clone(), t.id))
+                    .collect();
+                for (schema, tname, tid) in tables_to_drop {
+                    let _ = self.drop_table(&schema, &tname);
+                    dropped_table_ids.push(tid);
+                }
+                let views_to_drop: Vec<(String, String)> = self
+                    .get_views()
+                    .iter()
+                    .filter(|v| is_builtin_schema(&v.schema))
+                    .map(|v| (v.schema.clone(), v.name.clone()))
+                    .collect();
+                for (schema, vname) in views_to_drop {
+                    let _ = self.drop_view(&schema, &vname);
+                }
+                let routines_to_drop: Vec<(String, String, bool)> = self
+                    .get_routines()
+                    .iter()
+                    .filter(|r| is_builtin_schema(&r.schema))
+                    .map(|r| {
+                        (
+                            r.schema.clone(),
+                            r.name.clone(),
+                            matches!(r.kind, RoutineKind::Procedure { .. }),
+                        )
+                    })
+                    .collect();
+                for (schema, rname, is_proc) in routines_to_drop {
+                    let _ = self.drop_routine(&schema, &rname, is_proc);
+                }
+                let triggers_to_drop: Vec<(String, String)> = self
+                    .get_triggers()
+                    .iter()
+                    .filter(|t| is_builtin_schema(&t.schema))
+                    .map(|t| (t.schema.clone(), t.name.clone()))
+                    .collect();
+                for (schema, trname) in triggers_to_drop {
+                    let _ = self.drop_trigger(&schema, &trname);
+                }
+            } else {
+                // Clear existing objects of the user database while preserving its id/files
+                let prefix = crate::executor::database_catalog::db_schema_prefix(target_db);
+                let matches_db = |schema: &str| schema.to_ascii_lowercase().starts_with(&prefix);
+                let tables_to_drop: Vec<(String, String, u32)> = self
+                    .get_tables()
+                    .iter()
+                    .filter(|t| matches_db(&t.schema_name))
+                    .map(|t| (t.schema_name.clone(), t.name.clone(), t.id))
+                    .collect();
+                for (schema, tname, tid) in tables_to_drop {
+                    let _ = self.drop_table(&schema, &tname);
+                    dropped_table_ids.push(tid);
+                }
+                let views_to_drop: Vec<(String, String)> = self
+                    .get_views()
+                    .iter()
+                    .filter(|v| matches_db(&v.schema))
+                    .map(|v| (v.schema.clone(), v.name.clone()))
+                    .collect();
+                for (schema, vname) in views_to_drop {
+                    let _ = self.drop_view(&schema, &vname);
+                }
+                let routines_to_drop: Vec<(String, String, bool)> = self
+                    .get_routines()
+                    .iter()
+                    .filter(|r| matches_db(&r.schema))
+                    .map(|r| {
+                        (
+                            r.schema.clone(),
+                            r.name.clone(),
+                            matches!(r.kind, RoutineKind::Procedure { .. }),
+                        )
+                    })
+                    .collect();
+                for (schema, rname, is_proc) in routines_to_drop {
+                    let _ = self.drop_routine(&schema, &rname, is_proc);
+                }
+                let triggers_to_drop: Vec<(String, String)> = self
+                    .get_triggers()
+                    .iter()
+                    .filter(|t| matches_db(&t.schema))
+                    .map(|t| (t.schema.clone(), t.name.clone()))
+                    .collect();
+                for (schema, trname) in triggers_to_drop {
+                    let _ = self.drop_trigger(&schema, &trname);
+                }
+                let seqs_to_drop: Vec<(String, String)> = self
+                    .get_sequences()
+                    .iter()
+                    .filter(|s| matches_db(&s.schema))
+                    .map(|s| (s.schema.clone(), s.name.clone()))
+                    .collect();
+                for (schema, sname) in seqs_to_drop {
+                    let _ = self.drop_sequence(&schema, &sname);
+                }
+                let syns_to_drop: Vec<(String, String)> = self
+                    .get_synonyms()
+                    .iter()
+                    .filter(|s| matches_db(&s.schema))
+                    .map(|s| (s.schema.clone(), s.name.clone()))
+                    .collect();
+                for (schema, sname) in syns_to_drop {
+                    let _ = self.drop_synonym(&schema, &sname);
+                }
+            }
+        } else {
+            self.create_database(target_db.to_string())?;
+        }
+
+        // Apply database options from snapshot
+        let _ = self.set_database_option(
+            target_db,
+            &crate::ast::DatabaseOptionChange::CompatibilityLevel(snapshot.compatibility_level),
+        );
+        let _ = self.set_database_option(
+            target_db,
+            &crate::ast::DatabaseOptionChange::RecoveryModel(snapshot.recovery_model.clone()),
+        );
+        let _ = self.set_database_option(
+            target_db,
+            &crate::ast::DatabaseOptionChange::ReadCommittedSnapshot(
+                snapshot.read_committed_snapshot,
+            ),
+        );
+        let _ = self.set_database_option(
+            target_db,
+            &crate::ast::DatabaseOptionChange::AllowSnapshotIsolation(
+                snapshot.allow_snapshot_isolation,
+            ),
+        );
+
+        let remap_schema = |raw_schema: &str| -> String {
+            let display = crate::executor::database_catalog::display_schema_name(raw_schema);
+            if target_is_builtin {
+                display.to_string()
+            } else {
+                crate::executor::database_catalog::db_schema_key(target_db, display)
+            }
+        };
+
+        // 1. Schemas
+        for sname in &snapshot.schemas {
+            let mapped = remap_schema(sname);
+            if self.get_schema_id(&mapped).is_none() {
+                let _ = self.create_schema(&mapped);
+            }
+        }
+
+        // 2. Tables
+        let mut table_id_map: HashMap<u32, u32> = HashMap::new();
+        let mut table_pairs: Vec<(u32, u32)> = Vec::with_capacity(snapshot.tables.len());
+        for mut tbl in snapshot.tables {
+            let old_id = tbl.id;
+            let new_id = self.alloc_table_id();
+            let mapped_schema = remap_schema(&tbl.schema_name);
+            if self.get_schema_id(&mapped_schema).is_none() {
+                let _ = self.create_schema(&mapped_schema);
+            }
+            let mapped_schema_id = self.get_schema_id(&mapped_schema).unwrap_or(tbl.schema_id);
+            tbl.id = new_id;
+            tbl.schema_name = mapped_schema;
+            tbl.schema_id = mapped_schema_id;
+            for fk in &mut tbl.foreign_keys {
+                let ref_sch = fk.referenced_table.schema_or_dbo().to_string();
+                fk.referenced_table.schema = Some(remap_schema(&ref_sch));
+            }
+            self.register_table(tbl);
+            table_id_map.insert(old_id, new_id);
+            table_pairs.push((old_id, new_id));
+        }
+
+        // 3. Indexes
+        for mut idx in snapshot.indexes {
+            if let Some(&new_tid) = table_id_map.get(&idx.table_id) {
+                idx.id = self.alloc_index_id();
+                idx.table_id = new_tid;
+                self.register_index(idx);
+            }
+        }
+
+        #[cfg(feature = "checkpoint")]
+        let src_prefix =
+            crate::executor::database_catalog::db_schema_prefix(&snapshot.source_database);
+        #[cfg(feature = "checkpoint")]
+        let tgt_prefix = if target_is_builtin {
+            String::new()
+        } else {
+            crate::executor::database_catalog::db_schema_prefix(target_db)
+        };
+        #[cfg(feature = "checkpoint")]
+        let remap_serde_prefixes = |val: &mut serde_json::Value| {
+            fn walk(v: &mut serde_json::Value, src_p: &str, tgt_p: &str) {
+                match v {
+                    serde_json::Value::String(s) => {
+                        if s.len() >= src_p.len() && s[..src_p.len()].eq_ignore_ascii_case(src_p) {
+                            *s = format!("{}{}", tgt_p, &s[src_p.len()..]);
+                        }
+                    }
+                    serde_json::Value::Array(arr) => {
+                        for item in arr {
+                            walk(item, src_p, tgt_p);
+                        }
+                    }
+                    serde_json::Value::Object(map) => {
+                        for item in map.values_mut() {
+                            walk(item, src_p, tgt_p);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if snapshot.source_is_user_db {
+                walk(val, &src_prefix, &tgt_prefix);
+            }
+        };
+
+        // 4. Views
+        for mut v in snapshot.views {
+            v.schema = remap_schema(&v.schema);
+            #[cfg(feature = "checkpoint")]
+            if let Ok(mut jv) = serde_json::to_value(&*v.query) {
+                remap_serde_prefixes(&mut jv);
+                if let Ok(remapped) = serde_json::from_value::<Statement>(jv) {
+                    v.query = Arc::new(remapped);
+                }
+            }
+            let _ = self.create_view(v);
+        }
+
+        // 5. Routines
+        for mut r in snapshot.routines {
+            r.schema = remap_schema(&r.schema);
+            #[cfg(feature = "checkpoint")]
+            if let Ok(mut jv) = serde_json::to_value(&r.kind) {
+                remap_serde_prefixes(&mut jv);
+                if let Ok(remapped) = serde_json::from_value::<RoutineKind>(jv) {
+                    r.kind = remapped;
+                }
+            }
+            let _ = self.create_routine(r);
+        }
+
+        // 6. Triggers
+        for mut tr in snapshot.triggers {
+            tr.schema = remap_schema(&tr.schema);
+            tr.table_schema = remap_schema(&tr.table_schema);
+            #[cfg(feature = "checkpoint")]
+            if let Ok(mut jv) = serde_json::to_value(&*tr.body) {
+                remap_serde_prefixes(&mut jv);
+                if let Ok(remapped) = serde_json::from_value::<Vec<Statement>>(jv) {
+                    tr.body = Arc::new(remapped);
+                }
+            }
+            let _ = self.create_trigger(tr);
+        }
+
+        // 7. Sequences
+        for mut seq in snapshot.sequences {
+            seq.schema = remap_schema(&seq.schema);
+            let _ = self.create_sequence(seq);
+        }
+
+        // 8. Synonyms
+        for mut syn in snapshot.synonyms {
+            syn.schema = remap_schema(&syn.schema);
+            let _ = self.create_synonym(syn);
+        }
+
+        Ok(DatabaseRestoreMap {
+            table_pairs,
+            dropped_table_ids,
+        })
     }
     fn set_column_mask(
         &mut self,

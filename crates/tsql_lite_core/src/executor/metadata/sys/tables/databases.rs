@@ -85,8 +85,14 @@ impl VirtualTable for SysDatabases {
                         created.clone(),
                         Value::TinyInt(db.compatibility_level),
                         Value::VarChar("SQL_Latin1_General_CP1_CI_AS".to_string()),
-                        Value::TinyInt(0),
-                        Value::VarChar("ONLINE".to_string()),
+                        Value::TinyInt(db.state),
+                        Value::VarChar(
+                            match db.state {
+                                1 => "RESTORING",
+                                _ => "ONLINE",
+                            }
+                            .to_string(),
+                        ),
                         Value::TinyInt(0),
                         Value::TinyInt(db.user_access),
                         Value::VarChar(user_access_desc.to_string()),

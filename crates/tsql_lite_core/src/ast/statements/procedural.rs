@@ -249,6 +249,70 @@ pub struct DbccCheckIdentStmt {
 
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "checkpoint", derive(Serialize, Deserialize))]
+pub struct DbccShrinkFileStmt {
+    pub file: Expr,
+    pub target_size: Option<Expr>,
+    pub no_infomsgs: bool,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "checkpoint", derive(Serialize, Deserialize))]
+pub enum DbNameTarget {
+    Literal(String),
+    Variable(String),
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "checkpoint", derive(Serialize, Deserialize))]
+pub struct BackupDatabaseStmt {
+    pub database: DbNameTarget,
+    pub disk_path: Expr,
+    pub differential: bool,
+    pub compression: bool,
+    pub checksum: bool,
+    pub init: bool,
+    pub format: bool,
+    pub copy_only: bool,
+    pub name: Option<Expr>,
+    pub description: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "checkpoint", derive(Serialize, Deserialize))]
+pub struct RestoreMoveClause {
+    pub logical_name: Expr,
+    pub physical_name: Expr,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "checkpoint", derive(Serialize, Deserialize))]
+pub struct RestoreDatabaseStmt {
+    pub database: DbNameTarget,
+    pub disk_path: Option<Expr>,
+    pub replace: bool,
+    pub recovery: bool,
+    pub checksum: bool,
+    pub moves: Vec<RestoreMoveClause>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "checkpoint", derive(Serialize, Deserialize))]
+pub enum RestoreInspectKind {
+    HeaderOnly,
+    FilelistOnly,
+    VerifyOnly,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "checkpoint", derive(Serialize, Deserialize))]
+pub struct RestoreInspectStmt {
+    pub kind: RestoreInspectKind,
+    pub disk_path: Expr,
+    pub checksum: bool,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "checkpoint", derive(Serialize, Deserialize))]
 pub struct DeclareCursorStmt {
     pub name: String,
     pub query: SelectStmt,

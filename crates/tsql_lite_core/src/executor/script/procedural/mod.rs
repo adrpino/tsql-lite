@@ -1,4 +1,9 @@
 pub(crate) mod assignment;
+pub(crate) mod backup;
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+pub(crate) mod mdf;
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+pub(crate) mod mtf;
 pub(crate) mod control_flow;
 pub(crate) mod cursor;
 pub(crate) mod definitions;
@@ -79,6 +84,18 @@ impl<'a> ScriptExecutor<'a> {
             ProceduralStatement::TryCatch(stmt) => self.execute_try_catch(stmt, ctx),
             ProceduralStatement::DbccCheckIdent(stmt) => self
                 .execute_dbcc_checkident((**stmt).clone(), ctx)
+                .map(StmtOutcome::Ok),
+            ProceduralStatement::DbccShrinkFile(stmt) => self
+                .execute_dbcc_shrinkfile((**stmt).clone(), ctx)
+                .map(StmtOutcome::Ok),
+            ProceduralStatement::BackupDatabase(stmt) => self
+                .execute_backup_database((**stmt).clone(), ctx)
+                .map(StmtOutcome::Ok),
+            ProceduralStatement::RestoreDatabase(stmt) => self
+                .execute_restore_database((**stmt).clone(), ctx)
+                .map(StmtOutcome::Ok),
+            ProceduralStatement::RestoreInspect(stmt) => self
+                .execute_restore_inspect((**stmt).clone(), ctx)
                 .map(StmtOutcome::Ok),
             ProceduralStatement::DeclareCursor(stmt) => {
                 self.execute_declare_cursor((**stmt).clone(), ctx)

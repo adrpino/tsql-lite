@@ -256,3 +256,155 @@ async fn differential_parity_against_live_sqlserver() {
         all_failures.join("\n")
     );
 }
+
+/// End-to-end live SQL Server `.bak` export → `tsql-lite` MTF/MDF inspection & restore test.
+///
+/// Requires a shared backup directory between the host and SQL Server container
+/// (`SQLSERVER_BAK_HOST_DIR` and `SQLSERVER_BAK_CONTAINER_DIR`, configured automatically
+/// by `./scripts/test-compat.sh`).
+#[tokio::test]
+#[ignore = "requires live SQL Server with shared backup volume (run via ./scripts/test-compat.sh)"]
+async fn live_sqlserver_bak_export_and_mtf_restore() {
+    let Ok(host_dir) = std::env::var("SQLSERVER_BAK_HOST_DIR") else {
+        println!("Skipping live_sqlserver_bak_export_and_mtf_restore: SQLSERVER_BAK_HOST_DIR not set");
+        return;
+    };
+    let container_dir = std::env::var("SQLSERVER_BAK_CONTAINER_DIR")
+        .unwrap_or_else(|_| "/tmp/tsql_lite_bak_share".to_string());
+
+    let cfg = LiveSqlServerConfig::from_env();
+    let mut client = connect_sqlserver(&cfg)
+        .await
+        .expect("failed to connect to live SQL Server");
+
+    let db_name = format!("TsqlLiteBakE2E_{}", std::process::id());
+    let bak_filename = format!("{}.bak", db_name);
+    let container_bak = format!("{}/{}", container_dir.trim_end_matches('/'), bak_filename);
+    let host_bak = std::path::Path::new(&host_dir).join(&bak_filename);
+
+    let setup_sql = format!(
+        "IF DB_ID(N'{db}') IS NOT NULL BEGIN
+             ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+             DROP DATABASE [{db}];
+         END;
+         CREATE DATABASE [{db}];",
+        db = db_name
+    );
+    client
+        .simple_query(&setup_sql)
+        .await
+        .expect("create db")
+        .into_results()
+        .await
+        .expect("create db results");
+
+    let populate_sql = format!(
+        "USE [{db}];
+         CREATE TABLE dbo.Users (
+             Id INT NOT NULL PRIMARY KEY,
+             Name NVARCHAR(50) NOT NULL,
+             Email VARCHAR(100) NULL,
+             IsActive BIT NOT NULL,
+             Balance DECIMAL(10, 2) NULL,
+             CreatedOn DATE NOT NULL
+         );
+         INSERT INTO dbo.Users VALUES
+             (1, N'Alice', 'alice@example.com', 1, 123.45, '2026-04-15'),
+             (2, N'Bob', NULL, 0, -50.25, '2025-12-31');",
+        db = db_name
+    );
+    client
+        .simple_query(&populate_sql)
+        .await
+        .expect("populate")
+        .into_results()
+        .await
+        .expect("populate results");
+
+    let backup_sql = format!(
+        "BACKUP DATABASE [{db}] TO DISK = N'{bak}' WITH FORMAT, INIT, NO_COMPRESSION, NAME = N'{db}-Full';",
+        db = db_name,
+        bak = container_bak
+    );
+    client
+        .simple_query(&backup_sql)
+        .await
+        .expect("backup")
+        .into_results()
+        .await
+        .expect("backup results");
+
+    assert!(
+        host_bak.exists(),
+        "expected SQL Server backup file at {:?}",
+        host_bak
+    );
+
+    // Inspect, verify, and restore the genuine SQL Server .bak inside tsql-lite
+    let engine = Engine::new();
+    let host_bak_sql = host_bak.to_string_lossy().replace('\'', "''");
+
+    let hdr = run_tsql_lite_batch(
+        &engine,
+        &format!("RESTORE HEADERONLY FROM DISK = N'{}';", host_bak_sql),
+    )
+    .expect("tsql-lite RESTORE HEADERONLY failed on live SQL Server .bak");
+    assert!(!hdr.is_empty(), "HEADERONLY should return backup set metadata");
+
+    run_tsql_lite_batch(
+        &engine,
+        &format!("RESTORE VERIFYONLY FROM DISK = N'{}';", host_bak_sql),
+    )
+    .expect("tsql-lite RESTORE VERIFYONLY failed on live SQL Server .bak");
+
+    run_tsql_lite_batch(
+        &engine,
+        &format!(
+            "RESTORE DATABASE [RestoredFromSqlServer] FROM DISK = N'{}' WITH RECOVERY;",
+            host_bak_sql
+        ),
+    )
+    .expect("tsql-lite RESTORE DATABASE failed on live SQL Server .bak");
+
+    let rows = run_tsql_lite_batch(
+        &engine,
+        "USE [RestoredFromSqlServer];
+         SELECT Id, Name, Email, IsActive, Balance, CreatedOn
+         FROM dbo.Users
+         ORDER BY Id;",
+    )
+    .expect("SELECT from MDF-restored table failed");
+    assert_eq!(rows.len(), 2, "expected 2 restored rows from live SQL Server .bak");
+    use sqlserver_diff::harness::DiffValue;
+    assert_eq!(
+        rows[0],
+        vec![
+            DiffValue::Int(1),
+            DiffValue::Str("Alice".to_string()),
+            DiffValue::Str("alice@example.com".to_string()),
+            DiffValue::Bool(true),
+            DiffValue::Decimal("123.45".to_string()),
+            DiffValue::Date("2026-04-15".to_string()),
+        ]
+    );
+    assert_eq!(
+        rows[1],
+        vec![
+            DiffValue::Int(2),
+            DiffValue::Str("Bob".to_string()),
+            DiffValue::Null,
+            DiffValue::Bool(false),
+            DiffValue::Decimal("-50.25".to_string()),
+            DiffValue::Date("2025-12-31".to_string()),
+        ]
+    );
+
+    // Cleanup on SQL Server and host
+    let _ = client
+        .simple_query(&format!(
+            "USE master; ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}];",
+            db = db_name
+        ))
+        .await;
+    let _ = std::fs::remove_file(&host_bak);
+}

@@ -1,0 +1,1031 @@
+use std::fs;
+use std::path::PathBuf;
+use tsql_lite_core::{parse_batch, types::Value, DbError, Engine, QueryResult};
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "tsql_lite_backup_test_{}_{}_{}",
+        label,
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn exec(engine: &mut Engine, sql: &str) -> Option<QueryResult> {
+    let stmts = parse_batch(sql).unwrap_or_else(|e| panic!("parse failed for `{sql}`: {e:?}"));
+    engine
+        .execute_batch(stmts)
+        .unwrap_or_else(|e| panic!("execute failed for `{sql}`: {e:?}"))
+}
+
+fn query(engine: &mut Engine, sql: &str) -> QueryResult {
+    exec(engine, sql).unwrap_or_else(|| panic!("expected result set for `{sql}`"))
+}
+
+fn exec_err(engine: &mut Engine, sql: &str) -> DbError {
+    let stmts = parse_batch(sql).unwrap_or_else(|e| panic!("parse failed for `{sql}`: {e:?}"));
+    engine
+        .execute_batch(stmts)
+        .expect_err(&format!("expected error for `{sql}`"))
+}
+
+fn assert_sql_err_number(err: &DbError, expected: i32) {
+    match err {
+        DbError::Custom { number, .. } => {
+            assert_eq!(*number, expected, "unexpected SQL error number: {err:?}")
+        }
+        other => panic!("expected DbError::Custom({expected}), got {other:?}"),
+    }
+}
+
+fn col_index(res: &QueryResult, name: &str) -> usize {
+    res.columns
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case(name))
+        .unwrap_or_else(|| panic!("column `{name}` not found in {:?}", res.columns))
+}
+
+fn sql_str(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\'', "''")
+}
+
+#[test]
+fn test_full_backup_inspect_and_restore_new_database() {
+    let dir = temp_dir("full_roundtrip");
+    let bak = dir.join("app_full.bak");
+    let bak_sql = sql_str(&bak);
+
+    let mut engine = Engine::new();
+    exec(
+        &mut engine,
+        "CREATE DATABASE AppSrc;
+         USE AppSrc;
+         CREATE SCHEMA sales;
+         CREATE TABLE sales.Orders (Id INT PRIMARY KEY, Customer NVARCHAR(50), Amount INT);
+         CREATE INDEX IX_Orders_Customer ON sales.Orders (Customer);
+         INSERT INTO sales.Orders VALUES (1, 'Alice', 100), (2, 'Bob', 250);
+         CREATE VIEW sales.BigOrders AS SELECT Id, Customer FROM sales.Orders WHERE Amount >= 200;",
+    );
+
+    exec(
+        &mut engine,
+        &format!(
+            "USE master;
+             BACKUP DATABASE [AppSrc] TO DISK = N'{bak_sql}'
+             WITH COMPRESSION, CHECKSUM, INIT, FORMAT, STATS = 10,
+                  NAME = N'AppSrc-Full', DESCRIPTION = N'Initial full backup';"
+        ),
+    );
+    assert!(bak.exists(), "backup file should exist on disk");
+
+    // RESTORE HEADERONLY
+    let hdr = query(
+        &mut engine,
+        &format!("RESTORE HEADERONLY FROM DISK = N'{bak_sql}';"),
+    );
+    assert_eq!(hdr.rows.len(), 1);
+    assert_eq!(
+        hdr.rows[0][col_index(&hdr, "BackupName")],
+        Value::NVarChar("AppSrc-Full".to_string())
+    );
+    assert_eq!(
+        hdr.rows[0][col_index(&hdr, "BackupType")],
+        Value::TinyInt(1)
+    );
+    assert_eq!(
+        hdr.rows[0][col_index(&hdr, "DatabaseName")],
+        Value::NVarChar("AppSrc".to_string())
+    );
+    assert_eq!(
+        hdr.rows[0][col_index(&hdr, "HasBackupChecksums")],
+        Value::Bit(true)
+    );
+    assert!(
+        !hdr.rows[0][col_index(&hdr, "CompressedBackupSize")].is_null(),
+        "CompressedBackupSize should be populated"
+    );
+
+    // RESTORE FILELISTONLY
+    let fl = query(
+        &mut engine,
+        &format!("RESTORE FILELISTONLY FROM DISK = N'{bak_sql}';"),
+    );
+    assert_eq!(fl.rows.len(), 2);
+    assert_eq!(
+        fl.rows[0][col_index(&fl, "LogicalName")],
+        Value::NVarChar("AppSrc".to_string())
+    );
+    assert_eq!(
+        fl.rows[0][col_index(&fl, "Type")],
+        Value::Char("D".to_string())
+    );
+    assert_eq!(
+        fl.rows[1][col_index(&fl, "LogicalName")],
+        Value::NVarChar("AppSrc_log".to_string())
+    );
+    assert_eq!(
+        fl.rows[1][col_index(&fl, "Type")],
+        Value::Char("L".to_string())
+    );
+
+    // RESTORE VERIFYONLY WITH CHECKSUM
+    exec(
+        &mut engine,
+        &format!("RESTORE VERIFYONLY FROM DISK = N'{bak_sql}' WITH CHECKSUM;"),
+    );
+
+    // RESTORE DATABASE into a brand new database with MOVE
+    let data_path = dir.join("AppDst.mdf");
+    let log_path = dir.join("AppDst_log.ldf");
+    exec(
+        &mut engine,
+        &format!(
+            "RESTORE DATABASE [AppDst] FROM DISK = N'{bak_sql}'
+             WITH MOVE N'AppSrc' TO N'{}',
+                  MOVE N'AppSrc_log' TO N'{}',
+                  RECOVERY, STATS = 5;",
+            sql_str(&data_path),
+            sql_str(&log_path)
+        ),
+    );
+
+    // Verify restored data, view, and sys.master_files
+    let rows = query(
+        &mut engine,
+        "USE AppDst; SELECT Id, Customer, Amount FROM sales.Orders ORDER BY Id;",
+    );
+    assert_eq!(rows.rows.len(), 2);
+    assert_eq!(rows.rows[0][1], Value::NVarChar("Alice".to_string()));
+    assert_eq!(rows.rows[1][2], Value::Int(250));
+
+    let view_rows = query(&mut engine, "SELECT Customer FROM sales.BigOrders;");
+    assert_eq!(view_rows.rows.len(), 1);
+    assert_eq!(view_rows.rows[0][0], Value::NVarChar("Bob".to_string()));
+
+    let mf = query(
+        &mut engine,
+        "SELECT name, physical_name, type_desc
+         FROM sys.master_files
+         WHERE database_id = DB_ID('AppDst')
+         ORDER BY file_id;",
+    );
+    assert_eq!(mf.rows.len(), 2);
+    assert_eq!(mf.rows[0][1], Value::NVarChar(data_path.to_string_lossy().to_string()));
+    assert_eq!(mf.rows[1][1], Value::NVarChar(log_path.to_string_lossy().to_string()));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_full_norecovery_and_differential_restore_chain() {
+    let dir = temp_dir("full_diff_chain");
+    let full_bak = dir.join("chain_full.bak");
+    let diff_bak = dir.join("chain_diff.bak");
+    let full_sql = sql_str(&full_bak);
+    let diff_sql = sql_str(&diff_bak);
+
+    let mut engine = Engine::new();
+    exec(
+        &mut engine,
+        "CREATE DATABASE ChainSrc;
+         USE ChainSrc;
+         CREATE TABLE Items (Id INT PRIMARY KEY, Name NVARCHAR(50));
+         INSERT INTO Items VALUES (1, 'One'), (2, 'Two');",
+    );
+
+    // Take FULL backup
+    exec(
+        &mut engine,
+        &format!("USE master; BACKUP DATABASE ChainSrc TO DISK = N'{full_sql}' WITH INIT;"),
+    );
+
+    // Take COPY_ONLY FULL backup — must NOT break the differential base LSN
+    let copy_only_bak = dir.join("chain_copy_only.bak");
+    exec(
+        &mut engine,
+        &format!(
+            "BACKUP DATABASE ChainSrc TO DISK = N'{}' WITH COPY_ONLY, INIT;",
+            sql_str(&copy_only_bak)
+        ),
+    );
+
+    // Mutate source database
+    exec(
+        &mut engine,
+        "USE ChainSrc;
+         INSERT INTO Items VALUES (3, 'Three');
+         UPDATE Items SET Name = 'Two-Updated' WHERE Id = 2;",
+    );
+
+    // Take DIFFERENTIAL backup
+    exec(
+        &mut engine,
+        &format!(
+            "USE master;
+             BACKUP DATABASE ChainSrc TO DISK = N'{diff_sql}' WITH DIFFERENTIAL, CHECKSUM, INIT;"
+        ),
+    );
+
+    // Verify HEADERONLY shows BackupType = 5 and DatabaseBackupLSN matches FULL's CheckpointLSN
+    let full_hdr = query(
+        &mut engine,
+        &format!("RESTORE HEADERONLY FROM DISK = N'{full_sql}';"),
+    );
+    let diff_hdr = query(
+        &mut engine,
+        &format!("RESTORE HEADERONLY FROM DISK = N'{diff_sql}';"),
+    );
+    assert_eq!(
+        diff_hdr.rows[0][col_index(&diff_hdr, "BackupType")],
+        Value::TinyInt(5)
+    );
+    assert_eq!(
+        diff_hdr.rows[0][col_index(&diff_hdr, "DatabaseBackupLSN")],
+        full_hdr.rows[0][col_index(&full_hdr, "CheckpointLSN")]
+    );
+
+    // Restore FULL WITH NORECOVERY
+    exec(
+        &mut engine,
+        &format!("RESTORE DATABASE ChainDst FROM DISK = N'{full_sql}' WITH NORECOVERY;"),
+    );
+
+    // Verify ChainDst is in RESTORING state (state = 1)
+    let state = query(
+        &mut engine,
+        "SELECT state, state_desc FROM sys.databases WHERE name = 'ChainDst';",
+    );
+    assert_eq!(state.rows.len(), 1);
+    assert_eq!(state.rows[0][0], Value::TinyInt(1));
+    assert_eq!(state.rows[0][1], Value::VarChar("RESTORING".to_string()));
+
+    // USE ChainDst must fail with Msg 927 while RESTORING
+    let use_err = exec_err(&mut engine, "USE ChainDst;");
+    assert_sql_err_number(&use_err, 927);
+
+    // Restore DIFF WITH RECOVERY
+    exec(
+        &mut engine,
+        &format!("RESTORE DATABASE ChainDst FROM DISK = N'{diff_sql}' WITH RECOVERY;"),
+    );
+
+    // Verify ChainDst is now ONLINE (state = 0)
+    let state2 = query(
+        &mut engine,
+        "SELECT state, state_desc FROM sys.databases WHERE name = 'ChainDst';",
+    );
+    assert_eq!(state2.rows[0][0], Value::TinyInt(0));
+    assert_eq!(state2.rows[0][1], Value::VarChar("ONLINE".to_string()));
+
+    // Verify all rows including post-FULL mutations are present
+    let rows = query(
+        &mut engine,
+        "USE ChainDst; SELECT Id, Name FROM Items ORDER BY Id;",
+    );
+    assert_eq!(rows.rows.len(), 3);
+    assert_eq!(rows.rows[0][1], Value::NVarChar("One".to_string()));
+    assert_eq!(rows.rows[1][1], Value::NVarChar("Two-Updated".to_string()));
+    assert_eq!(rows.rows[2][1], Value::NVarChar("Three".to_string()));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_restore_with_recovery_only_and_replace() {
+    let dir = temp_dir("recovery_and_replace");
+    let bak = dir.join("rec.bak");
+    let bak_sql = sql_str(&bak);
+
+    let mut engine = Engine::new();
+    exec(
+        &mut engine,
+        "CREATE DATABASE RecSrc;
+         USE RecSrc;
+         CREATE TABLE T (X INT);
+         INSERT INTO T VALUES (42);
+         USE master;",
+    );
+    exec(
+        &mut engine,
+        &format!("BACKUP DATABASE RecSrc TO DISK = N'{bak_sql}';"),
+    );
+
+    // Restore with NORECOVERY then bring online with RESTORE DATABASE ... WITH RECOVERY
+    exec(
+        &mut engine,
+        &format!("RESTORE DATABASE RecDst FROM DISK = N'{bak_sql}' WITH NORECOVERY;"),
+    );
+    exec(&mut engine, "RESTORE DATABASE RecDst WITH RECOVERY;");
+    let r = query(&mut engine, "USE RecDst; SELECT X FROM T;");
+    assert_eq!(r.rows[0][0], Value::Int(42));
+
+    // Restoring over existing ONLINE database without REPLACE must fail (Msg 3154)
+    exec(&mut engine, "USE master;");
+    let err = exec_err(
+        &mut engine,
+        &format!("RESTORE DATABASE RecDst FROM DISK = N'{bak_sql}';"),
+    );
+    assert_sql_err_number(&err, 3154);
+
+    // With REPLACE succeeds
+    exec(
+        &mut engine,
+        &format!("RESTORE DATABASE RecDst FROM DISK = N'{bak_sql}' WITH REPLACE;"),
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_backup_restore_lsn_and_corruption_errors() {
+    let dir = temp_dir("errors");
+    let missing = dir.join("does_not_exist.bak");
+    let missing_sql = sql_str(&missing);
+
+    let mut engine = Engine::new();
+    exec(&mut engine, "CREATE DATABASE ErrDb;");
+
+    // 1. Differential backup without prior FULL -> Msg 3035
+    let diff_no_full = dir.join("diff_no_full.bak");
+    let err = exec_err(
+        &mut engine,
+        &format!(
+            "BACKUP DATABASE ErrDb TO DISK = N'{}' WITH DIFFERENTIAL;",
+            sql_str(&diff_no_full)
+        ),
+    );
+    assert_sql_err_number(&err, 3035);
+
+    // 2. Missing file -> Msg 3013
+    for sql in [
+        format!("RESTORE HEADERONLY FROM DISK = N'{missing_sql}';"),
+        format!("RESTORE FILELISTONLY FROM DISK = N'{missing_sql}';"),
+        format!("RESTORE VERIFYONLY FROM DISK = N'{missing_sql}';"),
+        format!("RESTORE DATABASE ErrDst FROM DISK = N'{missing_sql}';"),
+    ] {
+        let e = exec_err(&mut engine, &sql);
+        assert_sql_err_number(&e, 3013);
+    }
+
+    // Create two FULL backups and a DIFF off the second FULL
+    let full1 = dir.join("full1.bak");
+    let full2 = dir.join("full2.bak");
+    let diff2 = dir.join("diff2.bak");
+    exec(
+        &mut engine,
+        &format!("BACKUP DATABASE ErrDb TO DISK = N'{}';", sql_str(&full1)),
+    );
+    exec(
+        &mut engine,
+        &format!("BACKUP DATABASE ErrDb TO DISK = N'{}';", sql_str(&full2)),
+    );
+    exec(
+        &mut engine,
+        &format!(
+            "BACKUP DATABASE ErrDb TO DISK = N'{}' WITH DIFFERENTIAL;",
+            sql_str(&diff2)
+        ),
+    );
+
+    // 3. DIFF restore onto ONLINE database -> Msg 3117
+    exec(&mut engine, "CREATE DATABASE OnlineDst;");
+    let err = exec_err(
+        &mut engine,
+        &format!(
+            "RESTORE DATABASE OnlineDst FROM DISK = N'{}' WITH RECOVERY;",
+            sql_str(&diff2)
+        ),
+    );
+    assert_sql_err_number(&err, 3117);
+
+    // 4. DIFF restore whose base LSN does not match restored FULL -> Msg 3136
+    exec(
+        &mut engine,
+        &format!(
+            "RESTORE DATABASE MismatchDst FROM DISK = N'{}' WITH NORECOVERY;",
+            sql_str(&full1)
+        ),
+    );
+    let err = exec_err(
+        &mut engine,
+        &format!(
+            "RESTORE DATABASE MismatchDst FROM DISK = N'{}' WITH RECOVERY;",
+            sql_str(&diff2)
+        ),
+    );
+    assert_sql_err_number(&err, 3136);
+
+    // 5. Truncated backup file -> HEADERONLY returns '*** INCOMPLETE ***', others Msg 3013
+    let raw = fs::read(&full1).expect("read full1");
+    let truncated = dir.join("truncated.bak");
+    fs::write(&truncated, &raw[..raw.len() - 10]).expect("write truncated");
+    let trunc_sql = sql_str(&truncated);
+
+    let hdr = query(
+        &mut engine,
+        &format!("RESTORE HEADERONLY FROM DISK = N'{trunc_sql}';"),
+    );
+    assert_eq!(hdr.rows.len(), 1);
+    assert_eq!(
+        hdr.rows[0][col_index(&hdr, "BackupName")],
+        Value::NVarChar("*** INCOMPLETE ***".to_string())
+    );
+    assert_sql_err_number(
+        &exec_err(
+            &mut engine,
+            &format!("RESTORE VERIFYONLY FROM DISK = N'{trunc_sql}' WITH CHECKSUM;"),
+        ),
+        3013,
+    );
+    assert_sql_err_number(
+        &exec_err(
+            &mut engine,
+            &format!("RESTORE FILELISTONLY FROM DISK = N'{trunc_sql}';"),
+        ),
+        3013,
+    );
+
+    // 6. Bit-flipped backup file -> HEADERONLY returns '*** INCOMPLETE ***', VERIFYONLY Msg 3013
+    let mut corrupt_bytes = raw.clone();
+    let mid = corrupt_bytes.len() / 2;
+    corrupt_bytes[mid] ^= 0xFF;
+    let corrupt = dir.join("corrupt.bak");
+    fs::write(&corrupt, &corrupt_bytes).expect("write corrupt");
+    let corrupt_sql = sql_str(&corrupt);
+
+    let hdr2 = query(
+        &mut engine,
+        &format!("RESTORE HEADERONLY FROM DISK = N'{corrupt_sql}';"),
+    );
+    assert_eq!(
+        hdr2.rows[0][col_index(&hdr2, "BackupName")],
+        Value::NVarChar("*** INCOMPLETE ***".to_string())
+    );
+    assert_sql_err_number(
+        &exec_err(
+            &mut engine,
+            &format!("RESTORE VERIFYONLY FROM DISK = N'{corrupt_sql}' WITH CHECKSUM;"),
+        ),
+        3013,
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_variable_paths_sp_executesql_and_supporting_dmvs_and_procs() {
+    let dir = temp_dir("dmvs_and_vars");
+    let bak = dir.join("var_test.bak");
+    let bak_sql = sql_str(&bak);
+
+    let mut engine = Engine::new();
+    exec(
+        &mut engine,
+        "CREATE DATABASE VarDb;
+         ALTER DATABASE VarDb SET RECOVERY SIMPLE WITH NO_WAIT;
+         USE VarDb;
+         DBCC SHRINKFILE ('VarDb_log', 1);
+         USE master;",
+    );
+
+    // Parameterized variable path & DB name
+    exec(
+        &mut engine,
+        &format!(
+            "DECLARE @db SYSNAME = N'VarDb';
+             DECLARE @p NVARCHAR(400) = N'{bak_sql}';
+             BACKUP DATABASE @db TO DISK = @p WITH INIT;
+             RESTORE VERIFYONLY FROM DISK = @p;"
+        ),
+    );
+    assert!(bak.exists());
+
+    // SERVERPROPERTY default paths
+    let props = query(
+        &mut engine,
+        "SELECT SERVERPROPERTY('InstanceDefaultDataPath'),
+                SERVERPROPERTY('InstanceDefaultLogPath'),
+                SERVERPROPERTY('InstanceDefaultBackupPath');",
+    );
+    assert_eq!(props.rows.len(), 1);
+    assert!(!props.rows[0][0].is_null());
+    assert!(!props.rows[0][1].is_null());
+    assert!(!props.rows[0][2].is_null());
+
+    // sys.master_files + CROSS APPLY sys.dm_os_volume_stats
+    let vol = query(
+        &mut engine,
+        "SELECT mf.name, vs.volume_mount_point, vs.total_bytes, vs.available_bytes
+         FROM sys.master_files AS mf
+         CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) AS vs
+         WHERE mf.database_id = DB_ID('VarDb');",
+    );
+    assert_eq!(vol.rows.len(), 2);
+    assert!(!vol.rows[0][1].is_null());
+
+    // sys.xp_delete_files removes matching glob and preserves non-matching files
+    let keep = dir.join("keep.txt");
+    fs::write(&keep, b"keep").expect("write keep");
+    let glob_pattern = sql_str(&dir.join("*.bak"));
+    exec(
+        &mut engine,
+        &format!("EXEC master.sys.xp_delete_files N'{glob_pattern}';"),
+    );
+    assert!(!bak.exists(), "xp_delete_files should remove *.bak");
+    assert!(keep.exists(), "xp_delete_files should keep non-matching files");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── MTF 1.0 (Microsoft SQL Server .bak) clean-room parser tests ──
+
+fn encode_mtf_datetime(y: u16, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> [u8; 5] {
+    let v: u64 = (((y as u64) & 0x3FFF) << 26)
+        | (((mo as u64) & 0x0F) << 22)
+        | (((d as u64) & 0x1F) << 17)
+        | (((h as u64) & 0x1F) << 12)
+        | (((mi as u64) & 0x3F) << 6)
+        | ((s as u64) & 0x3F);
+    [
+        ((v >> 32) & 0xFF) as u8,
+        ((v >> 24) & 0xFF) as u8,
+        ((v >> 16) & 0xFF) as u8,
+        ((v >> 8) & 0xFF) as u8,
+        (v & 0xFF) as u8,
+    ]
+}
+
+fn mtf_xor(bytes: &[u8]) -> u16 {
+    let mut sum = 0u16;
+    for c in bytes.as_chunks::<2>().0 {
+        sum ^= u16::from_le_bytes(*c);
+    }
+    sum
+}
+
+fn encode_utf16le(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+}
+
+fn build_mtf_dblk(
+    tag: &[u8; 4],
+    fixed_len: usize,
+    flb: usize,
+    strings: &[(usize, &str)],
+    fill_fixed: impl FnOnce(&mut [u8]),
+    streams: &[(&[u8; 4], &[u8])],
+) -> Vec<u8> {
+    let mut blk = vec![0u8; fixed_len.max(52)];
+    blk[0..4].copy_from_slice(tag);
+    blk[48] = 2; // UTF-16LE strings
+    fill_fixed(&mut blk);
+
+    // Append strings and write MTF_TAPE_ADDRESS (size: u16, offset: u16)
+    for &(addr_off, text) in strings {
+        let off = blk.len() as u16;
+        let enc = encode_utf16le(text);
+        let sz = enc.len() as u16;
+        blk[addr_off..addr_off + 2].copy_from_slice(&sz.to_le_bytes());
+        blk[addr_off + 2..addr_off + 4].copy_from_slice(&off.to_le_bytes());
+        blk.extend_from_slice(&enc);
+    }
+    // 4-byte align before first stream
+    while !blk.len().is_multiple_of(4) {
+        blk.push(0);
+    }
+    let first_event = blk.len() as u16;
+    blk[8..10].copy_from_slice(&first_event.to_le_bytes());
+    let cksum = mtf_xor(&blk[0..50]);
+    blk[50..52].copy_from_slice(&cksum.to_le_bytes());
+
+    // Append streams
+    for &(sid, payload) in streams {
+        let mut shdr = [0u8; 22];
+        shdr[0..4].copy_from_slice(sid);
+        shdr[8..16].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        let sck = mtf_xor(&shdr[0..20]);
+        shdr[20..22].copy_from_slice(&sck.to_le_bytes());
+        blk.extend_from_slice(&shdr);
+        blk.extend_from_slice(payload);
+        while !blk.len().is_multiple_of(4) {
+            blk.push(0);
+        }
+    }
+
+    // Emit SPAD stream to align to next FLB boundary
+    let cur = blk.len();
+    let target = (cur + 22).div_ceil(flb) * flb;
+    let pad_len = target - (cur + 22);
+    let mut spad = [0u8; 22];
+    spad[0..4].copy_from_slice(b"SPAD");
+    spad[8..16].copy_from_slice(&(pad_len as u64).to_le_bytes());
+    let sck = mtf_xor(&spad[0..20]);
+    spad[20..22].copy_from_slice(&sck.to_le_bytes());
+    blk.extend_from_slice(&spad);
+    blk.resize(target, 0);
+    blk
+}
+
+fn build_sample_sqlserver_mtf_bak() -> Vec<u8> {
+    let flb = 1024usize;
+    let mut out = Vec::new();
+
+    // 1. TAPE header
+    out.extend_from_slice(&build_mtf_dblk(
+        b"TAPE",
+        0x5E,
+        flb,
+        &[(0x44, "SQLServerMedia"), (0x50, "Microsoft SQL Server")],
+        |b| {
+            b[0x54..0x56].copy_from_slice(&(flb as u16).to_le_bytes());
+            b[0x5D] = 1; // MTF major version
+        },
+        &[],
+    ));
+
+    // 2. Backup Set #1 (SSET + VOLB + MQDA stream + ESET)
+    let mqda_data = vec![0xABu8; 16384]; // 2 x 8KB pages
+    out.extend_from_slice(&build_mtf_dblk(
+        b"SSET",
+        0x62,
+        flb,
+        &[
+            (0x40, "ProdDb-Full Database Backup"),
+            (0x44, "Nightly full"),
+            (0x4C, "CONTOSO\\sqlsvc"),
+        ],
+        |b| {
+            b[0x3E..0x40].copy_from_slice(&1u16.to_le_bytes()); // Position = 1
+            b[0x58..0x5D].copy_from_slice(&encode_mtf_datetime(2026, 6, 15, 2, 30, 0));
+            b[0x5D] = 16; // SQL Server 2022 major
+            b[0x5E] = 0;
+        },
+        &[(b"MQDA", &mqda_data)],
+    ));
+    out.extend_from_slice(&build_mtf_dblk(
+        b"VOLB",
+        0x48,
+        flb,
+        &[(0x3C, "ProdDb"), (0x40, "SQLPROD01")],
+        |_| {},
+        &[],
+    ));
+    out.extend_from_slice(&build_mtf_dblk(
+        b"ESET",
+        0x54,
+        flb,
+        &[],
+        |b| {
+            b[0x4C..0x51].copy_from_slice(&encode_mtf_datetime(2026, 6, 15, 2, 35, 0));
+        },
+        &[],
+    ));
+
+    // 3. Backup Set #2 on same media
+    out.extend_from_slice(&build_mtf_dblk(
+        b"SSET",
+        0x62,
+        flb,
+        &[
+            (0x40, "ProdDb-Second Backup"),
+            (0x44, "Second set"),
+            (0x4C, "sa"),
+        ],
+        |b| {
+            b[0x3E..0x40].copy_from_slice(&2u16.to_le_bytes()); // Position = 2
+            b[0x58..0x5D].copy_from_slice(&encode_mtf_datetime(2026, 6, 15, 14, 0, 0));
+            b[0x5D] = 16;
+        },
+        &[(b"MQDA", &[0u8; 8192])],
+    ));
+    out.extend_from_slice(&build_mtf_dblk(
+        b"ESET",
+        0x54,
+        flb,
+        &[],
+        |b| {
+            b[0x4C..0x51].copy_from_slice(&encode_mtf_datetime(2026, 6, 15, 14, 2, 0));
+        },
+        &[],
+    ));
+
+    out
+}
+
+#[test]
+fn test_mtf_sql_server_bak_headeronly_filelistonly_and_verifyonly() {
+    let dir = temp_dir("mtf_sqlserver");
+    let bak = dir.join("sqlserver_real_mtf.bak");
+    let mtf_bytes = build_sample_sqlserver_mtf_bak();
+    fs::write(&bak, &mtf_bytes).expect("write mtf bak");
+    let bak_sql = sql_str(&bak);
+
+    let mut engine = Engine::new();
+
+    // RESTORE HEADERONLY returns both backup sets on the MTF media
+    let hdr = query(
+        &mut engine,
+        &format!("RESTORE HEADERONLY FROM DISK = N'{bak_sql}';"),
+    );
+    assert_eq!(hdr.rows.len(), 2);
+    assert_eq!(
+        hdr.rows[0][col_index(&hdr, "BackupName")],
+        Value::NVarChar("ProdDb-Full Database Backup".to_string())
+    );
+    assert_eq!(
+        hdr.rows[0][col_index(&hdr, "DatabaseName")],
+        Value::NVarChar("ProdDb".to_string())
+    );
+    assert_eq!(
+        hdr.rows[0][col_index(&hdr, "ServerName")],
+        Value::NVarChar("SQLPROD01".to_string())
+    );
+    assert_eq!(
+        hdr.rows[0][col_index(&hdr, "UserName")],
+        Value::NVarChar("CONTOSO\\sqlsvc".to_string())
+    );
+    assert_eq!(
+        hdr.rows[0][col_index(&hdr, "Position")],
+        Value::SmallInt(1)
+    );
+    assert_eq!(
+        hdr.rows[0][col_index(&hdr, "BackupSize")],
+        Value::BigInt(16384)
+    );
+    assert_eq!(
+        hdr.rows[1][col_index(&hdr, "Position")],
+        Value::SmallInt(2)
+    );
+
+    // RESTORE FILELISTONLY returns data + log file entries
+    let fl = query(
+        &mut engine,
+        &format!("RESTORE FILELISTONLY FROM DISK = N'{bak_sql}';"),
+    );
+    assert_eq!(fl.rows.len(), 2);
+    assert_eq!(
+        fl.rows[0][col_index(&fl, "LogicalName")],
+        Value::NVarChar("ProdDb".to_string())
+    );
+
+    // RESTORE VERIFYONLY validates MTF block & stream checksums
+    exec(
+        &mut engine,
+        &format!("RESTORE VERIFYONLY FROM DISK = N'{bak_sql}';"),
+    );
+
+    // RESTORE DATABASE reports clear Msg 3013 explaining MDF page restore is not yet implemented
+    let restore_err = exec_err(
+        &mut engine,
+        &format!("RESTORE DATABASE ProdDbCopy FROM DISK = N'{bak_sql}';"),
+    );
+    assert_sql_err_number(&restore_err, 3013);
+
+    // Corrupt a byte in the TAPE header -> checksum mismatch -> HEADERONLY '*** INCOMPLETE ***', VERIFYONLY Msg 3013
+    let mut bad = mtf_bytes.clone();
+    bad[10] ^= 0xFF;
+    let bad_bak = dir.join("sqlserver_corrupt_mtf.bak");
+    fs::write(&bad_bak, &bad).expect("write corrupt mtf");
+    let bad_sql = sql_str(&bad_bak);
+
+    let bad_hdr = query(
+        &mut engine,
+        &format!("RESTORE HEADERONLY FROM DISK = N'{bad_sql}';"),
+    );
+    assert_eq!(
+        bad_hdr.rows[0][col_index(&bad_hdr, "BackupName")],
+        Value::NVarChar("*** INCOMPLETE ***".to_string())
+    );
+    assert_sql_err_number(
+        &exec_err(
+            &mut engine,
+            &format!("RESTORE VERIFYONLY FROM DISK = N'{bad_sql}';"),
+        ),
+        3013,
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── End-to-end MTF + 8KB MDF page RESTORE DATABASE test ──
+
+fn build_mdf_primary_record(
+    fixed_data: &[u8],
+    num_cols: u16,
+    null_cols: &[usize],
+    var_cols: &[&[u8]],
+) -> Vec<u8> {
+    let mut status_a: u8 = 0x10; // has_null_bitmap
+    if !var_cols.is_empty() {
+        status_a |= 0x20; // has_var_cols
+    }
+    let fixed_end = (4 + fixed_data.len()) as u16;
+    let mut rec = Vec::new();
+    rec.push(status_a);
+    rec.push(0x00); // status_b
+    rec.extend_from_slice(&fixed_end.to_le_bytes());
+    rec.extend_from_slice(fixed_data);
+
+    // Null bitmap
+    rec.extend_from_slice(&num_cols.to_le_bytes());
+    let mut bm = vec![0u8; (num_cols as usize).div_ceil(8)];
+    for &c in null_cols {
+        bm[c / 8] |= 1 << (c % 8);
+    }
+    rec.extend_from_slice(&bm);
+
+    // Variable columns
+    if !var_cols.is_empty() {
+        rec.extend_from_slice(&(var_cols.len() as u16).to_le_bytes());
+        let var_data_start = rec.len() + var_cols.len() * 2;
+        let mut cursor = var_data_start;
+        for v in var_cols {
+            cursor += v.len();
+            rec.extend_from_slice(&(cursor as u16).to_le_bytes());
+        }
+        for v in var_cols {
+            rec.extend_from_slice(v);
+        }
+    }
+    rec
+}
+
+fn build_mdf_data_page(obj_id: u32, index_id: u16, page_id: u32, records: &[Vec<u8>]) -> Vec<u8> {
+    let mut page = vec![0u8; 8192];
+    page[0] = 1; // m_headerVersion
+    page[1] = 1; // m_type = DATA_PAGE
+    page[3] = 0; // m_level = 0 (leaf)
+    page[6..8].copy_from_slice(&index_id.to_le_bytes());
+    page[22..24].copy_from_slice(&(records.len() as u16).to_le_bytes());
+    page[24..28].copy_from_slice(&obj_id.to_le_bytes());
+    page[32..36].copy_from_slice(&page_id.to_le_bytes());
+    page[36..38].copy_from_slice(&1u16.to_le_bytes()); // m_fileId = 1
+
+    let mut cur = 96usize;
+    for (i, rec) in records.iter().enumerate() {
+        page[cur..cur + rec.len()].copy_from_slice(rec);
+        let slot_pos = 8192 - 2 * (i + 1);
+        page[slot_pos..slot_pos + 2].copy_from_slice(&(cur as u16).to_le_bytes());
+        cur += rec.len();
+    }
+    page
+}
+
+#[test]
+fn test_mtf_mdf_page_restore_database_end_to_end() {
+    let dir = temp_dir("mtf_mdf_e2e");
+    let bak = dir.join("real_mdf_pages.bak");
+
+    let user_table_id: i32 = 1001;
+    let rowset_id: i64 = 72057594043105280;
+    let page_obj_id: u32 = 777;
+    let page_index_id: u16 = 1;
+    let alloc_unit_id: u64 = ((page_index_id as u64) << 48) | ((page_obj_id as u64) << 16);
+
+    // 1. sys.sysschobjs (m_objId = 34): table dbo.Users (id = 1001, nsid = 1, type = "U ")
+    let mut sch_fixed = vec![0u8; 44];
+    sch_fixed[0..4].copy_from_slice(&user_table_id.to_le_bytes());
+    sch_fixed[4..8].copy_from_slice(&1i32.to_le_bytes()); // dbo
+    sch_fixed[13..15].copy_from_slice(b"U ");
+    let sch_rec = build_mdf_primary_record(&sch_fixed, 12, &[], &[&encode_utf16le("Users")]);
+    let page_sysschobjs = build_mdf_data_page(34, 1, 10, &[sch_rec]);
+
+    // 2. sys.syscolpars (m_objId = 41): Id INT, Age SMALLINT, Active BIT, Score BIGINT, Name NVARCHAR(50), Email VARCHAR(100)
+    let make_col = |colid: i32, xtype: u8, length: i16, nullable: bool, name: &str| {
+        let mut f = vec![0u8; 41];
+        f[0..4].copy_from_slice(&user_table_id.to_le_bytes());
+        f[4..6].copy_from_slice(&0i16.to_le_bytes()); // number = 0
+        f[6..10].copy_from_slice(&colid.to_le_bytes());
+        f[10] = xtype;
+        f[15..17].copy_from_slice(&length.to_le_bytes());
+        f[23..27].copy_from_slice(&(if nullable { 1i32 } else { 0i32 }).to_le_bytes());
+        build_mdf_primary_record(&f, 15, &[], &[&encode_utf16le(name)])
+    };
+    let col_recs = vec![
+        make_col(1, 56, 4, false, "Id"),
+        make_col(2, 52, 2, true, "Age"),
+        make_col(3, 104, 1, false, "Active"),
+        make_col(4, 127, 8, true, "Score"),
+        make_col(5, 231, 100, false, "Name"),
+        make_col(6, 167, 100, true, "Email"),
+    ];
+    let page_syscolpars = build_mdf_data_page(41, 1, 11, &col_recs);
+
+    // 3. sys.sysrowsets (m_objId = 5) & sys.sysallocunits (m_objId = 7)
+    let mut rs_fixed = vec![0u8; 20];
+    rs_fixed[0..8].copy_from_slice(&rowset_id.to_le_bytes());
+    rs_fixed[9..13].copy_from_slice(&user_table_id.to_le_bytes());
+    rs_fixed[13..17].copy_from_slice(&1i32.to_le_bytes()); // clustered index
+    let page_sysrowsets =
+        build_mdf_data_page(5, 1, 12, &[build_mdf_primary_record(&rs_fixed, 5, &[], &[])]);
+
+    let mut au_fixed = vec![0u8; 20];
+    au_fixed[0..8].copy_from_slice(&alloc_unit_id.to_le_bytes());
+    au_fixed[8] = 1; // IN_ROW_DATA
+    au_fixed[9..17].copy_from_slice(&rowset_id.to_le_bytes());
+    let page_sysallocunits =
+        build_mdf_data_page(7, 1, 13, &[build_mdf_primary_record(&au_fixed, 4, &[], &[])]);
+
+    // 4. User data page for dbo.Users with 2 rows (including NULLs + packed BIT)
+    let mut row1_fixed = Vec::new();
+    row1_fixed.extend_from_slice(&1i32.to_le_bytes()); // Id = 1
+    row1_fixed.extend_from_slice(&30i16.to_le_bytes()); // Age = 30
+    row1_fixed.push(0x01); // Active = 1 (bit 0)
+    row1_fixed.extend_from_slice(&100000i64.to_le_bytes()); // Score = 100000
+    let row1 = build_mdf_primary_record(
+        &row1_fixed,
+        6,
+        &[],
+        &[&encode_utf16le("Alice"), b"alice@example.com"],
+    );
+
+    let mut row2_fixed = Vec::new();
+    row2_fixed.extend_from_slice(&2i32.to_le_bytes()); // Id = 2
+    row2_fixed.extend_from_slice(&0i16.to_le_bytes()); // Age = NULL
+    row2_fixed.push(0x00); // Active = 0
+    row2_fixed.extend_from_slice(&500i64.to_le_bytes()); // Score = 500
+    let row2 = build_mdf_primary_record(
+        &row2_fixed,
+        6,
+        &[1, 5], // Age & Email are NULL
+        &[&encode_utf16le("Bob"), b""],
+    );
+
+    let page_users = build_mdf_data_page(page_obj_id, page_index_id, 100, &[row1, row2]);
+
+    // Concatenate all 8KB pages into the MTF MQDA stream
+    let mut mqda = Vec::new();
+    mqda.extend_from_slice(&page_sysschobjs);
+    mqda.extend_from_slice(&page_syscolpars);
+    mqda.extend_from_slice(&page_sysrowsets);
+    mqda.extend_from_slice(&page_sysallocunits);
+    mqda.extend_from_slice(&page_users);
+
+    let flb = 1024usize;
+    let mut mtf_bak = Vec::new();
+    mtf_bak.extend_from_slice(&build_mtf_dblk(
+        b"TAPE",
+        0x5E,
+        flb,
+        &[(0x44, "MdfE2EMedia"), (0x50, "Microsoft SQL Server")],
+        |b| {
+            b[0x54..0x56].copy_from_slice(&(flb as u16).to_le_bytes());
+            b[0x5D] = 1;
+        },
+        &[],
+    ));
+    mtf_bak.extend_from_slice(&build_mtf_dblk(
+        b"SSET",
+        0x62,
+        flb,
+        &[(0x40, "MdfDemo-Full"), (0x4C, "sa")],
+        |b| {
+            b[0x3E..0x40].copy_from_slice(&1u16.to_le_bytes());
+            b[0x58..0x5D].copy_from_slice(&encode_mtf_datetime(2026, 6, 15, 12, 0, 0));
+            b[0x5D] = 16;
+        },
+        &[(b"MQDA", &mqda)],
+    ));
+    mtf_bak.extend_from_slice(&build_mtf_dblk(
+        b"VOLB",
+        0x48,
+        flb,
+        &[(0x3C, "MdfDemo"), (0x40, "SQL2022")],
+        |_| {},
+        &[],
+    ));
+    mtf_bak.extend_from_slice(&build_mtf_dblk(b"ESET", 0x54, flb, &[], |_| {}, &[]));
+
+    fs::write(&bak, &mtf_bak).expect("write mtf+mdf bak");
+    let bak_sql = sql_str(&bak);
+
+    // Restore directly into tsql-lite and query dbo.Users!
+    let mut engine = Engine::new();
+    exec(
+        &mut engine,
+        &format!("RESTORE DATABASE MdfRestored FROM DISK = N'{bak_sql}' WITH RECOVERY;"),
+    );
+
+    let res = query(
+        &mut engine,
+        "USE MdfRestored; SELECT Id, Age, Active, Score, Name, Email FROM dbo.Users ORDER BY Id;",
+    );
+    assert_eq!(res.rows.len(), 2);
+    assert_eq!(res.rows[0][0], Value::Int(1));
+    assert_eq!(res.rows[0][1], Value::SmallInt(30));
+    assert_eq!(res.rows[0][2], Value::Bit(true));
+    assert_eq!(res.rows[0][3], Value::BigInt(100000));
+    assert_eq!(res.rows[0][4], Value::NVarChar("Alice".to_string()));
+    assert_eq!(res.rows[0][5], Value::VarChar("alice@example.com".to_string()));
+
+    assert_eq!(res.rows[1][0], Value::Int(2));
+    assert_eq!(res.rows[1][1], Value::Null);
+    assert_eq!(res.rows[1][2], Value::Bit(false));
+    assert_eq!(res.rows[1][3], Value::BigInt(500));
+    assert_eq!(res.rows[1][4], Value::NVarChar("Bob".to_string()));
+    assert_eq!(res.rows[1][5], Value::Null);
+
+    let _ = fs::remove_dir_all(&dir);
+}

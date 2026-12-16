@@ -1,6 +1,7 @@
-use super::packet::PacketReader;
-use tsql_lite_core::types::Value;
+use super::packet::{PacketBuilder, PacketReader};
+use std::borrow::Cow;
 use std::io;
+use tsql_lite_core::types::Value;
 
 pub const INTNTYPE: u8 = 0x26;
 pub const GUIDTYPE: u8 = 0x24;
@@ -43,18 +44,70 @@ impl TypeInfo {
     }
 }
 
-fn encode_plp_bytes(payload: &[u8]) -> Vec<u8> {
+fn write_plp_bytes(b: &mut PacketBuilder, payload: &[u8]) {
     const CHUNK_SIZE: usize = 4_000;
-    let total_len = payload.len() as u64;
-    let num_chunks = payload.len().div_ceil(CHUNK_SIZE);
-    let mut buf = Vec::with_capacity(8 + payload.len() + num_chunks * 4 + 4);
-    buf.extend_from_slice(&total_len.to_le_bytes());
+    b.put_u64_le(payload.len() as u64);
     for chunk in payload.chunks(CHUNK_SIZE) {
-        buf.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-        buf.extend_from_slice(chunk);
+        b.put_u32_le(chunk.len() as u32);
+        b.put_bytes(chunk);
     }
-    buf.extend_from_slice(&0u32.to_le_bytes()); // PLP_TERMINATOR
-    buf
+    b.put_u32_le(0); // PLP_TERMINATOR
+}
+
+fn write_plp_utf16(b: &mut PacketBuilder, s: &str) {
+    const CHUNK_UNITS: usize = 2_000; // 4,000 bytes
+    let total_units = if s.is_ascii() {
+        s.len()
+    } else {
+        s.encode_utf16().count()
+    };
+    b.put_u64_le((total_units * 2) as u64);
+    if total_units == 0 {
+        b.put_u32_le(0);
+        return;
+    }
+    if s.is_ascii() {
+        for chunk in s.as_bytes().chunks(CHUNK_UNITS) {
+            b.put_u32_le((chunk.len() * 2) as u32);
+            for &byte in chunk {
+                b.put_u16_le(u16::from(byte));
+            }
+        }
+    } else {
+        let mut iter = s.encode_utf16();
+        let mut remaining = total_units;
+        while remaining > 0 {
+            let take = remaining.min(CHUNK_UNITS);
+            b.put_u32_le((take * 2) as u32);
+            for unit in iter.by_ref().take(take) {
+                b.put_u16_le(unit);
+            }
+            remaining -= take;
+        }
+    }
+    b.put_u32_le(0); // PLP_TERMINATOR
+}
+
+fn truncate_str_chars(s: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    if s.len() <= max_chars {
+        return s;
+    }
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
+fn value_as_str(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::Char(s) | Value::VarChar(s) | Value::NChar(s) | Value::NVarChar(s) => {
+            Cow::Borrowed(s.as_str())
+        }
+        _ => Cow::Owned(value.to_string_value()),
+    }
 }
 
 pub fn value_to_type_info(value: &Value) -> TypeInfo {
@@ -233,57 +286,95 @@ pub fn value_to_type_info(value: &Value) -> TypeInfo {
 }
 
 pub fn value_to_wire_bytes(value: &Value, ti: &TypeInfo) -> Vec<u8> {
+    let mut b = PacketBuilder::new();
+    write_value_wire_bytes(&mut b, value, ti);
+    b.into_vec()
+}
+
+pub fn write_value_wire_bytes(b: &mut PacketBuilder, value: &Value, ti: &TypeInfo) {
+    write_value_wire_bytes_inner(b, value, ti, None);
+}
+
+pub fn write_value_wire_bytes_with_textsize(
+    b: &mut PacketBuilder,
+    value: &Value,
+    ti: &TypeInfo,
+    textsize: usize,
+) {
+    write_value_wire_bytes_inner(b, value, ti, Some(textsize));
+}
+
+fn write_value_wire_bytes_inner(
+    b: &mut PacketBuilder,
+    value: &Value,
+    ti: &TypeInfo,
+    textsize: Option<usize>,
+) {
     if value.is_null() {
         if ti.is_plp() || ti.tds_type == XMLTYPE {
-            return 0xFFFF_FFFF_FFFF_FFFFu64.to_le_bytes().to_vec();
+            b.put_u64_le(0xFFFF_FFFF_FFFF_FFFF);
+            return;
         }
         match ti.tds_type {
             BIGVARCHARTYPE | BIGCHARTYPE | NVARCHARTYPE | NCHARTYPE | BIGVARBINARYTYPE
             | BIGBINARYTYPE => {
-                return vec![0xFF, 0xFF];
+                b.put_bytes(&[0xFF, 0xFF]);
             }
-            _ => return vec![0x00],
+            _ => {
+                b.put_u8(0x00);
+            }
         }
+        return;
     }
 
     match ti.tds_type {
         BITNTYPE => {
-            let b = match value {
-                Value::Bit(b) => *b,
+            let bit = match value {
+                Value::Bit(v) => *v,
                 _ => value.to_integer_i64().unwrap_or(0) != 0,
             };
-            vec![0x01, if b { 0x01 } else { 0x00 }]
+            b.put_bytes(&[0x01, if bit { 0x01 } else { 0x00 }]);
         }
         INTNTYPE => {
             let len = ti.length_prefix[0];
-            let mut buf = vec![len];
+            b.put_u8(len);
             let v = value.to_integer_i64().unwrap_or(0);
             match len {
-                1 => buf.push(v as u8),
-                2 => buf.extend_from_slice(&(v as i16).to_le_bytes()),
-                4 => buf.extend_from_slice(&(v as i32).to_le_bytes()),
-                8 => buf.extend_from_slice(&v.to_le_bytes()),
+                1 => {
+                    b.put_u8(v as u8);
+                }
+                2 => {
+                    b.put_bytes(&(v as i16).to_le_bytes());
+                }
+                4 => {
+                    b.put_i32_le(v as i32);
+                }
+                8 => {
+                    b.put_i64_le(v);
+                }
                 _ => {}
             }
-            buf
         }
         FLTNTYPE => {
             let len = ti.length_prefix[0];
-            let mut buf = vec![len];
+            b.put_u8(len);
             let f = match value {
                 Value::Float(bits) => f64::from_bits(*bits),
                 _ => value.to_integer_i64().unwrap_or(0) as f64,
             };
             match len {
-                4 => buf.extend_from_slice(&(f as f32).to_le_bytes()),
-                8 => buf.extend_from_slice(&f.to_le_bytes()),
+                4 => {
+                    b.put_bytes(&(f as f32).to_le_bytes());
+                }
+                8 => {
+                    b.put_bytes(&f.to_le_bytes());
+                }
                 _ => {}
             }
-            buf
         }
         NUMERICNTYPE | DECIMALNTYPE => {
             let len = ti.length_prefix[0];
-            let mut buf = vec![len];
+            b.put_u8(len);
             let target_scale = ti.scale.unwrap_or(0);
             let raw = match value {
                 Value::Decimal(r, s) => {
@@ -299,19 +390,17 @@ pub fn value_to_wire_bytes(value: &Value, ti: &TypeInfo) -> Vec<u8> {
             };
             let negative = raw < 0;
             let abs_val = raw.unsigned_abs();
-            buf.push(if negative { 0x00 } else { 0x01 });
+            b.put_u8(if negative { 0x00 } else { 0x01 });
             let limb_count = (len - 1) / 4;
             for i in 0..limb_count {
                 let shift = (i as u32) * 32;
                 let limb = ((abs_val >> shift) & 0xFFFFFFFF) as u32;
-                buf.extend_from_slice(&limb.to_le_bytes());
+                b.put_u32_le(limb);
             }
-            log::debug!("Decimal raw={}, bytes={:02X?}", raw, buf);
-            buf
         }
         MONEYNTYPE => {
             let len = ti.length_prefix[0];
-            let mut buf = vec![len];
+            b.put_u8(len);
             let m = match value {
                 Value::Money(v) => *v,
                 Value::SmallMoney(v) => *v as i128,
@@ -327,129 +416,138 @@ pub fn value_to_wire_bytes(value: &Value, ti: &TypeInfo) -> Vec<u8> {
                 _ => value.to_integer_i64().unwrap_or(0) as i128 * 10000,
             };
             match len {
-                4 => buf.extend_from_slice(&(m as i32).to_le_bytes()),
+                4 => {
+                    b.put_i32_le(m as i32);
+                }
                 8 => {
                     // MS-TDS 8-byte MONEY encodes high 32 bits FIRST, then low 32 bits (both LE).
                     let val64 = m as i64;
                     let high = (val64 >> 32) as i32;
                     let low = val64 as u32;
-                    buf.extend_from_slice(&high.to_le_bytes());
-                    buf.extend_from_slice(&low.to_le_bytes());
+                    b.put_i32_le(high);
+                    b.put_u32_le(low);
                 }
                 _ => {}
             }
-            buf
         }
         BIGVARCHARTYPE | BIGCHARTYPE | NVARCHARTYPE | NCHARTYPE => {
-            let s = value.to_string_value();
+            let s_cow = value_as_str(value);
+            let s = match (value, ti.tds_type, textsize) {
+                (Value::Char(_), BIGCHARTYPE, Some(ts))
+                | (Value::VarChar(_), BIGVARCHARTYPE, Some(ts)) => {
+                    truncate_str_chars(s_cow.as_ref(), ts)
+                }
+                (Value::NChar(_), NCHARTYPE, Some(ts))
+                | (Value::NVarChar(_), NVARCHARTYPE, Some(ts)) => {
+                    truncate_str_chars(s_cow.as_ref(), ts / 2)
+                }
+                _ => s_cow.as_ref(),
+            };
             let is_unicode = ti.tds_type == NVARCHARTYPE || ti.tds_type == NCHARTYPE;
             if is_unicode {
-                let mut raw = Vec::with_capacity(s.len() * 2);
-                for c in s.encode_utf16() {
-                    raw.extend_from_slice(&c.to_le_bytes());
-                }
                 if ti.is_plp() {
-                    encode_plp_bytes(&raw)
-                } else {
-                    if raw.len() > 8000 {
-                        raw.truncate(8000);
+                    write_plp_utf16(b, s);
+                } else if s.is_ascii() {
+                    let bytes = s.as_bytes();
+                    let take = bytes.len().min(4000);
+                    b.put_u16_le((take * 2) as u16);
+                    for &byte in &bytes[..take] {
+                        b.put_u16_le(u16::from(byte));
                     }
-                    let mut buf = Vec::with_capacity(2 + raw.len());
-                    buf.extend_from_slice(&(raw.len() as u16).to_le_bytes());
-                    buf.extend_from_slice(&raw);
-                    buf
+                } else {
+                    let len_pos = b.len();
+                    b.put_u16_le(0);
+                    let mut written_bytes: usize = 0;
+                    for unit in s.encode_utf16().take(4000) {
+                        b.put_u16_le(unit);
+                        written_bytes += 2;
+                    }
+                    b.patch_u16_le(len_pos, written_bytes as u16);
                 }
             } else {
                 let bytes = s.as_bytes();
                 if ti.is_plp() {
-                    encode_plp_bytes(bytes)
+                    write_plp_bytes(b, bytes);
                 } else {
-                    let slice = if bytes.len() > 8000 {
-                        &bytes[..8000]
-                    } else {
-                        bytes
-                    };
-                    let mut buf = Vec::with_capacity(2 + slice.len());
-                    buf.extend_from_slice(&(slice.len() as u16).to_le_bytes());
-                    buf.extend_from_slice(slice);
-                    buf
+                    let slice = &bytes[..bytes.len().min(8000)];
+                    b.put_u16_le(slice.len() as u16);
+                    b.put_bytes(slice);
                 }
             }
         }
         BIGVARBINARYTYPE | BIGBINARYTYPE => {
-            let bytes = match value {
-                Value::Binary(v) | Value::VarBinary(v) => v.clone(),
-                _ => value.to_string_value().as_bytes().to_vec(),
+            let owned_fallback;
+            let raw_bytes: &[u8] = match value {
+                Value::Binary(v) | Value::VarBinary(v) => v.as_slice(),
+                _ => {
+                    owned_fallback = value.to_string_value();
+                    owned_fallback.as_bytes()
+                }
+            };
+            let bytes = match (value, ti.tds_type, textsize) {
+                (Value::Binary(_), BIGBINARYTYPE, Some(ts))
+                | (Value::VarBinary(_), BIGVARBINARYTYPE, Some(ts)) => {
+                    &raw_bytes[..raw_bytes.len().min(ts)]
+                }
+                _ => raw_bytes,
             };
             if ti.is_plp() {
-                encode_plp_bytes(&bytes)
+                write_plp_bytes(b, bytes);
             } else {
-                let slice = if bytes.len() > 8000 {
-                    &bytes[..8000]
-                } else {
-                    bytes.as_slice()
-                };
-                let mut buf = Vec::with_capacity(2 + slice.len());
-                buf.extend_from_slice(&(slice.len() as u16).to_le_bytes());
-                buf.extend_from_slice(slice);
-                buf
+                let slice = &bytes[..bytes.len().min(8000)];
+                b.put_u16_le(slice.len() as u16);
+                b.put_bytes(slice);
             }
         }
         DATENTYPE => {
             let s = value.to_string_value();
             let days = parse_date_to_days_since_0001(&s);
-            let mut buf = vec![0x03];
-            buf.extend_from_slice(&days.to_le_bytes()[..3]);
-            buf
+            b.put_u8(0x03);
+            b.put_bytes(&days.to_le_bytes()[..3]);
         }
         TIMENTYPE => {
             let s = value.to_string_value();
             let ticks = parse_time_to_ticks(&s);
-            let mut buf = vec![0x05];
-            buf.extend_from_slice(&ticks.to_le_bytes()[..5]);
-            buf
+            b.put_u8(0x05);
+            b.put_bytes(&ticks.to_le_bytes()[..5]);
         }
         DATETIMNTYPE => {
             let s = value.to_string_value();
             let (days, ticks) = parse_datetime(&s);
-            let mut buf = vec![0x08];
-            buf.extend_from_slice(&days.to_le_bytes());
-            buf.extend_from_slice(&ticks.to_le_bytes());
-            buf
+            b.put_u8(0x08);
+            b.put_i32_le(days);
+            b.put_u32_le(ticks);
         }
         DATETIME2NTYPE => {
             let s = value.to_string_value();
             let (days, ticks) = parse_datetime2(&s);
-            let mut buf = vec![0x08];
-            buf.extend_from_slice(&ticks.to_le_bytes()[..5]);
-            buf.extend_from_slice(&days.to_le_bytes()[..3]);
-            buf
+            b.put_u8(0x08);
+            b.put_bytes(&ticks.to_le_bytes()[..5]);
+            b.put_bytes(&days.to_le_bytes()[..3]);
         }
         DATETIMEOFFSETNTYPE => {
             let s = value.to_string_value();
             let (utc_days, utc_ticks, offset_min) = parse_datetimeoffset_utc(&s);
-            let mut buf = vec![0x0A];
-            buf.extend_from_slice(&utc_ticks.to_le_bytes()[..5]);
-            buf.extend_from_slice(&utc_days.to_le_bytes()[..3]);
-            buf.extend_from_slice(&offset_min.to_le_bytes());
-            buf
+            b.put_u8(0x0A);
+            b.put_bytes(&utc_ticks.to_le_bytes()[..5]);
+            b.put_bytes(&utc_days.to_le_bytes()[..3]);
+            b.put_bytes(&offset_min.to_le_bytes());
         }
         XMLTYPE => {
-            let s = value.to_string_value();
-            let mut raw = Vec::with_capacity(s.len() * 2);
-            for c in s.encode_utf16() {
-                raw.extend_from_slice(&c.to_le_bytes());
-            }
-            encode_plp_bytes(&raw)
+            let s = value_as_str(value);
+            write_plp_utf16(b, s.as_ref());
         }
         GUIDTYPE => {
-            let s = value.to_string_value();
-            let bytes = parse_guid(&s);
-            let mut buf = vec![0x10];
-            buf.extend_from_slice(&bytes);
-            buf
+            let bytes = match value {
+                Value::UniqueIdentifier(u) => u.to_bytes_le(),
+                _ => parse_guid(&value.to_string_value()),
+            };
+            b.put_u8(0x10);
+            b.put_bytes(&bytes);
         }
-        _ => vec![0x00],
+        _ => {
+            b.put_u8(0x00);
+        }
     }
 }
 

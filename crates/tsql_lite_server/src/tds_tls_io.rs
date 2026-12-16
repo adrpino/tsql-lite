@@ -68,13 +68,20 @@ impl AsyncRead for TdsTlsIo {
             buf.put_slice(&available[..to_copy]);
             this.read_pos += to_copy;
             if this.read_pos >= this.read_buf.len() {
-                this.read_buf.clear();
+                if this.raw_mode.load(Ordering::Acquire) {
+                    this.read_buf = Vec::new();
+                } else {
+                    this.read_buf.clear();
+                }
                 this.read_pos = 0;
             }
             return Poll::Ready(Ok(()));
         }
 
         if this.raw_mode.load(Ordering::Acquire) {
+            if this.read_buf.capacity() > 0 {
+                this.read_buf = Vec::new();
+            }
             return Pin::new(&mut this.stream).poll_read(cx, buf);
         }
 
@@ -196,11 +203,14 @@ impl AsyncWrite for TdsTlsIo {
                     Poll::Pending => return Poll::Pending,
                 }
             }
-            this.write_buf.clear();
+            this.write_buf = Vec::new();
             this.write_pos = 0;
         }
 
         if this.raw_mode.load(Ordering::Acquire) {
+            if this.write_buf.capacity() > 0 {
+                this.write_buf = Vec::new();
+            }
             return Pin::new(&mut this.stream).poll_write(cx, buf);
         }
 
@@ -235,7 +245,7 @@ impl AsyncWrite for TdsTlsIo {
             }
         }
 
-        this.write_buf.clear();
+        this.write_buf = Vec::new();
         this.write_pos = 0;
         Poll::Ready(Ok(buf.len()))
     }
@@ -257,7 +267,7 @@ impl AsyncWrite for TdsTlsIo {
                 Poll::Pending => return Poll::Pending,
             }
         }
-        this.write_buf.clear();
+        this.write_buf = Vec::new();
         this.write_pos = 0;
         Pin::new(&mut this.stream).poll_flush(cx)
     }
@@ -361,5 +371,35 @@ mod tests {
         let mut expected = b"EFGHIJ".to_vec();
         expected.extend_from_slice(raw_tail);
         assert_eq!(rest, expected);
+        assert_eq!(io.read_buf.capacity(), 0);
+        assert_eq!(io.write_buf.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn tds_tls_io_releases_handshake_write_buffer_after_flush() {
+        let (mut peer, server_stream) = loopback_pair().await;
+        let raw_mode = Arc::new(AtomicBool::new(false));
+        let mut io = TdsTlsIo::new(server_stream, raw_mode.clone());
+
+        let payload = vec![0xABu8; 2048];
+        let writer = async {
+            io.write_all(&payload).await.unwrap();
+            io.flush().await.unwrap();
+        };
+        let reader = async {
+            let mut got = vec![0u8; TDS_HEADER_SIZE + payload.len()];
+            peer.read_exact(&mut got).await.unwrap();
+            got
+        };
+        let (_, framed) = tokio::join!(writer, reader);
+        assert_eq!(&framed[TDS_HEADER_SIZE..], payload.as_slice());
+        assert_eq!(io.write_buf.capacity(), 0);
+
+        raw_mode.store(true, Ordering::Release);
+        peer.write_all(b"raw").await.unwrap();
+        let mut buf = [0u8; 3];
+        io.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"raw");
+        assert_eq!(io.read_buf.capacity(), 0);
     }
 }

@@ -290,7 +290,7 @@ impl Storage for InMemoryStorage {
         }
         if self.is_unshared() {
             if let Some(rows) = Arc::make_mut(&mut self.base).get_mut(&table_id) {
-                Arc::make_mut(rows).clear();
+                *rows = Arc::new(Vec::new());
             }
         } else {
             self.delta.insert(table_id, Some(Arc::new(Vec::new())));
@@ -534,5 +534,34 @@ impl CheckpointableStorage for InMemoryStorage {
 
     fn clone_checkpointable(&self) -> Box<dyn CheckpointableStorage> {
         Box::new(self.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_table_releases_backing_vec_capacity() {
+        let mut storage = InMemoryStorage::default();
+        storage.ensure_table(1).unwrap();
+        for i in 0..10_000i32 {
+            storage
+                .insert_row(
+                    1,
+                    StoredRow {
+                        values: vec![Value::Int(i)],
+                        deleted: false,
+                    },
+                )
+                .unwrap();
+        }
+        let peak_cap = storage.get_table(1).unwrap().capacity();
+        assert!(peak_cap >= 10_000);
+
+        storage.clear_table(1).unwrap();
+        let after = storage.get_table(1).unwrap();
+        assert!(after.is_empty());
+        assert_eq!(after.capacity(), 0);
     }
 }

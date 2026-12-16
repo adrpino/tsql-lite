@@ -299,6 +299,12 @@ pub(crate) fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// Format a SQL identifier inside DacFx `[...]` XML attribute syntax,
+/// escaping embedded `]` as `]]` and XML-escaping special characters.
+pub(crate) fn dac_bracket_ident(name: &str) -> String {
+    format!("[{}]", xml_escape(&name.replace(']', "]]")))
+}
+
 pub(crate) fn build_content_types_xml() -> String {
     concat!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
@@ -431,10 +437,10 @@ xmlns=\"http://schemas.microsoft.com/sqlserver/dac/Serialization/2012/02\">\n\
     schemas.sort_by_key(|s| s.to_ascii_lowercase());
     for s in &schemas {
         xml.push_str(&format!(
-            "    <Element Type=\"SqlSchema\" Name=\"[{}]\">\n\
+            "    <Element Type=\"SqlSchema\" Name=\"{}\">\n\
       <Relationship Name=\"Authorizer\"><Entry><References ExternalSource=\"BuiltIns\" Name=\"[dbo]\" /></Entry></Relationship>\n\
     </Element>\n",
-            xml_escape(s)
+            dac_bracket_ident(s)
         ));
     }
 
@@ -449,7 +455,7 @@ xmlns=\"http://schemas.microsoft.com/sqlserver/dac/Serialization/2012/02\">\n\
 
     for tbl in &tables {
         let schema = logical_schema_name(&tbl.schema_name);
-        let tbl_ref = format!("[{}].[{}]", xml_escape(schema), xml_escape(&tbl.name));
+        let tbl_ref = format!("{}.{}", dac_bracket_ident(schema), dac_bracket_ident(&tbl.name));
         xml.push_str(&format!(
             "    <Element Type=\"SqlTable\" Name=\"{}\">\n\
       <Property Name=\"IsAnsiNullsOn\" Value=\"True\" />\n\
@@ -461,7 +467,7 @@ xmlns=\"http://schemas.microsoft.com/sqlserver/dac/Serialization/2012/02\">\n\
             if col.computed_expr.is_some() {
                 continue;
             }
-            let col_ref = format!("{}.[{}]", tbl_ref, xml_escape(&col.name));
+            let col_ref = format!("{}.{}", tbl_ref, dac_bracket_ident(&col.name));
             xml.push_str(&format!(
                 "        <Entry><Element Type=\"SqlSimpleColumn\" Name=\"{}\">",
                 col_ref
@@ -495,10 +501,10 @@ xmlns=\"http://schemas.microsoft.com/sqlserver/dac/Serialization/2012/02\">\n\
             ""
         };
         xml.push_str(&format!(
-            "      <Relationship Name=\"Schema\"><Entry><References{} Name=\"[{}]\" /></Entry></Relationship>\n\
+            "      <Relationship Name=\"Schema\"><Entry><References{} Name=\"{}\" /></Entry></Relationship>\n\
     </Element>\n",
             schema_ext,
-            xml_escape(schema)
+            dac_bracket_ident(schema)
         ));
 
         // Primary key constraint
@@ -506,18 +512,18 @@ xmlns=\"http://schemas.microsoft.com/sqlserver/dac/Serialization/2012/02\">\n\
         if !pk_cols.is_empty() {
             let pk_name = format!("PK_{}_{}", schema, tbl.name);
             xml.push_str(&format!(
-                "    <Element Type=\"SqlPrimaryKeyConstraint\" Name=\"[{}].[{}]\">\n\
+                "    <Element Type=\"SqlPrimaryKeyConstraint\" Name=\"{}.{}\">\n\
       <Relationship Name=\"ColumnSpecifications\">\n",
-                xml_escape(schema),
-                xml_escape(&pk_name)
+                dac_bracket_ident(schema),
+                dac_bracket_ident(&pk_name)
             ));
             for c in pk_cols {
                 xml.push_str(&format!(
                     "        <Entry><Element Type=\"SqlIndexedColumnSpecification\">\
-<Relationship Name=\"Column\"><Entry><References Name=\"{}.[{}]\" /></Entry></Relationship>\
+<Relationship Name=\"Column\"><Entry><References Name=\"{}.{}\" /></Entry></Relationship>\
 </Element></Entry>\n",
                     tbl_ref,
-                    xml_escape(&c.name)
+                    dac_bracket_ident(&c.name)
                 ));
             }
             xml.push_str(&format!(
@@ -536,11 +542,11 @@ xmlns=\"http://schemas.microsoft.com/sqlserver/dac/Serialization/2012/02\">\n\
             continue;
         }
         xml.push_str(&format!(
-            "    <Element Type=\"SqlView\" Name=\"[{}].[{}]\">\n\
+            "    <Element Type=\"SqlView\" Name=\"{}.{}\">\n\
       <Property Name=\"QueryScript\"><![CDATA[{}]]></Property>\n\
     </Element>\n",
-            xml_escape(logical_schema_name(&v.schema)),
-            xml_escape(&v.name),
+            dac_bracket_ident(logical_schema_name(&v.schema)),
+            dac_bracket_ident(&v.name),
             def.replace("]]>", "]]]]><![CDATA[>")
         ));
     }
@@ -556,12 +562,12 @@ xmlns=\"http://schemas.microsoft.com/sqlserver/dac/Serialization/2012/02\">\n\
             crate::catalog::RoutineKind::Function { .. } => "SqlScalarFunction",
         };
         xml.push_str(&format!(
-            "    <Element Type=\"{}\" Name=\"[{}].[{}]\">\n\
+            "    <Element Type=\"{}\" Name=\"{}.{}\">\n\
       <Property Name=\"BodyScript\"><![CDATA[{}]]></Property>\n\
     </Element>\n",
             elem_type,
-            xml_escape(logical_schema_name(&r.schema)),
-            xml_escape(&r.name),
+            dac_bracket_ident(logical_schema_name(&r.schema)),
+            dac_bracket_ident(&r.name),
             def.replace("]]>", "]]]]><![CDATA[>")
         ));
     }
@@ -1198,7 +1204,7 @@ fn parse_bracketed_parts(name: &str) -> Vec<String> {
                     continue;
                 }
                 in_bracket = false;
-                parts.push(std::mem::take(&mut cur));
+                parts.push(xml_unescape(&std::mem::take(&mut cur)));
             } else {
                 cur.push(ch);
             }
@@ -1208,7 +1214,7 @@ fn parse_bracketed_parts(name: &str) -> Vec<String> {
         i += 1;
     }
     if !cur.is_empty() {
-        parts.push(cur);
+        parts.push(xml_unescape(&cur));
     }
     parts
 }
@@ -1849,5 +1855,20 @@ mod tests {
         assert_eq!(t.rows[0][0], Value::Int(10));
         assert_eq!(t.rows[0][2], Value::NVarChar("X".repeat(9000)));
         assert_eq!(t.rows[1][2], Value::Null);
+    }
+
+    #[test]
+    fn dac_bracket_ident_escapes_and_roundtrips_special_identifiers() {
+        let formatted = format!(
+            "{}.{}.{}",
+            dac_bracket_ident("edge"),
+            dac_bracket_ident("Weird&<Tbl>"),
+            dac_bracket_ident("A]B")
+        );
+        assert_eq!(formatted, "[edge].[Weird&amp;&lt;Tbl&gt;].[A]]B]");
+        assert_eq!(
+            parse_bracketed_parts(&formatted),
+            vec!["edge", "Weird&<Tbl>", "A]B"]
+        );
     }
 }

@@ -70,7 +70,7 @@ fn test_unique_constraint_enforcement() {
 }
 
 #[test]
-fn test_unique_allows_nulls() {
+fn test_unique_allows_single_null() {
     let mut engine = Engine::new();
     exec(
         &mut engine,
@@ -80,10 +80,10 @@ fn test_unique_allows_nulls() {
         &mut engine,
         "INSERT INTO dbo.t (id, email) VALUES (1, NULL)",
     );
-    exec(
-        &mut engine,
-        "INSERT INTO dbo.t (id, email) VALUES (2, NULL)",
-    );
+    // SQL Server UNIQUE constraints allow at most one NULL value (Error 2627 on second NULL).
+    let stmt = parse_sql("INSERT INTO dbo.t (id, email) VALUES (2, NULL)").unwrap();
+    let err = engine.execute(stmt).unwrap_err();
+    assert_eq!(err.number(), 2627);
     let r = query(&mut engine, "SELECT * FROM dbo.t");
-    assert_eq!(r.rows.len(), 2);
+    assert_eq!(r.rows.len(), 1);
 }

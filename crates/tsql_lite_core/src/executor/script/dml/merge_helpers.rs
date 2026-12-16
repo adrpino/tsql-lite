@@ -297,11 +297,15 @@ pub(crate) fn merge_apply_update_action(
         storage,
         clock,
     )?;
-    crate::executor::mutation::validation::enforce_foreign_keys_on_delete(
+    crate::executor::mutation::validation::enforce_foreign_keys_on_update(
         target_table,
         catalog,
         storage,
         target_row,
+        &temp_row,
+        row_index,
+        ctx,
+        clock,
     )?;
     crate::executor::mutation::validation::enforce_foreign_keys_on_insert(
         target_table,
@@ -327,19 +331,26 @@ pub(crate) fn merge_apply_update_action(
 pub(crate) fn merge_apply_delete_action(
     stmt: &MergeStmt,
     target_table: &TableDef,
+    ctx: &mut ExecutionContext<'_>,
     catalog: &mut dyn crate::catalog::Catalog,
     storage: &mut dyn crate::storage::Storage,
+    clock: &dyn crate::executor::clock::Clock,
     target_row: &StoredRow,
     updated_target_rows: &mut [StoredRow],
     row_index: usize,
     merge_output_rows: &mut Vec<crate::executor::mutation::MergeOutputRow>,
     deleted_rows_for_trigger: &mut Vec<StoredRow>,
 ) -> Result<(), DbError> {
-    crate::executor::mutation::validation::enforce_foreign_keys_on_delete(
+    let mut del_idx = std::collections::HashSet::with_capacity(1);
+    del_idx.insert(row_index);
+    crate::executor::mutation::validation::enforce_foreign_keys_on_delete_batch(
         target_table,
         catalog,
         storage,
-        target_row,
+        std::slice::from_ref(target_row),
+        &del_idx,
+        ctx,
+        clock,
     )?;
     if stmt.output.is_some() {
         merge_output_rows.push(crate::executor::mutation::MergeOutputRow {
@@ -556,8 +567,10 @@ pub(crate) fn merge_process_matched_phase(
                         merge_apply_delete_action(
                             stmt,
                             target_table,
+                            ctx,
                             catalog,
                             storage,
+                            clock,
                             &target_rows[i],
                             updated_target_rows,
                             i,
@@ -786,8 +799,10 @@ pub(crate) fn merge_process_not_matched_by_source_phase(
                     merge_apply_delete_action(
                         stmt,
                         target_table,
+                        ctx,
                         catalog,
                         storage,
+                        clock,
                         &target_row_snapshot,
                         updated_target_rows,
                         i,

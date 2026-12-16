@@ -523,6 +523,9 @@ impl<'a> ScriptExecutor<'a> {
                         enabled: true,
                         is_not_trusted: false,
                     };
+                    crate::executor::mutation::validation::validate_fk_set_default_columns(
+                        &table, &fk,
+                    )?;
                     crate::executor::mutation::validation::validate_foreign_key_on_rows(
                         &table,
                         &fk,

@@ -284,6 +284,10 @@ pub(crate) fn create_table(
         }
     }
 
+    for fk in &table.foreign_keys {
+        crate::executor::mutation::validation::validate_fk_set_default_columns(&table, fk)?;
+    }
+
     executor.catalog.register_table(table.clone());
     for (col_name, mask_fn) in column_masks {
         executor

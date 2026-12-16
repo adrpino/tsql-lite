@@ -31,6 +31,7 @@ pub fn all_suites() -> Vec<DiffSuite> {
         sp_msforeachtable_test_reset_parity(),
         verbatim_definitions_strict_checks_and_hash_in_parity(),
         generic_parity_matrices(),
+        fk_set_default_and_unique_batch_parity(),
     ]
 }
 
@@ -2276,6 +2277,246 @@ fn generic_parity_matrices() -> DiffSuite {
                 label: "string_split_null_input_and_null_separator_errors_214",
                 sql: "SELECT [value] FROM STRING_SPLIT(CAST(NULL AS NVARCHAR(MAX)), CAST(NULL AS NVARCHAR(1)));",
                 expected_code: Some(214),
+            },
+        ],
+    }
+}
+
+fn fk_set_default_and_unique_batch_parity() -> DiffSuite {
+    DiffSuite {
+        name: "fk_set_default_and_unique_batch_parity",
+        category: "Foreign Keys, SET DEFAULT & Batch UNIQUE/CPK",
+        min_sql_version: 15,
+        setup_batches: &[
+            "CREATE TABLE dbo.FkParents (
+                Id INT PRIMARY KEY,
+                Label NVARCHAR(50) NOT NULL
+            );
+            INSERT INTO dbo.FkParents VALUES (0, N'DefaultParent'), (1, N'Alpha'), (2, N'Beta'), (3, N'Gamma');
+
+            CREATE TABLE dbo.FkChildDefault (
+                Id INT PRIMARY KEY,
+                ParentId INT NOT NULL DEFAULT 0
+                    REFERENCES dbo.FkParents(Id) ON DELETE SET DEFAULT ON UPDATE SET DEFAULT
+            );
+            INSERT INTO dbo.FkChildDefault VALUES (10, 1), (11, 2), (12, 3);
+
+            CREATE TABLE dbo.FkChildMissingDefault (
+                Id INT PRIMARY KEY,
+                ParentId INT NOT NULL DEFAULT 999
+                    REFERENCES dbo.FkParents(Id) ON DELETE SET DEFAULT ON UPDATE SET DEFAULT
+            );
+            INSERT INTO dbo.FkChildMissingDefault VALUES (20, 3);
+
+            CREATE TABLE dbo.FkParentsNullable (Id INT PRIMARY KEY);
+            INSERT INTO dbo.FkParentsNullable VALUES (10), (20);
+            CREATE TABLE dbo.FkChildNoDefNullable (
+                Id INT PRIMARY KEY,
+                ParentId INT NULL REFERENCES dbo.FkParentsNullable(Id) ON DELETE SET DEFAULT
+            );
+            INSERT INTO dbo.FkChildNoDefNullable VALUES (1, 10);
+
+            CREATE TABLE dbo.FkParentsNotNull (Id INT PRIMARY KEY);
+            INSERT INTO dbo.FkParentsNotNull VALUES (10);
+
+            CREATE TABLE dbo.FkCascadeParent (Id INT PRIMARY KEY);
+            INSERT INTO dbo.FkCascadeParent VALUES (1), (2), (3);
+            CREATE TABLE dbo.FkCascadeChild (
+                K1 INT NOT NULL,
+                K2 INT NOT NULL,
+                ParentId INT NOT NULL REFERENCES dbo.FkCascadeParent(Id) ON DELETE CASCADE,
+                Code NVARCHAR(40) UNIQUE,
+                PRIMARY KEY (K1, K2)
+            );
+
+            CREATE TABLE dbo.FkCompParent (A INT NOT NULL, B INT NOT NULL, PRIMARY KEY (A, B));
+            INSERT INTO dbo.FkCompParent VALUES (0, 0), (1, 10), (2, 20);
+            CREATE TABLE dbo.FkCompChild (
+                Id INT PRIMARY KEY,
+                PA INT NOT NULL DEFAULT 0,
+                PB INT NOT NULL DEFAULT 0,
+                FOREIGN KEY (PA, PB) REFERENCES dbo.FkCompParent(A, B)
+                    ON DELETE SET DEFAULT ON UPDATE SET DEFAULT
+            );
+            INSERT INTO dbo.FkCompChild VALUES (1, 1, 10), (2, 2, 20);
+
+            CREATE TABLE dbo.FkSelfOrg (
+                Id INT PRIMARY KEY,
+                MgrId INT NULL REFERENCES dbo.FkSelfOrg(Id)
+            );
+
+            CREATE TABLE dbo.UqNullTest (
+                Id INT PRIMARY KEY,
+                Tag NVARCHAR(20) UNIQUE
+            );
+
+            CREATE TABLE dbo.FkAlterChild (
+                Id INT PRIMARY KEY,
+                ParentId INT NOT NULL
+            );
+
+            CREATE TABLE dbo.TombstoneItems (
+                Id INT PRIMARY KEY,
+                Code NVARCHAR(40) UNIQUE,
+                Payload NVARCHAR(MAX)
+            );
+            INSERT INTO dbo.TombstoneItems VALUES
+                (1, N'k1', REPLICATE(N'x', 2000)),
+                (2, N'k2', REPLICATE(N'y', 2000)),
+                (3, N'k3', REPLICATE(N'z', 2000));",
+        ],
+        steps: &[
+            // 1. ON DELETE SET DEFAULT applies column DEFAULT (0), not NULL
+            DiffStep::ExecOk {
+                label: "fk_on_delete_set_default_valid",
+                sql: "DELETE FROM dbo.FkParents WHERE Id = 1;",
+            },
+            // 2. ON UPDATE SET DEFAULT applies column DEFAULT (0), not NULL
+            DiffStep::ExecOk {
+                label: "fk_on_update_set_default_valid",
+                sql: "UPDATE dbo.FkParents SET Id = 22 WHERE Id = 2;",
+            },
+            DiffStep::Query {
+                label: "fk_verify_set_default_values",
+                sql: "SELECT Id, ParentId FROM dbo.FkChildDefault ORDER BY Id;",
+                ordered: true,
+            },
+            // 3. Deleting the default parent row itself fails with FK error 547 (would still reference 0)
+            DiffStep::ExpectErrCode {
+                label: "fk_on_delete_default_parent_itself_errors_547",
+                sql: "DELETE FROM dbo.FkParents WHERE Id = 0;",
+                expected_code: Some(547),
+            },
+            // 4. ON DELETE / ON UPDATE SET DEFAULT when DEFAULT value (999) does not exist in parent -> 547
+            DiffStep::ExpectErrCode {
+                label: "fk_on_delete_set_default_missing_parent_547",
+                sql: "DELETE FROM dbo.FkParents WHERE Id = 3;",
+                expected_code: Some(547),
+            },
+            DiffStep::ExpectErrCode {
+                label: "fk_on_update_set_default_missing_parent_547",
+                sql: "UPDATE dbo.FkParents SET Id = 33 WHERE Id = 3;",
+                expected_code: Some(547),
+            },
+            // 5. Nullable column with NO DEFAULT -> sets NULL on delete
+            DiffStep::ExecOk {
+                label: "fk_on_delete_set_default_nullable_no_default_sets_null",
+                sql: "DELETE FROM dbo.FkParentsNullable WHERE Id = 10;",
+            },
+            DiffStep::Query {
+                label: "fk_verify_nullable_no_default_is_null",
+                sql: "SELECT Id, ParentId FROM dbo.FkChildNoDefNullable ORDER BY Id;",
+                ordered: true,
+            },
+            // 6. NOT NULL column with NO DEFAULT cannot create SET DEFAULT FK -> Error 1762
+            DiffStep::ExpectErrCode {
+                label: "fk_create_set_default_notnull_no_default_errors_1762",
+                sql: "CREATE TABLE dbo.FkChildNoDefNotNull (
+                          Id INT PRIMARY KEY,
+                          ParentId INT NOT NULL REFERENCES dbo.FkParentsNotNull(Id) ON DELETE SET DEFAULT
+                      );",
+                expected_code: Some(1762),
+            },
+            // 7. Batch INSERT with FK + UNIQUE + composite PK + ON DELETE CASCADE
+            DiffStep::ExecOk {
+                label: "batch_insert_fk_unique_cpk_valid",
+                sql: "INSERT INTO dbo.FkCascadeChild (K1, K2, ParentId, Code) VALUES
+                        (1, 1, 1, N'A'),
+                        (1, 2, 1, N'B'),
+                        (2, 1, 2, N'C'),
+                        (2, 2, 3, NULL);",
+            },
+            DiffStep::ExpectErr {
+                label: "batch_insert_rejects_intra_batch_unique_dup",
+                sql: "INSERT INTO dbo.FkCascadeChild (K1, K2, ParentId, Code) VALUES
+                        (3, 1, 1, N'X'),
+                        (3, 2, 1, N'X');",
+            },
+            DiffStep::ExpectErr {
+                label: "batch_insert_rejects_intra_batch_cpk_dup",
+                sql: "INSERT INTO dbo.FkCascadeChild (K1, K2, ParentId, Code) VALUES
+                        (4, 1, 1, N'Y1'),
+                        (4, 1, 1, N'Y2');",
+            },
+            DiffStep::ExpectErrCode {
+                label: "batch_insert_rejects_missing_fk_parent_547",
+                sql: "INSERT INTO dbo.FkCascadeChild (K1, K2, ParentId, Code) VALUES
+                        (5, 1, 1, N'Z1'),
+                        (5, 2, 999, N'Z2');",
+                expected_code: Some(547),
+            },
+            DiffStep::ExecOk {
+                label: "fk_on_delete_cascade_multi_parent",
+                sql: "DELETE FROM dbo.FkCascadeParent WHERE Id IN (1, 2);",
+            },
+            DiffStep::Query {
+                label: "fk_verify_cascade_remaining_rows",
+                sql: "SELECT K1, K2, ParentId, Code FROM dbo.FkCascadeChild ORDER BY K1, K2;",
+                ordered: true,
+            },
+            // 8. Composite FK ON DELETE SET DEFAULT + ON UPDATE SET DEFAULT
+            DiffStep::ExecOk {
+                label: "fk_composite_on_delete_and_update_set_default",
+                sql: "DELETE FROM dbo.FkCompParent WHERE A = 1 AND B = 10;
+                      UPDATE dbo.FkCompParent SET B = 25 WHERE A = 2 AND B = 20;",
+            },
+            DiffStep::Query {
+                label: "fk_composite_verify_set_default_values",
+                sql: "SELECT Id, PA, PB FROM dbo.FkCompChild ORDER BY Id;",
+                ordered: true,
+            },
+            // 9. Self-referencing FK in a single multi-row batch INSERT
+            DiffStep::ExecOk {
+                label: "fk_self_referencing_batch_insert_valid",
+                sql: "INSERT INTO dbo.FkSelfOrg (Id, MgrId) VALUES (1, NULL), (2, 1), (3, 2);",
+            },
+            DiffStep::ExpectErrCode {
+                label: "fk_self_referencing_batch_insert_missing_parent_547",
+                sql: "INSERT INTO dbo.FkSelfOrg (Id, MgrId) VALUES (4, 999);",
+                expected_code: Some(547),
+            },
+            DiffStep::Query {
+                label: "fk_self_referencing_verify_rows",
+                sql: "SELECT Id, MgrId FROM dbo.FkSelfOrg ORDER BY Id;",
+                ordered: true,
+            },
+            // 10. UNIQUE single-NULL semantics + case/trailing-space canonicalization in batch INSERT
+            DiffStep::ExpectErrCode {
+                label: "unique_batch_rejects_two_nulls_2627",
+                sql: "INSERT INTO dbo.UqNullTest (Id, Tag) VALUES (1, NULL), (2, NULL);",
+                expected_code: Some(2627),
+            },
+            DiffStep::ExecOk {
+                label: "unique_batch_allows_single_null_and_value",
+                sql: "INSERT INTO dbo.UqNullTest (Id, Tag) VALUES (1, NULL), (2, N'abc');",
+            },
+            DiffStep::ExpectErrCode {
+                label: "unique_rejects_second_null_across_statements_2627",
+                sql: "INSERT INTO dbo.UqNullTest (Id, Tag) VALUES (3, NULL);",
+                expected_code: Some(2627),
+            },
+            DiffStep::ExpectErrCode {
+                label: "unique_rejects_case_and_trailing_space_duplicate_2627",
+                sql: "INSERT INTO dbo.UqNullTest (Id, Tag) VALUES (4, N'ABC   ');",
+                expected_code: Some(2627),
+            },
+            // 11. ALTER TABLE ADD CONSTRAINT SET DEFAULT on NOT NULL without DEFAULT -> Error 1762
+            DiffStep::ExpectErrCode {
+                label: "fk_alter_table_set_default_notnull_no_default_1762",
+                sql: "ALTER TABLE dbo.FkAlterChild ADD CONSTRAINT FK_AlterNoDef FOREIGN KEY (ParentId) REFERENCES dbo.FkParentsNotNull(Id) ON DELETE SET DEFAULT;",
+                expected_code: Some(1762),
+            },
+            // 12. Tombstone DELETE + re-insert reused PK/UNIQUE + UPDATE surviving row
+            DiffStep::ExecOk {
+                label: "tombstone_delete_reinsert_and_update",
+                sql: "DELETE FROM dbo.TombstoneItems WHERE Id IN (1, 2);
+                      INSERT INTO dbo.TombstoneItems VALUES (1, N'k1', N'reinserted'), (4, N'k4', N'fresh');
+                      UPDATE dbo.TombstoneItems SET Payload = N'updated' WHERE Id = 3;",
+            },
+            DiffStep::Query {
+                label: "tombstone_verify_surviving_and_reinserted_rows",
+                sql: "SELECT Id, Code, Payload FROM dbo.TombstoneItems ORDER BY Id;",
+                ordered: true,
             },
         ],
     }

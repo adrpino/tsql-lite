@@ -15,7 +15,7 @@ use super::query_source::{
 
 use super::output::build_output_result;
 use super::shared::{rowcount_limit, visit_target_rows};
-use super::validation::enforce_foreign_keys_on_delete;
+use super::validation::enforce_foreign_keys_on_delete_batch;
 use super::MutationExecutor;
 
 impl<'a> MutationExecutor<'a> {
@@ -262,6 +262,7 @@ impl<'a> MutationExecutor<'a> {
             .collect();
         let has_dirty = ctx.session.dirty_buffer.is_some();
         let mut deleted_rows_for_output = Vec::new();
+        let mut deleted_rows_for_fk = Vec::new();
         let rowcount_limit = rowcount_limit(ctx);
         let mut deleted_indices = HashSet::new();
         let deleted_count = visit_target_rows(
@@ -289,7 +290,7 @@ impl<'a> MutationExecutor<'a> {
                     self.clock,
                 )?;
                 if has_incoming_fks {
-                    enforce_foreign_keys_on_delete(&table, self.catalog, self.storage, stored_row)?;
+                    deleted_rows_for_fk.push(stored_row.clone());
                 }
                 crate::executor::temporal::archive_old_row_on_delete(
                     &table,
@@ -304,6 +305,17 @@ impl<'a> MutationExecutor<'a> {
                 Ok(())
             },
         )?;
+        if has_incoming_fks && !deleted_rows_for_fk.is_empty() {
+            enforce_foreign_keys_on_delete_batch(
+                &table,
+                self.catalog,
+                self.storage,
+                &deleted_rows_for_fk,
+                &deleted_indices,
+                ctx,
+                self.clock,
+            )?;
+        }
         ctx.set_last_rowcount(deleted_count);
 
         let mut indices_to_delete: Vec<usize> = deleted_indices.into_iter().collect();

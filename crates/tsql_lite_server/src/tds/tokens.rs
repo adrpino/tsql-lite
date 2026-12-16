@@ -1,64 +1,9 @@
 use super::packet::PacketBuilder;
 pub use super::token_constants::*;
 use super::type_mapping::{
-    value_to_wire_bytes, TypeInfo, BIGBINARYTYPE, BIGCHARTYPE, BIGVARBINARYTYPE, BIGVARCHARTYPE,
-    NCHARTYPE, NVARCHARTYPE,
+    write_value_wire_bytes, write_value_wire_bytes_with_textsize, TypeInfo,
 };
 use tsql_lite_core::types::Value;
-
-fn truncate_string_value(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        String::new()
-    } else {
-        s.chars().take(max_chars).collect()
-    }
-}
-
-fn apply_textsize(value: &Value, ti: &TypeInfo, textsize: usize) -> Value {
-    if value.is_null() {
-        return match value {
-            Value::Char(s) => Value::Char(s.clone()),
-            Value::VarChar(s) => Value::VarChar(s.clone()),
-            Value::NChar(s) => Value::NChar(s.clone()),
-            Value::NVarChar(s) => Value::NVarChar(s.clone()),
-            Value::Binary(v) => Value::Binary(v.clone()),
-            Value::VarBinary(v) => Value::VarBinary(v.clone()),
-            _ => value.clone(),
-        };
-    }
-
-    match value {
-        Value::Char(s) if ti.tds_type == BIGCHARTYPE => {
-            Value::VarChar(truncate_string_value(s, textsize))
-        }
-        Value::VarChar(s) if ti.tds_type == BIGVARCHARTYPE => {
-            Value::VarChar(truncate_string_value(s, textsize))
-        }
-        Value::NChar(s) if ti.tds_type == NCHARTYPE => {
-            let max_chars = textsize / 2;
-            Value::NVarChar(truncate_string_value(s, max_chars))
-        }
-        Value::NVarChar(s) if ti.tds_type == NVARCHARTYPE => {
-            let max_chars = textsize / 2;
-            Value::NVarChar(truncate_string_value(s, max_chars))
-        }
-        Value::Binary(v) if ti.tds_type == BIGBINARYTYPE => {
-            let mut bytes = v.clone();
-            if bytes.len() > textsize {
-                bytes.truncate(textsize);
-            }
-            Value::VarBinary(bytes)
-        }
-        Value::VarBinary(v) if ti.tds_type == BIGVARBINARYTYPE => {
-            let mut bytes = v.clone();
-            if bytes.len() > textsize {
-                bytes.truncate(textsize);
-            }
-            Value::VarBinary(bytes)
-        }
-        _ => value.clone(),
-    }
-}
 
 pub fn write_colmetadata(b: &mut PacketBuilder, columns: &[String], types: &[TypeInfo]) {
     b.put_u8(COLMETADATA_TOKEN);
@@ -113,8 +58,7 @@ pub fn write_row(b: &mut PacketBuilder, row: &[Value], types: &[TypeInfo], texts
     b.put_u8(ROW_TOKEN);
     for (i, value) in row.iter().enumerate() {
         let ti = &types[i];
-        let truncated = apply_textsize(value, ti, textsize);
-        b.put_bytes(&value_to_wire_bytes(&truncated, ti));
+        write_value_wire_bytes_with_textsize(b, value, ti, textsize);
     }
 }
 
@@ -169,7 +113,7 @@ pub fn write_returnvalue(
     } else if let Some(scale) = ti.scale {
         b.put_u8(scale);
     }
-    b.put_bytes(&value_to_wire_bytes(value, ti));
+    write_value_wire_bytes(b, value, ti);
 }
 
 /// Write a TDS 7.2+ `RETURNVALUE` (`0xAC`) token for an integer output parameter
@@ -421,5 +365,50 @@ mod tests {
         let bytes = b.as_bytes();
         assert_eq!(bytes[0], RETURNVALUE_TOKEN);
         assert_ne!(bytes[0], OUTPUT_PARAM_TOKEN);
+    }
+
+    #[test]
+    fn write_row_truncates_nvarchar_multibyte_and_zero_textsize() {
+        let row = vec![Value::NVarChar("café_world".to_string())];
+        let types = vec![value_to_type_info(&row[0])];
+
+        // textsize = 8 bytes -> 4 UTF-16 chars ("café") = 8 bytes
+        let mut b = PacketBuilder::new();
+        write_row(&mut b, &row, &types, 8);
+        let bytes = b.as_bytes();
+        assert_eq!(bytes[0], ROW_TOKEN);
+        assert_eq!(&bytes[1..3], &8u16.to_le_bytes());
+        let expected_utf16: Vec<u8> = "café".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(&bytes[3..], expected_utf16.as_slice());
+
+        // textsize = 0 -> empty string (length 0)
+        let mut b0 = PacketBuilder::new();
+        write_row(&mut b0, &row, &types, 0);
+        assert_eq!(b0.as_bytes(), &[ROW_TOKEN, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn write_row_plp_nvarchar_and_null_framing() {
+        use crate::tds::type_mapping::{runtime_type_to_tds, value_to_wire_bytes};
+        use tsql_lite_core::types::DataType;
+
+        let plp_type = runtime_type_to_tds(&DataType::NVarChar { max_len: u16::MAX });
+        assert!(plp_type.is_plp());
+
+        let long_str = "é".repeat(2500); // 5000 UTF-16 bytes -> 2 PLP chunks (4000 + 1000)
+        let mut b = PacketBuilder::new();
+        write_row(
+            &mut b,
+            &[Value::NVarChar(long_str.clone()), Value::Null],
+            &[
+                runtime_type_to_tds(&DataType::NVarChar { max_len: u16::MAX }),
+                runtime_type_to_tds(&DataType::NVarChar { max_len: u16::MAX }),
+            ],
+            100_000,
+        );
+        let mut expected = vec![ROW_TOKEN];
+        expected.extend_from_slice(&value_to_wire_bytes(&Value::NVarChar(long_str), &plp_type));
+        expected.extend_from_slice(&value_to_wire_bytes(&Value::Null, &plp_type));
+        assert_eq!(b.as_bytes(), expected.as_slice());
     }
 }

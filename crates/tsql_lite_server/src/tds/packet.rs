@@ -170,6 +170,10 @@ impl PacketBuilder {
         self
     }
 
+    pub fn patch_u16_le(&mut self, offset: usize, v: u16) {
+        self.buf[offset..offset + 2].copy_from_slice(&v.to_le_bytes());
+    }
+
     pub fn put_u32_le(&mut self, v: u32) -> &mut Self {
         self.buf.extend_from_slice(&v.to_le_bytes());
         self

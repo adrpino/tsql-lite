@@ -24,11 +24,160 @@ pub struct MtfBackupSet {
     pub backup_start_date: NaiveDateTime,
     pub backup_finish_date: NaiveDateTime,
     pub backup_size: i64,
+    pub backup_type: u8,
+    pub database_version: Option<i32>,
+    pub first_lsn: Option<i128>,
+    pub last_lsn: Option<i128>,
+    pub checkpoint_lsn: Option<i128>,
+    pub database_backup_lsn: Option<i128>,
+    pub flags: Option<i32>,
     pub mqda_offset: Option<u64>,
     pub mqda_length: u64,
     pub mqda_streams: Vec<Vec<u8>>,
     pub files: Vec<DatabaseFileDef>,
     pub complete: bool,
+}
+
+/// Decoded SQL Server `MQCI` (`SCIN` + `SFGI` + `SFIN`) metadata block.
+#[derive(Debug, Clone, Default)]
+pub struct MtfSqlMetadata {
+    pub backup_type: u8,
+    pub flags: i32,
+    pub database_version: Option<i32>,
+    pub first_lsn: Option<i128>,
+    pub last_lsn: Option<i128>,
+    pub checkpoint_lsn: Option<i128>,
+    pub database_backup_lsn: Option<i128>,
+    pub files: Vec<DatabaseFileDef>,
+}
+
+/// Decode a SQL Server 10-byte LSN (`u32 vlf_seq`, `u32 block_offset`, `u16 slot_id`)
+/// into the decimal `NUMERIC(25, 0)` representation used by `RESTORE HEADERONLY`.
+pub fn decode_sql_lsn(raw10: &[u8]) -> Option<i128> {
+    if raw10.len() < 10 {
+        return None;
+    }
+    let vlf = u32::from_le_bytes([raw10[0], raw10[1], raw10[2], raw10[3]]) as i128;
+    let blk = u32::from_le_bytes([raw10[4], raw10[5], raw10[6], raw10[7]]) as i128;
+    let slot = u16::from_le_bytes([raw10[8], raw10[9]]) as i128;
+    Some(vlf * 1_000_000_000_000_000 + blk * 100_000 + slot)
+}
+
+fn read_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    let s = bytes.get(off..off + 4)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn read_utf16le_slice(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    String::from_utf16_lossy(&units)
+        .trim_end_matches('\0')
+        .to_string()
+}
+
+/// Pure parser for SQL Server's `MQCI` stream (`SCIN` + `SFGI` + `SFIN` TLV records).
+pub fn parse_mqci_metadata(data: &[u8]) -> Option<MtfSqlMetadata> {
+    if data.len() < 8 || &data[..4] != b"SCIN" {
+        return None;
+    }
+    let mut meta = MtfSqlMetadata {
+        backup_type: 1,
+        ..Default::default()
+    };
+    let mut filegroups: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+    let mut pending_files: Vec<(u32, DatabaseFileDef)> = Vec::new();
+
+    let mut off = 0usize;
+    while off + 8 <= data.len() {
+        let tag = &data[off..off + 4];
+        let rec_len = read_u32(data, off + 4)? as usize;
+        if rec_len < 8 || off.saturating_add(rec_len) > data.len() {
+            break;
+        }
+        let rec = &data[off..off + rec_len];
+        match tag {
+            b"SCIN" => {
+                if let Some(flags) = read_u32(rec, 8) {
+                    meta.flags = flags as i32;
+                    // Bit 0x0800 in SCIN flags denotes Database Differential (BackupType = 5).
+                    meta.backup_type = if (flags & 0x0800) != 0 { 5 } else { 1 };
+                }
+                meta.first_lsn = rec.get(32..42).and_then(decode_sql_lsn);
+                meta.last_lsn = rec.get(42..52).and_then(decode_sql_lsn);
+                meta.checkpoint_lsn = rec.get(52..62).and_then(decode_sql_lsn);
+                meta.database_backup_lsn = rec.get(62..72).and_then(decode_sql_lsn);
+                meta.database_version = read_u16(rec, 94).map(|v| v as i32);
+            }
+            b"SFGI" => {
+                // Filegroup ID at offset 12, UTF-16LE name descriptor (len: u16, off: u16) at offset 16.
+                if let (Some(fg_id), Some(name_len), Some(name_off)) =
+                    (read_u32(rec, 12), read_u16(rec, 16), read_u16(rec, 18))
+                {
+                    let start = name_off as usize;
+                    let end = start.saturating_add(name_len as usize);
+                    if let Some(slice) = rec.get(start..end) {
+                        let name = read_utf16le_slice(slice);
+                        if !name.is_empty() {
+                            filegroups.insert(fg_id, name);
+                        }
+                    }
+                }
+            }
+            b"SFIN" => {
+                let file_id = read_u32(rec, 20).unwrap_or(0) as i32;
+                let file_type_code = read_u32(rec, 28).unwrap_or(1);
+                let fg_id = read_u32(rec, 36).unwrap_or(0);
+                let size_bytes = read_u64(rec, 40).unwrap_or(0) as i64;
+                let max_size_bytes = read_u64(rec, 86).map(|v| v as i64).unwrap_or(-1);
+
+                let logical_name = read_u16(rec, 48)
+                    .zip(read_u16(rec, 50))
+                    .and_then(|(len, so)| rec.get(so as usize..(so as usize).saturating_add(len as usize)))
+                    .map(read_utf16le_slice)
+                    .unwrap_or_default();
+                let physical_name = read_u16(rec, 52)
+                    .zip(read_u16(rec, 54))
+                    .and_then(|(len, so)| rec.get(so as usize..(so as usize).saturating_add(len as usize)))
+                    .map(read_utf16le_slice)
+                    .unwrap_or_default();
+
+                if !logical_name.is_empty() {
+                    let is_log = file_type_code == 2;
+                    pending_files.push((
+                        fg_id,
+                        DatabaseFileDef {
+                            file_id,
+                            logical_name,
+                            physical_name,
+                            file_type: if is_log { "L".to_string() } else { "D".to_string() },
+                            filegroup_name: None,
+                            size_bytes,
+                            max_size_bytes,
+                        },
+                    ));
+                }
+            }
+            _ => {}
+        }
+        off += rec_len;
+    }
+
+    for (fg_id, mut file) in pending_files {
+        if file.file_type == "D" {
+            file.filegroup_name = filegroups
+                .get(&fg_id)
+                .cloned()
+                .or_else(|| Some("PRIMARY".to_string()));
+        }
+        meta.files.push(file);
+    }
+
+    Some(meta)
 }
 
 /// Result of parsing an MTF 1.0 `.bak` file.
@@ -169,9 +318,38 @@ fn default_dt() -> NaiveDateTime {
     )
 }
 
-/// Parse an MTF 1.0 `.bak` byte buffer, validating descriptor block and stream
-/// header checksums and extracting backup set metadata.
+/// Parse an MTF 1.0 `.bak` byte buffer (or SQL Server `WITH COMPRESSION`
+/// `MSSQLBAK` container), validating descriptor block and stream header
+/// checksums and extracting backup set metadata.
 pub fn parse_mtf_backup(bytes: &[u8]) -> MtfParseResult {
+    let decompressed_owned: Vec<u8>;
+    let container_compressed: bool;
+    let bytes: &[u8] = if super::mtf_compress::is_mssql_compressed_bak(bytes) {
+        match super::mtf_compress::decompress_mssql_bak(bytes) {
+            Ok(dec) => {
+                decompressed_owned = dec;
+                container_compressed = true;
+                &decompressed_owned
+            }
+            Err(e) => {
+                return MtfParseResult {
+                    format_logical_block_size: 1024,
+                    media_name: None,
+                    software_name: "Microsoft SQL Server".to_string(),
+                    sets: Vec::new(),
+                    valid: false,
+                    error_detail: Some(format!(
+                        "Failed to decompress SQL Server compressed backup: {}.",
+                        e
+                    )),
+                };
+            }
+        }
+    } else {
+        container_compressed = false;
+        bytes
+    };
+
     let mut result = MtfParseResult {
         format_logical_block_size: 1024,
         media_name: None,
@@ -287,10 +465,17 @@ pub fn parse_mtf_backup(bytes: &[u8]) -> MtfParseResult {
                     software_name: result.software_name.clone(),
                     software_major: sw_major,
                     software_minor: sw_minor,
-                    compressed: compression_alg != 0,
+                    compressed: compression_alg != 0 || container_compressed,
                     backup_start_date: write_dt,
                     backup_finish_date: write_dt,
                     backup_size: displayable_size as i64,
+                    backup_type: 1,
+                    database_version: None,
+                    first_lsn: None,
+                    last_lsn: None,
+                    checkpoint_lsn: None,
+                    database_backup_lsn: None,
+                    flags: None,
                     mqda_offset: None,
                     mqda_length: 0,
                     mqda_streams: Vec::new(),
@@ -420,6 +605,33 @@ pub fn parse_mtf_backup(bytes: &[u8]) -> MtfParseResult {
                     ));
                     stream_err = true;
                     break;
+                }
+
+                if sid == b"MQCI" {
+                    if let Some(ref mut set) = current_set {
+                        if let Some(meta) = parse_mqci_metadata(&bytes[data_start..data_end]) {
+                            set.backup_type = meta.backup_type;
+                            set.flags = Some(meta.flags);
+                            if meta.database_version.is_some() {
+                                set.database_version = meta.database_version;
+                            }
+                            if meta.first_lsn.is_some() {
+                                set.first_lsn = meta.first_lsn;
+                            }
+                            if meta.last_lsn.is_some() {
+                                set.last_lsn = meta.last_lsn;
+                            }
+                            if meta.checkpoint_lsn.is_some() {
+                                set.checkpoint_lsn = meta.checkpoint_lsn;
+                            }
+                            if meta.database_backup_lsn.is_some() {
+                                set.database_backup_lsn = meta.database_backup_lsn;
+                            }
+                            if !meta.files.is_empty() {
+                                set.files = meta.files;
+                            }
+                        }
+                    }
                 }
 
                 if sid == b"MQDA" {
@@ -556,6 +768,90 @@ mod tests {
         s[20..22].copy_from_slice(&cksum.to_le_bytes());
         s[22..].copy_from_slice(data);
         s
+    }
+
+    #[test]
+    fn test_decode_sql_lsn() {
+        // VLF=42, block=592, slot=1 -> 42000000059200001
+        let mut raw = [0u8; 10];
+        raw[0..4].copy_from_slice(&42u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&592u32.to_le_bytes());
+        raw[8..10].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(decode_sql_lsn(&raw), Some(42_000_000_059_200_001));
+        assert_eq!(decode_sql_lsn(&[0u8; 10]), Some(0));
+        assert_eq!(decode_sql_lsn(&[0u8; 9]), None);
+    }
+
+    #[test]
+    fn test_parse_mqci_metadata_full_and_diff() {
+        // Build a synthetic MQCI buffer: SCIN + SFGI + two SFIN records
+        let mut buf = Vec::new();
+
+        // SCIN (100 bytes)
+        let mut scin = vec![0u8; 100];
+        scin[0..4].copy_from_slice(b"SCIN");
+        scin[4..8].copy_from_slice(&100u32.to_le_bytes());
+        scin[8..12].copy_from_slice(&0x0000_0a00u32.to_le_bytes()); // DIFF flag 0x0800 set
+        scin[32..36].copy_from_slice(&42u32.to_le_bytes());
+        scin[36..40].copy_from_slice(&840u32.to_le_bytes());
+        scin[40..42].copy_from_slice(&1u16.to_le_bytes());
+        scin[62..66].copy_from_slice(&42u32.to_le_bytes());
+        scin[66..70].copy_from_slice(&712u32.to_le_bytes());
+        scin[70..72].copy_from_slice(&1u16.to_le_bytes());
+        scin[94..96].copy_from_slice(&957u16.to_le_bytes());
+        buf.extend_from_slice(&scin);
+
+        // SFGI: fg_id = 1, name = "PRIMARY"
+        let fg_utf16: Vec<u8> = "PRIMARY"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let sfgi_len = (24 + fg_utf16.len()) as u32;
+        let mut sfgi = vec![0u8; sfgi_len as usize];
+        sfgi[0..4].copy_from_slice(b"SFGI");
+        sfgi[4..8].copy_from_slice(&sfgi_len.to_le_bytes());
+        sfgi[12..16].copy_from_slice(&1u32.to_le_bytes());
+        sfgi[16..18].copy_from_slice(&(fg_utf16.len() as u16).to_le_bytes());
+        sfgi[18..20].copy_from_slice(&24u16.to_le_bytes());
+        sfgi[24..].copy_from_slice(&fg_utf16);
+        buf.extend_from_slice(&sfgi);
+
+        // SFIN: data file
+        let log_name: Vec<u8> = "AppDb".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let phys_name: Vec<u8> = "/data/AppDb.mdf"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let str_base = 100usize;
+        let sfin_len = (str_base + log_name.len() + phys_name.len()) as u32;
+        let mut sfin = vec![0u8; sfin_len as usize];
+        sfin[0..4].copy_from_slice(b"SFIN");
+        sfin[4..8].copy_from_slice(&sfin_len.to_le_bytes());
+        sfin[20..24].copy_from_slice(&1u32.to_le_bytes()); // file_id
+        sfin[28..32].copy_from_slice(&1u32.to_le_bytes()); // data
+        sfin[36..40].copy_from_slice(&1u32.to_le_bytes()); // fg_id = 1
+        sfin[40..48].copy_from_slice(&(8_388_608u64).to_le_bytes());
+        sfin[48..50].copy_from_slice(&(log_name.len() as u16).to_le_bytes());
+        sfin[50..52].copy_from_slice(&(str_base as u16).to_le_bytes());
+        sfin[52..54].copy_from_slice(&(phys_name.len() as u16).to_le_bytes());
+        sfin[54..56].copy_from_slice(&((str_base + log_name.len()) as u16).to_le_bytes());
+        sfin[86..94].copy_from_slice(&(100_000_000u64).to_le_bytes());
+        sfin[str_base..str_base + log_name.len()].copy_from_slice(&log_name);
+        sfin[str_base + log_name.len()..].copy_from_slice(&phys_name);
+        buf.extend_from_slice(&sfin);
+
+        let meta = parse_mqci_metadata(&buf).expect("parse mqci");
+        assert_eq!(meta.backup_type, 5);
+        assert_eq!(meta.database_version, Some(957));
+        assert_eq!(meta.first_lsn, Some(42_000_000_084_000_001));
+        assert_eq!(meta.database_backup_lsn, Some(42_000_000_071_200_001));
+        assert_eq!(meta.files.len(), 1);
+        assert_eq!(meta.files[0].logical_name, "AppDb");
+        assert_eq!(meta.files[0].physical_name, "/data/AppDb.mdf");
+        assert_eq!(meta.files[0].file_type, "D");
+        assert_eq!(meta.files[0].filegroup_name.as_deref(), Some("PRIMARY"));
+        assert_eq!(meta.files[0].size_bytes, 8_388_608);
+        assert_eq!(meta.files[0].max_size_bytes, 100_000_000);
     }
 
     #[test]

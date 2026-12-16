@@ -408,3 +408,265 @@ async fn live_sqlserver_bak_export_and_mtf_restore() {
         .await;
     let _ = std::fs::remove_file(&host_bak);
 }
+
+#[tokio::test]
+#[ignore = "requires live SQL Server with shared backup volume (run via ./scripts/test-compat.sh)"]
+async fn live_sqlserver_bak_phase1_compressed_lob_catalog_types_and_diff() {
+    use sqlserver_diff::harness::DiffValue;
+
+    let Ok(host_dir) = std::env::var("SQLSERVER_BAK_HOST_DIR") else {
+        println!("Skipping live_sqlserver_bak_phase1_compressed_lob_catalog_types_and_diff: SQLSERVER_BAK_HOST_DIR not set");
+        return;
+    };
+    let container_dir = std::env::var("SQLSERVER_BAK_CONTAINER_DIR")
+        .unwrap_or_else(|_| "/tmp/tsql_lite_bak_share".to_string());
+
+    let cfg = LiveSqlServerConfig::from_env();
+    let mut client = connect_sqlserver(&cfg)
+        .await
+        .expect("Failed to connect to live SQL Server container");
+    std::fs::create_dir_all(&host_dir).expect("create host bak dir");
+
+    let db_name = "TsqlLitePhase1Live";
+    let comp_name = "phase1_full_comp.bak";
+    let diff_name = "phase1_diff_comp.bak";
+    let host_comp = std::path::PathBuf::from(&host_dir).join(comp_name);
+    let host_diff = std::path::PathBuf::from(&host_dir).join(diff_name);
+    let cont_comp = format!("{}/{}", container_dir.trim_end_matches('/'), comp_name);
+    let cont_diff = format!("{}/{}", container_dir.trim_end_matches('/'), diff_name);
+    let _ = std::fs::remove_file(&host_comp);
+    let _ = std::fs::remove_file(&host_diff);
+
+    let setup_sql = format!(
+        "IF DB_ID(N'{db}') IS NOT NULL BEGIN
+             ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+             DROP DATABASE [{db}];
+         END;
+         CREATE DATABASE [{db}];",
+        db = db_name
+    );
+    client
+        .simple_query(&setup_sql)
+        .await
+        .expect("create db")
+        .into_results()
+        .await
+        .expect("create db results");
+
+    let schema_sql = format!("USE [{db}]; EXEC('CREATE SCHEMA sales');", db = db_name);
+    client
+        .simple_query(&schema_sql)
+        .await
+        .expect("create schema")
+        .into_results()
+        .await
+        .expect("create schema results");
+
+    let populate_sql = format!(
+        "USE [{db}];
+         CREATE TABLE sales.Items (
+             Id INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_Items PRIMARY KEY,
+             Code VARCHAR(20) NOT NULL,
+             BigText NVARCHAR(MAX) NULL,
+             BigBin VARBINARY(MAX) NULL,
+             Price MONEY NOT NULL,
+             Fee SMALLMONEY NULL,
+             CreatedAt DATETIME2(3) NOT NULL,
+             MeetingAt SMALLDATETIME NULL,
+             WakeTime TIME(3) NULL,
+             TzAt DATETIMEOFFSET(0) NULL
+         );
+         INSERT INTO sales.Items (Code, BigText, BigBin, Price, Fee, CreatedAt, MeetingAt, WakeTime, TzAt)
+         VALUES
+           ('C1', REPLICATE(CAST(N'A' AS NVARCHAR(MAX)), 12000), CAST(REPLICATE(CAST('Z' AS VARCHAR(MAX)), 10000) AS VARBINARY(MAX)), 1234.5678, 12.34, '2026-04-15 14:30:05.123', '2026-04-15 09:45:00', '07:15:30.250', '2026-04-15 16:30:05 +02:00'),
+           ('C2', N'short', 0xDEADBEEF, -99.50, NULL, '2025-01-02 03:04:05.000', NULL, NULL, NULL),
+           ('C3', N'to-delete', NULL, 0.00, 0.00, '2025-01-03 00:00:00.000', NULL, NULL, NULL);
+         DELETE FROM sales.Items WHERE Code = 'C3';",
+        db = db_name
+    );
+    client
+        .simple_query(&populate_sql)
+        .await
+        .expect("populate")
+        .into_results()
+        .await
+        .expect("populate results");
+
+    let view_sql = format!(
+        "USE [{db}]; EXEC('CREATE VIEW sales.vItemCodes AS SELECT Id, Code FROM sales.Items;');",
+        db = db_name
+    );
+    client
+        .simple_query(&view_sql)
+        .await
+        .expect("create view")
+        .into_results()
+        .await
+        .expect("create view results");
+
+    let proc_sql = format!(
+        "USE [{db}]; EXEC('CREATE PROCEDURE sales.uspGetItem @Id INT AS BEGIN SELECT Id, Code FROM sales.Items WHERE Id = @Id; END;');",
+        db = db_name
+    );
+    client
+        .simple_query(&proc_sql)
+        .await
+        .expect("create proc")
+        .into_results()
+        .await
+        .expect("create proc results");
+
+    // 1. Compressed FULL backup
+    let full_bak_sql = format!(
+        "BACKUP DATABASE [{db}] TO DISK = N'{bak}' WITH FORMAT, INIT, COMPRESSION, NAME = N'{db}-Full';",
+        db = db_name,
+        bak = cont_comp
+    );
+    client
+        .simple_query(&full_bak_sql)
+        .await
+        .expect("full compressed backup")
+        .into_results()
+        .await
+        .expect("full compressed backup results");
+
+    // 2. Mutate database & take compressed DIFFERENTIAL backup
+    let mutate_sql = format!(
+        "USE [{db}];
+         INSERT INTO sales.Items (Code, BigText, BigBin, Price, Fee, CreatedAt, MeetingAt, WakeTime, TzAt)
+         VALUES ('C4', N'from-diff', 0xCAFEBABE, 42.00, 1.25, '2026-04-16 08:00:00.500', '2026-04-16 08:00:00', '08:00:00.500', '2026-04-16 08:00:00 +00:00');",
+        db = db_name
+    );
+    client
+        .simple_query(&mutate_sql)
+        .await
+        .expect("mutate")
+        .into_results()
+        .await
+        .expect("mutate results");
+
+    let diff_bak_sql = format!(
+        "BACKUP DATABASE [{db}] TO DISK = N'{bak}' WITH DIFFERENTIAL, FORMAT, INIT, COMPRESSION, NAME = N'{db}-Diff';",
+        db = db_name,
+        bak = cont_diff
+    );
+    client
+        .simple_query(&diff_bak_sql)
+        .await
+        .expect("diff compressed backup")
+        .into_results()
+        .await
+        .expect("diff compressed backup results");
+
+    assert!(host_comp.exists(), "expected compressed FULL bak at {:?}", host_comp);
+    assert!(host_diff.exists(), "expected compressed DIFF bak at {:?}", host_diff);
+
+    // 3. Inspect & restore FULL (NORECOVERY) + DIFF (RECOVERY) in tsql-lite
+    let engine = Engine::new();
+    let comp_path = host_comp.to_string_lossy().replace('\'', "''");
+    let diff_path = host_diff.to_string_lossy().replace('\'', "''");
+
+    run_tsql_lite_batch(
+        &engine,
+        &format!("RESTORE VERIFYONLY FROM DISK = N'{}';", comp_path),
+    )
+    .expect("VERIFYONLY on compressed FULL .bak");
+
+    let hdr_full = run_tsql_lite_batch(
+        &engine,
+        &format!("RESTORE HEADERONLY FROM DISK = N'{}';", comp_path),
+    )
+    .expect("HEADERONLY on compressed FULL .bak");
+    assert_eq!(hdr_full.len(), 1);
+    assert_eq!(hdr_full[0][2], DiffValue::Int(1), "BackupType should be 1 (Full)");
+
+    let hdr_diff = run_tsql_lite_batch(
+        &engine,
+        &format!("RESTORE HEADERONLY FROM DISK = N'{}';", diff_path),
+    )
+    .expect("HEADERONLY on compressed DIFF .bak");
+    assert_eq!(hdr_diff.len(), 1);
+    assert_eq!(hdr_diff[0][2], DiffValue::Int(5), "BackupType should be 5 (Differential)");
+
+    let fl = run_tsql_lite_batch(
+        &engine,
+        &format!("RESTORE FILELISTONLY FROM DISK = N'{}';", comp_path),
+    )
+    .expect("FILELISTONLY on compressed FULL .bak");
+    assert!(fl.len() >= 2, "FILELISTONLY should return data + log files from MQCI SFIN");
+
+    run_tsql_lite_batch(
+        &engine,
+        &format!(
+            "RESTORE DATABASE [RestoredPhase1] FROM DISK = N'{}' WITH NORECOVERY;",
+            comp_path
+        ),
+    )
+    .expect("RESTORE FULL WITH NORECOVERY failed");
+
+    run_tsql_lite_batch(
+        &engine,
+        &format!(
+            "RESTORE DATABASE [RestoredPhase1] FROM DISK = N'{}' WITH RECOVERY;",
+            diff_path
+        ),
+    )
+    .expect("RESTORE DIFF WITH RECOVERY failed");
+
+    // 4. Verify rows (C1, C2 from FULL; C3 ghost skipped; C4 from DIFF), LOB lengths, types
+    let rows = run_tsql_lite_batch(
+        &engine,
+        "USE [RestoredPhase1];
+         SELECT Id, Code, LEN(BigText), DATALENGTH(BigBin), Price, Fee
+         FROM sales.Items
+         ORDER BY Id;",
+    )
+    .expect("SELECT from RestoredPhase1 sales.Items failed");
+    assert_eq!(rows.len(), 3, "expected 3 live rows (C1, C2, C4; ghost C3 skipped)");
+    assert_eq!(rows[0][0], DiffValue::Int(1));
+    assert_eq!(rows[0][1], DiffValue::Str("C1".to_string()));
+    assert_eq!(rows[0][2], DiffValue::Int(12000), "12000-char NVARCHAR(MAX) LOB");
+    assert_eq!(rows[0][3], DiffValue::Int(10000), "10000-byte VARBINARY(MAX) LOB");
+    assert_eq!(rows[1][1], DiffValue::Str("C2".to_string()));
+    assert_eq!(rows[1][2], DiffValue::Int(5));
+    assert_eq!(rows[1][3], DiffValue::Int(4));
+    assert_eq!(rows[2][0], DiffValue::Int(4));
+    assert_eq!(rows[2][1], DiffValue::Str("C4".to_string()));
+
+    // 5. Verify recovered VIEW & PROCEDURE
+    let view_rows = run_tsql_lite_batch(
+        &engine,
+        "USE [RestoredPhase1]; SELECT Id, Code FROM sales.vItemCodes ORDER BY Id;",
+    )
+    .expect("SELECT from recovered view sales.vItemCodes failed");
+    assert_eq!(view_rows.len(), 3);
+    assert_eq!(view_rows[2], vec![DiffValue::Int(4), DiffValue::Str("C4".to_string())]);
+
+    let proc_rows = run_tsql_lite_batch(
+        &engine,
+        "USE [RestoredPhase1]; EXEC sales.uspGetItem @Id = 4;",
+    )
+    .expect("EXEC recovered proc sales.uspGetItem failed");
+    assert_eq!(proc_rows.len(), 1);
+    assert_eq!(proc_rows[0], vec![DiffValue::Int(4), DiffValue::Str("C4".to_string())]);
+
+    // 6. Verify IDENTITY continues cleanly after max restored Id (4 -> 5)
+    let id_rows = run_tsql_lite_batch(
+        &engine,
+        "USE [RestoredPhase1];
+         INSERT INTO sales.Items (Code, Price, CreatedAt) VALUES ('C5', 1.00, '2026-04-16 09:00:00');
+         SELECT Id FROM sales.Items WHERE Code = 'C5';",
+    )
+    .expect("IDENTITY insert into restored table failed");
+    assert_eq!(id_rows[0][0], DiffValue::Int(5));
+
+    // Cleanup
+    let _ = client
+        .simple_query(&format!(
+            "USE master; ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}];",
+            db = db_name
+        ))
+        .await;
+    let _ = std::fs::remove_file(&host_comp);
+    let _ = std::fs::remove_file(&host_diff);
+}

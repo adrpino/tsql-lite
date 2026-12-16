@@ -4,6 +4,8 @@ pub(crate) mod backup;
 pub(crate) mod mdf;
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 pub(crate) mod mtf;
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+pub(crate) mod mtf_compress;
 pub(crate) mod control_flow;
 pub(crate) mod cursor;
 pub(crate) mod definitions;

@@ -6,6 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use chrono::Timelike;
+
 use crate::ast::ReferentialAction;
 use crate::catalog::metadata_registry::DatabaseCatalogSnapshot;
 use crate::catalog::{IndexDef, TableDef};
@@ -149,6 +151,16 @@ pub(crate) fn format_sql_string(s: &str, unicode: bool) -> String {
     if parts.is_empty() {
         format!("{}''", prefix)
     } else {
+        let needs_max_cast = parts.len() > 1
+            && ((unicode && s.encode_utf16().count() > 4000) || (!unicode && s.len() > 8000));
+        if needs_max_cast {
+            let max_ty = if unicode {
+                "NVARCHAR(MAX)"
+            } else {
+                "VARCHAR(MAX)"
+            };
+            parts[0] = format!("CAST({} AS {})", parts[0], max_ty);
+        }
         parts.join(" + ")
     }
 }
@@ -166,6 +178,8 @@ pub(crate) fn format_sql_literal(val: &Value, ty: &DataType) -> String {
             let f = f64::from_bits(*bits);
             if !f.is_finite() {
                 "NULL".to_string()
+            } else if f.abs() >= 1e15 || (f != 0.0 && f.abs() < 1e-6) {
+                format!("CAST({:e} AS FLOAT)", f)
             } else {
                 format!("CAST({} AS FLOAT)", f)
             }
@@ -199,11 +213,17 @@ pub(crate) fn format_sql_literal(val: &Value, ty: &DataType) -> String {
             format!("CAST('[{}]' AS VECTOR({}))", items.join(","), dims.len())
         }
         Value::Date(d) => format!("CAST('{}' AS DATE)", d.format("%Y-%m-%d")),
-        Value::Time(t) => format!("CAST('{}' AS TIME)", t.format("%H:%M:%S%.f")),
+        Value::Time(t) => format!(
+            "CAST('{}{}' AS TIME)",
+            t.format("%H:%M:%S"),
+            format_frac_7(t.nanosecond())
+        ),
         Value::DateTime(dt) => format!("CAST('{}' AS DATETIME)", dt.format("%Y-%m-%dT%H:%M:%S%.3f")),
-        Value::DateTime2(dt) => {
-            format!("CAST('{}' AS DATETIME2)", dt.format("%Y-%m-%dT%H:%M:%S%.f"))
-        }
+        Value::DateTime2(dt) => format!(
+            "CAST('{}{}' AS DATETIME2)",
+            dt.format("%Y-%m-%dT%H:%M:%S"),
+            format_frac_7(dt.nanosecond())
+        ),
         Value::SmallDateTime(dt) => {
             format!("CAST('{}' AS SMALLDATETIME)", dt.format("%Y-%m-%dT%H:%M:00"))
         }
@@ -213,6 +233,17 @@ pub(crate) fn format_sql_literal(val: &Value, ty: &DataType) -> String {
         Value::UniqueIdentifier(u) => format!("CAST('{}' AS UNIQUEIDENTIFIER)", u),
         Value::SqlVariant(inner) => format_sql_literal(inner, ty),
     }
+}
+
+/// Format fractional seconds at SQL Server's maximum 7-digit (100ns) precision,
+/// omitting trailing zeros so `TIME`/`DATETIME2`/`DATETIMEOFFSET` never exceed scale 7.
+pub(crate) fn format_frac_7(nanos: u32) -> String {
+    let ticks_100ns = (nanos % 1_000_000_000) / 100;
+    if ticks_100ns == 0 {
+        return String::new();
+    }
+    let full = format!("{:07}", ticks_100ns);
+    format!(".{}", full.trim_end_matches('0'))
 }
 
 /// Format a [`ReferentialAction`] into SQL Server FK action syntax.
@@ -722,5 +753,24 @@ mod tests {
         assert!(ins.contains("SET IDENTITY_INSERT [sales].[Customers] ON;"));
         assert!(ins.contains("INSERT INTO [sales].[Customers] ([Id], [Name]) VALUES (42, N'Alice');"));
         assert!(ins.contains("SET IDENTITY_INSERT [sales].[Customers] OFF;"));
+    }
+
+    #[test]
+    fn format_time_and_datetime2_caps_fractional_seconds_at_7_digits() {
+        let d = NaiveDate::from_ymd_opt(2026, 4, 16).unwrap();
+        let t = NaiveTime::from_hms_nano_opt(14, 35, 22, 123_456_700).unwrap();
+        assert_eq!(
+            format_sql_literal(&Value::Time(t), &DataType::Time),
+            "CAST('14:35:22.1234567' AS TIME)"
+        );
+        assert_eq!(
+            format_sql_literal(&Value::DateTime2(NaiveDateTime::new(d, t)), &DataType::DateTime2),
+            "CAST('2026-04-16T14:35:22.1234567' AS DATETIME2)"
+        );
+        let t_exact = NaiveTime::from_hms_opt(8, 0, 0).unwrap();
+        assert_eq!(
+            format_sql_literal(&Value::Time(t_exact), &DataType::Time),
+            "CAST('08:00:00' AS TIME)"
+        );
     }
 }

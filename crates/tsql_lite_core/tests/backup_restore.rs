@@ -1171,3 +1171,218 @@ fn test_export_tsql_script_and_bacpac_roundtrip() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_pr31_bug1_mtf_diff_headeronly_differential_base_lsn_column() {
+    let dir = temp_dir("pr31_bug1");
+    let bak = dir.join("diff_mqci.bak");
+
+    // Build minimal valid MTF 1.0 backup with MQCI SCIN marking DIFF (0x0800) + DatabaseBackupLSN
+    let mut scin = vec![0u8; 100];
+    scin[0..4].copy_from_slice(b"SCIN");
+    scin[4..8].copy_from_slice(&100u32.to_le_bytes());
+    scin[8..12].copy_from_slice(&0x0000_0a00u32.to_le_bytes()); // DIFF bit 0x0800
+    scin[62..66].copy_from_slice(&42u32.to_le_bytes());
+    scin[66..70].copy_from_slice(&712u32.to_le_bytes());
+    scin[70..72].copy_from_slice(&1u16.to_le_bytes());
+
+    let flb = 1024usize;
+    let mut mtf = Vec::new();
+    mtf.extend_from_slice(&build_mtf_dblk(
+        b"TAPE",
+        0x5E,
+        flb,
+        &[(0x44, "Media"), (0x50, "Microsoft SQL Server")],
+        |b| {
+            b[0x54..0x56].copy_from_slice(&(flb as u16).to_le_bytes());
+            b[0x5D] = 1;
+        },
+        &[],
+    ));
+    mtf.extend_from_slice(&build_mtf_dblk(
+        b"SSET",
+        0x62,
+        flb,
+        &[(0x40, "DiffSet"), (0x4C, "sa")],
+        |b| {
+            b[0x3E..0x40].copy_from_slice(&1u16.to_le_bytes());
+            b[0x58..0x5D].copy_from_slice(&encode_mtf_datetime(2026, 6, 15, 2, 30, 0));
+            b[0x5D] = 16;
+        },
+        &[(b"MQCI", &scin), (b"MQDA", &[0u8; 8192])],
+    ));
+    mtf.extend_from_slice(&build_mtf_dblk(
+        b"VOLB",
+        0x48,
+        flb,
+        &[(0x3C, "ProdDb"), (0x40, "SQL01")],
+        |_| {},
+        &[],
+    ));
+    mtf.extend_from_slice(&build_mtf_dblk(b"ESET", 0x54, flb, &[], |_| {}, &[]));
+
+    fs::write(&bak, &mtf).expect("write diff mtf");
+    let bak_sql = sql_str(&bak);
+
+    let mut engine = Engine::new();
+    let hdr = query(
+        &mut engine,
+        &format!("RESTORE HEADERONLY FROM DISK = N'{bak_sql}';"),
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(hdr.rows.len(), 1);
+    assert_eq!(
+        hdr.rows[0][col_index(&hdr, "DifferentialBaseLSN")],
+        Value::Decimal(42_000_000_071_200_001, 0),
+        "DifferentialBaseLSN should hold the base LSN (got RecoveryModel={:?})",
+        hdr.rows[0][col_index(&hdr, "RecoveryModel")]
+    );
+    assert_eq!(
+        hdr.rows[0][col_index(&hdr, "RecoveryModel")],
+        Value::Null,
+        "RecoveryModel should not be overwritten with a Decimal LSN"
+    );
+}
+
+#[test]
+fn test_pr31_bug2_bacpac_identifier_xml_entity_not_double_unescaped() {
+    let mut engine = Engine::new();
+    exec(
+        &mut engine,
+        "CREATE DATABASE XmlEntitySrc;
+         USE XmlEntitySrc;
+         CREATE TABLE [dbo].[T&amp;1] ([a&lt;b] INT NOT NULL);
+         INSERT INTO [dbo].[T&amp;1] ([a&lt;b]) VALUES (7);",
+    );
+
+    let bytes = engine
+        .export_database_to_bacpac("XmlEntitySrc")
+        .expect("export bacpac");
+    engine
+        .import_database_from_bacpac("XmlEntityDst", &bytes)
+        .expect("import bacpac");
+
+    let res = query(
+        &mut engine,
+        "USE XmlEntityDst; SELECT [a&lt;b] FROM [dbo].[T&amp;1];",
+    );
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(res.rows[0][0], Value::Int(7));
+}
+
+#[test]
+fn test_pr31_bug3_norecovery_then_recovery_preserves_views_and_procs() {
+    let dir = temp_dir("pr31_bug3");
+    let bacpac_path = dir.join("mods.bacpac");
+    let bacpac_sql = sql_str(&bacpac_path);
+
+    let mut engine = Engine::new();
+    exec(
+        &mut engine,
+        "CREATE DATABASE ModSrc;
+         USE ModSrc;
+         CREATE TABLE dbo.Items (Id INT PRIMARY KEY);
+         INSERT INTO dbo.Items VALUES (10);",
+    );
+    exec(&mut engine, "USE ModSrc;");
+    exec(
+        &mut engine,
+        "CREATE VIEW dbo.vItems AS SELECT Id FROM dbo.Items;",
+    );
+    exec(
+        &mut engine,
+        "CREATE PROCEDURE dbo.uspItems AS BEGIN SELECT Id FROM dbo.Items; END;",
+    );
+
+    exec(
+        &mut engine,
+        &format!("BACKUP DATABASE ModSrc TO DISK = N'{bacpac_sql}';"),
+    );
+    exec(
+        &mut engine,
+        &format!("RESTORE DATABASE ModDst FROM DISK = N'{bacpac_sql}' WITH NORECOVERY;"),
+    );
+    exec(&mut engine, "RESTORE DATABASE ModDst WITH RECOVERY;");
+    let _ = fs::remove_dir_all(&dir);
+
+    let vres = query(&mut engine, "USE ModDst; SELECT Id FROM dbo.vItems;");
+    assert_eq!(vres.rows[0][0], Value::Int(10));
+
+    let pres = query(&mut engine, "USE ModDst; EXEC dbo.uspItems;");
+    assert_eq!(pres.rows[0][0], Value::Int(10));
+}
+
+#[test]
+fn test_pr31_bug4_bacpac_i64_max_identity_does_not_overflow_panic() {
+    let mut engine = Engine::new();
+    exec(
+        &mut engine,
+        "CREATE DATABASE MaxIdentSrc;
+         USE MaxIdentSrc;
+         CREATE TABLE dbo.BigIds (Id BIGINT IDENTITY(1,1) PRIMARY KEY);
+         SET IDENTITY_INSERT dbo.BigIds ON;
+         INSERT INTO dbo.BigIds (Id) VALUES (9223372036854775807);
+         SET IDENTITY_INSERT dbo.BigIds OFF;",
+    );
+
+    let bytes = engine
+        .export_database_to_bacpac("MaxIdentSrc")
+        .expect("export bacpac");
+    engine
+        .import_database_from_bacpac("MaxIdentDst", &bytes)
+        .expect("import bacpac should not panic on i64::MAX identity");
+
+    let res = query(&mut engine, "USE MaxIdentDst; SELECT Id FROM dbo.BigIds;");
+    assert_eq!(res.rows[0][0], Value::BigInt(i64::MAX));
+}
+
+#[test]
+fn test_pr31_bug5_tsql_export_large_float_and_long_multiline_nvarchar_max() {
+    let mut engine = Engine::new();
+    exec(
+        &mut engine,
+        "CREATE DATABASE ExportEdgeSrc;
+         USE ExportEdgeSrc;
+         CREATE TABLE dbo.Edge (
+             F FLOAT NOT NULL,
+             Body NVARCHAR(MAX) NOT NULL
+         );
+         INSERT INTO dbo.Edge (F, Body)
+         VALUES (1e40, REPLICATE(N'A', 3000) + NCHAR(10) + REPLICATE(N'B', 3000));",
+    );
+
+    let script = engine
+        .export_database_to_tsql_script("ExportEdgeSrc")
+        .expect("export tsql script");
+
+    // 5a: 1e40 must not be emitted as a 41-digit non-scientific literal (SQL Server Msg 8115 >38 digits)
+    assert!(
+        !script.contains("10000000000000000000000000000000000000000"),
+        "FLOAT 1e40 was exported as a 41-digit decimal literal instead of scientific notation:\n{script}"
+    );
+
+    // 5b: >4000-char NVARCHAR(MAX) split across NCHAR(10) must cast to NVARCHAR(MAX)
+    //     or SQL Server silently truncates the concatenation to 4000 characters
+    assert!(
+        script.contains("AS NVARCHAR(MAX))"),
+        "Multiline >4000-char NVARCHAR(MAX) concatenation lacks CAST(... AS NVARCHAR(MAX)):\n{script}"
+    );
+
+    // 5c: Verify the exported script replays cleanly into a fresh DB
+    exec(&mut engine, "CREATE DATABASE ExportEdgeDst;");
+    for batch in script.split("\nGO\n") {
+        let trimmed = batch.trim();
+        if trimmed.is_empty() || (trimmed.starts_with("--") && !trimmed.contains('\n')) {
+            continue;
+        }
+        exec(&mut engine, &format!("USE ExportEdgeDst;\n{trimmed}"));
+    }
+    let res = query(
+        &mut engine,
+        "USE ExportEdgeDst; SELECT F, LEN(Body) FROM dbo.Edge;",
+    );
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(res.rows[0][0], Value::Float(1e40_f64.to_bits()));
+    assert_eq!(res.rows[0][1], Value::Int(6001));
+}

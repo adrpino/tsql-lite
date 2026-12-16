@@ -465,7 +465,7 @@ where
                     .catalog
                     .restore_database_snapshot(target_db, snapshot, true)?;
             for old_id in restore_map.dropped_table_ids {
-                let _ = guard.storage.clear_table(old_id);
+                let _ = guard.storage.remove_table(old_id);
             }
             for (snap_tid, new_tid) in restore_map.table_pairs {
                 guard.storage.ensure_table(new_tid)?;

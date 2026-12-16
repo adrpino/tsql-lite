@@ -155,7 +155,7 @@ pub fn xpress_huff_decompress(buf: &[u8], expected_len: usize) -> Result<Vec<u8>
                 match_len = (b as usize) + 15;
             }
         }
-        match_len += 3;
+        match_len = match_len.saturating_add(3);
 
         let match_off = if off_bits == 0 {
             1usize

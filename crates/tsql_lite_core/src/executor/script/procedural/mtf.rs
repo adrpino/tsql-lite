@@ -590,7 +590,10 @@ pub fn parse_mtf_backup(bytes: &[u8]) -> MtfParseResult {
                 let stream_len = read_u64(shdr, 8).unwrap_or(0);
                 let comp_alg = read_u16(shdr, 18).unwrap_or(0);
                 let data_start = spos + 22;
-                let Some(data_end) = data_start.checked_add(stream_len as usize) else {
+                let Some(data_end) = usize::try_from(stream_len)
+                    .ok()
+                    .and_then(|n| data_start.checked_add(n))
+                else {
                     any_error = Some("MTF stream length overflow.".to_string());
                     stream_err = true;
                     break;

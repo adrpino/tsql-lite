@@ -189,7 +189,7 @@ pub(crate) fn read_zip_archive(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, S
     let mut cur = cd_offset;
 
     for _ in 0..total_entries {
-        if cur + 46 > bytes.len() {
+        if cur.checked_add(46).is_none_or(|e| e > bytes.len()) {
             return Err("ZIP Central Directory header is truncated".to_string());
         }
         let sig = u32::from_le_bytes([bytes[cur], bytes[cur + 1], bytes[cur + 2], bytes[cur + 3]]);
@@ -219,15 +219,22 @@ pub(crate) fn read_zip_archive(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, S
             bytes[cur + 45],
         ]) as usize;
 
-        let name_end = cur + 46 + name_len;
-        if name_end + extra_len + comment_len > bytes.len() {
+        let name_start = cur + 46;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| "ZIP Central Directory entry length overflow".to_string())?;
+        let next_cur = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| "ZIP Central Directory entry extends past EOF".to_string())?;
+        if next_cur > bytes.len() {
             return Err("ZIP Central Directory entry extends past EOF".to_string());
         }
-        let name = String::from_utf8_lossy(&bytes[cur + 46..name_end]).to_string();
-        cur = name_end + extra_len + comment_len;
+        let name = String::from_utf8_lossy(&bytes[name_start..name_end]).to_string();
+        cur = next_cur;
 
         // Read Local File Header
-        if local_offset + 30 > bytes.len()
+        if local_offset.checked_add(30).is_none_or(|e| e > bytes.len())
             || &bytes[local_offset..local_offset + 4] != ZIP_LOCAL_FILE_MAGIC
         {
             return Err(format!("Invalid ZIP Local File Header for '{}'", name));
@@ -236,8 +243,14 @@ pub(crate) fn read_zip_archive(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, S
             u16::from_le_bytes([bytes[local_offset + 26], bytes[local_offset + 27]]) as usize;
         let lfh_extra_len =
             u16::from_le_bytes([bytes[local_offset + 28], bytes[local_offset + 29]]) as usize;
-        let data_start = local_offset + 30 + lfh_name_len + lfh_extra_len;
-        let data_end = data_start.saturating_add(comp_size);
+        let data_start = local_offset
+            .checked_add(30)
+            .and_then(|v| v.checked_add(lfh_name_len))
+            .and_then(|v| v.checked_add(lfh_extra_len))
+            .ok_or_else(|| format!("ZIP Local File Header overflow for '{}'", name))?;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .ok_or_else(|| format!("ZIP payload truncated for '{}'", name))?;
         if data_end > bytes.len() {
             return Err(format!("ZIP payload truncated for '{}'", name));
         }
@@ -788,9 +801,14 @@ pub(crate) fn encode_bcp_value(out: &mut Vec<u8>, val: &Value, ty: &DataType) {
             let adjusted = if *val_scale == *scale {
                 *unscaled
             } else if *scale > *val_scale {
-                unscaled.saturating_mul(10i128.pow((*scale - *val_scale) as u32))
+                let diff = (*scale - *val_scale) as u32;
+                10i128
+                    .checked_pow(diff)
+                    .map(|p| unscaled.saturating_mul(p))
+                    .unwrap_or_else(|| if *unscaled < 0 { i128::MIN } else { i128::MAX })
             } else {
-                *unscaled / 10i128.pow((*val_scale - *scale) as u32)
+                let diff = (*val_scale - *scale) as u32;
+                10i128.checked_pow(diff).map(|p| *unscaled / p).unwrap_or(0)
             };
             let sign: u8 = if adjusted >= 0 { 1 } else { 0 };
             let mag = adjusted.unsigned_abs();
@@ -824,10 +842,14 @@ pub(crate) fn encode_bcp_value(out: &mut Vec<u8>, val: &Value, ty: &DataType) {
         }
         (DataType::DateTime, Value::DateTime(dt)) => {
             let epoch = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
-            let days = (dt.date() - epoch).num_days() as i32;
+            let mut days = (dt.date() - epoch).num_days() as i32;
             let ms = (dt.time().num_seconds_from_midnight() as u64) * 1000
                 + (dt.time().nanosecond() as u64) / 1_000_000;
-            let ticks300 = ((ms * 300) / 1000) as u32;
+            let mut ticks300 = ((ms * 300 + 500) / 1000) as u32;
+            if ticks300 >= 25_920_000 {
+                days = days.saturating_add(1);
+                ticks300 = 0;
+            }
             out.push(8);
             out.extend_from_slice(&days.to_le_bytes());
             out.extend_from_slice(&ticks300.to_le_bytes());
@@ -879,7 +901,7 @@ pub(crate) fn decode_bcp_value(
         );
 
     if is_max {
-        if *pos + 8 > data.len() {
+        if pos.checked_add(8).is_none_or(|e| e > data.len()) {
             return Err("Truncated BCP MAX length".to_string());
         }
         let total = u64::from_le_bytes(data[*pos..*pos + 8].try_into().unwrap());
@@ -889,7 +911,7 @@ pub(crate) fn decode_bcp_value(
         }
         let mut payload = Vec::new();
         loop {
-            if *pos + 4 > data.len() {
+            if pos.checked_add(4).is_none_or(|e| e > data.len()) {
                 return Err("Truncated BCP MAX chunk length".to_string());
             }
             let chunk_len = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap()) as usize;
@@ -897,11 +919,14 @@ pub(crate) fn decode_bcp_value(
             if chunk_len == 0 {
                 break;
             }
-            if *pos + chunk_len > data.len() {
+            let chunk_end = pos
+                .checked_add(chunk_len)
+                .ok_or_else(|| "BCP MAX chunk length overflow".to_string())?;
+            if chunk_end > data.len() {
                 return Err("Truncated BCP MAX chunk payload".to_string());
             }
-            payload.extend_from_slice(&data[*pos..*pos + chunk_len]);
-            *pos += chunk_len;
+            payload.extend_from_slice(&data[*pos..chunk_end]);
+            *pos = chunk_end;
         }
         return match ty {
             DataType::NVarChar { .. } | DataType::Xml => {
@@ -922,7 +947,7 @@ pub(crate) fn decode_bcp_value(
     }
 
     if is_var2 {
-        if *pos + 2 > data.len() {
+        if pos.checked_add(2).is_none_or(|e| e > data.len()) {
             return Err("Truncated BCP 2-byte length".to_string());
         }
         let len = u16::from_le_bytes([data[*pos], data[*pos + 1]]);
@@ -931,11 +956,14 @@ pub(crate) fn decode_bcp_value(
             return Ok(Value::Null);
         }
         let len = len as usize;
-        if *pos + len > data.len() {
+        let end = pos
+            .checked_add(len)
+            .ok_or_else(|| "BCP 2-byte length overflow".to_string())?;
+        if end > data.len() {
             return Err("Truncated BCP 2-byte payload".to_string());
         }
-        let slice = &data[*pos..*pos + len];
-        *pos += len;
+        let slice = &data[*pos..end];
+        *pos = end;
         return match ty {
             DataType::NChar { .. } | DataType::NVarChar { .. } => {
                 let units: Vec<u16> = slice
@@ -974,11 +1002,14 @@ pub(crate) fn decode_bcp_value(
         return Ok(Value::Null);
     }
     let len = len as usize;
-    if *pos + len > data.len() {
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| "BCP fixed payload length overflow".to_string())?;
+    if end > data.len() {
         return Err("Truncated BCP fixed payload".to_string());
     }
-    let b = &data[*pos..*pos + len];
-    *pos += len;
+    let b = &data[*pos..end];
+    *pos = end;
 
     match ty {
         DataType::Bit if len >= 1 => Ok(Value::Bit(b[0] != 0)),
@@ -988,14 +1019,25 @@ pub(crate) fn decode_bcp_value(
         DataType::BigInt if len >= 8 => {
             Ok(Value::BigInt(i64::from_le_bytes(b[..8].try_into().unwrap())))
         }
+        DataType::Float if len == 4 => {
+            let f = f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64;
+            Ok(Value::Float(f.to_bits()))
+        }
         DataType::Float if len >= 8 => {
             Ok(Value::Float(u64::from_le_bytes(b[..8].try_into().unwrap())))
         }
         DataType::Decimal { .. } if len >= 19 => {
             let scale = b[1];
             let sign = b[2];
-            let mag = u128::from_le_bytes(b[3..19].try_into().unwrap()) as i128;
-            let val = if sign == 0 { -mag } else { mag };
+            let raw_mag = u128::from_le_bytes(b[3..19].try_into().unwrap());
+            let mag = i128::try_from(raw_mag)
+                .map_err(|_| "BCP DECIMAL magnitude exceeds i128 range".to_string())?;
+            let val = if sign == 0 {
+                mag.checked_neg()
+                    .ok_or_else(|| "BCP DECIMAL negation overflow".to_string())?
+            } else {
+                mag
+            };
             Ok(Value::Decimal(val, scale))
         }
         DataType::Money if len >= 8 => {
@@ -1121,8 +1163,9 @@ pub(crate) fn export_bacpac(
     for tbl in &tables {
         let schema = logical_schema_name(&tbl.schema_name);
         let rows = table_rows.get(&tbl.id).map(|v| v.as_slice()).unwrap_or(&[]);
-        row_counts.push((format!("{}.{}", schema, tbl.name), rows.len()));
-        if !rows.is_empty() {
+        let live_count = rows.iter().filter(|r| !r.deleted).count();
+        row_counts.push((format!("{}.{}", schema, tbl.name), live_count));
+        if live_count > 0 {
             let bcp_path = format!(
                 "Data/{}.{}/TableData-000-00000.BCP",
                 schema, tbl.name
@@ -1392,7 +1435,7 @@ pub(crate) fn parse_bacpac(bytes: &[u8]) -> Result<ExtractedBacpacDatabase, Stri
             None => break,
         };
         if let Some(name_attr) = extract_xml_attr(&model_xml[start..tag_end], "Name") {
-            let parts = parse_bracketed_parts(&xml_unescape(name_attr));
+            let parts = parse_bracketed_parts(name_attr);
             if let Some(s) = parts.first() {
                 if !is_builtin_schema(s) {
                     schemas.push(s.clone());
@@ -1420,7 +1463,7 @@ pub(crate) fn parse_bacpac(bytes: &[u8]) -> Result<ExtractedBacpacDatabase, Stri
                 None => break,
             };
             if let Some(n) = extract_xml_attr(&block[r_start..r_end], "Name") {
-                let parts = parse_bracketed_parts(&xml_unescape(n));
+                let parts = parse_bracketed_parts(n);
                 if parts.len() == 3 {
                     pk_map
                         .entry((parts[0].to_ascii_lowercase(), parts[1].to_ascii_lowercase()))
@@ -1445,7 +1488,7 @@ pub(crate) fn parse_bacpac(bytes: &[u8]) -> Result<ExtractedBacpacDatabase, Stri
         let block = &model_xml[start..end];
         let header_end = block.find('>').unwrap_or(block.len());
         let tbl_parts = extract_xml_attr(&block[..header_end], "Name")
-            .map(|n| parse_bracketed_parts(&xml_unescape(n)))
+            .map(parse_bracketed_parts)
             .unwrap_or_default();
         if tbl_parts.len() == 2 {
             let schema_name = tbl_parts[0].clone();
@@ -1466,7 +1509,7 @@ pub(crate) fn parse_bacpac(bytes: &[u8]) -> Result<ExtractedBacpacDatabase, Stri
                 let cblock = &block[cstart..cend];
                 let cheader_end = cblock.find('>').unwrap_or(cblock.len());
                 let cparts = extract_xml_attr(&cblock[..cheader_end], "Name")
-                    .map(|n| parse_bracketed_parts(&xml_unescape(n)))
+                    .map(parse_bracketed_parts)
                     .unwrap_or_default();
                 if let Some(col_name) = cparts.last() {
                     let nullable = !cblock.contains("Name=\"IsNullable\" Value=\"False\"");
@@ -1617,10 +1660,10 @@ pub(crate) fn bacpac_to_snapshot_and_rows(
             schemas.push(tbl.schema_name.clone());
         }
         let mut columns = tbl.columns;
-        // Advance identity current past max inserted value so subsequent INSERTs don't collide.
+        // Advance identity current past extreme inserted value so subsequent INSERTs don't collide.
         for (c_idx, col) in columns.iter_mut().enumerate() {
             if let Some(ref mut ident) = col.identity {
-                let mut max_val: Option<i64> = None;
+                let mut extreme: Option<i64> = None;
                 for r in &tbl.rows {
                     let v = match r.get(c_idx) {
                         Some(Value::Int(n)) => Some(*n as i64),
@@ -1630,11 +1673,15 @@ pub(crate) fn bacpac_to_snapshot_and_rows(
                         _ => None,
                     };
                     if let Some(n) = v {
-                        max_val = Some(max_val.map_or(n, |cur| cur.max(n)));
+                        extreme = Some(match extreme {
+                            None => n,
+                            Some(cur) if ident.increment >= 0 => cur.max(n),
+                            Some(cur) => cur.min(n),
+                        });
                     }
                 }
-                if let Some(m) = max_val {
-                    ident.current = m + ident.increment;
+                if let Some(m) = extreme {
+                    ident.current = m.saturating_add(ident.increment);
                 }
             }
         }
@@ -1869,6 +1916,80 @@ mod tests {
         assert_eq!(
             parse_bracketed_parts(&formatted),
             vec!["edge", "Weird&<Tbl>", "A]B"]
+        );
+    }
+
+    #[test]
+    fn decode_bcp_decimal_out_of_range_magnitude_returns_err() {
+        let mut buf = vec![19, 38, 0, 0]; // len=19, precision=38, scale=0, sign=negative
+        buf.extend_from_slice(&(i128::MIN as u128).to_le_bytes()); // 2^127, overflows i128
+        let mut pos = 0;
+        let res = decode_bcp_value(&buf, &mut pos, &DataType::Decimal { precision: 38, scale: 0 });
+        assert!(res.is_err(), "out-of-range decimal magnitude should error, not panic");
+    }
+
+    #[test]
+    fn bcp_datetime_rounding_and_real_4byte_decode_and_tombstones() {
+        // 1. DATETIME .003 and .007 ticks roundtrip accurately
+        let d = NaiveDate::from_ymd_opt(2026, 4, 16).unwrap();
+        for ms in [0u32, 3, 7, 10, 997] {
+            let dt = NaiveDateTime::new(d, NaiveTime::from_hms_milli_opt(23, 59, 59, ms).unwrap());
+            let mut buf = Vec::new();
+            encode_bcp_value(&mut buf, &Value::DateTime(dt), &DataType::DateTime);
+            let mut pos = 0;
+            let got = decode_bcp_value(&buf, &mut pos, &DataType::DateTime).expect("decode datetime");
+            assert_eq!(got, Value::DateTime(dt), "ms={ms} should roundtrip exactly");
+        }
+
+        // 2. 4-byte REAL BCP value decodes into DataType::Float
+        let mut rbuf = vec![4u8];
+        rbuf.extend_from_slice(&(-12.5f32).to_le_bytes());
+        let mut rpos = 0;
+        let rval = decode_bcp_value(&rbuf, &mut rpos, &DataType::Float).expect("decode 4-byte real");
+        assert_eq!(rval, Value::Float((-12.5f64).to_bits()));
+
+        // 3. Deleted tombstones excluded from Origin.xml row count and empty BCP files skipped
+        let table = TableDef {
+            id: 1,
+            schema_id: 1,
+            schema_name: "dbo".to_string(),
+            name: "T".to_string(),
+            columns: vec![test_col(1, "Id", DataType::Int, false)],
+            check_constraints: vec![],
+            foreign_keys: vec![],
+            unique_constraints: vec![],
+        };
+        let snapshot = DatabaseCatalogSnapshot {
+            source_database: "TombDb".to_string(),
+            source_is_user_db: true,
+            compatibility_level: 160,
+            recovery_model: "SIMPLE".to_string(),
+            read_committed_snapshot: false,
+            allow_snapshot_isolation: false,
+            schemas: vec!["dbo".to_string()],
+            tables: vec![table],
+            indexes: vec![],
+            views: vec![],
+            routines: vec![],
+            triggers: vec![],
+            sequences: vec![],
+            synonyms: vec![],
+        };
+        let mut rows = HashMap::new();
+        rows.insert(
+            1,
+            vec![
+                StoredRow { deleted: true, values: vec![Value::Int(1)] },
+                StoredRow { deleted: true, values: vec![Value::Int(2)] },
+            ],
+        );
+        let archive = export_bacpac(&snapshot, &rows, "2026-01-01T00:00:00Z").expect("export");
+        let meta = inspect_bacpac(&archive).expect("inspect");
+        assert_eq!(meta.total_rows, 0);
+        let entries = read_zip_archive(&archive).expect("read zip");
+        assert!(
+            !entries.iter().any(|(k, _)| k.ends_with(".BCP")),
+            "all-deleted table should not emit an empty BCP file"
         );
     }
 }

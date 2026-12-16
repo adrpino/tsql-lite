@@ -8,7 +8,7 @@ use crate::catalog::{ColumnDef, DatabaseCatalogSnapshot, IdentityDef, TableDef};
 use crate::error::DbError;
 use crate::storage::StoredRow;
 use crate::types::{DataType, Value};
-use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use std::collections::{HashMap, HashSet};
 
 pub const MDF_PAGE_SIZE: usize = 8192;
@@ -568,11 +568,16 @@ fn decode_sql_decimal(bytes: &[u8], scale: u8) -> Value {
         return Value::Null;
     }
     let positive = bytes[0] != 0;
-    let mut mag: i128 = 0;
+    let mut raw_mag: u128 = 0;
     for (i, &b) in bytes[1..].iter().enumerate().take(16) {
-        mag |= (b as i128) << (i * 8);
+        raw_mag |= (b as u128) << (i * 8);
     }
-    let signed = if positive { mag } else { -mag };
+    let Ok(mag) = i128::try_from(raw_mag) else {
+        return Value::Null;
+    };
+    let Some(signed) = (if positive { Some(mag) } else { mag.checked_neg() }) else {
+        return Value::Null;
+    };
     Value::Decimal(signed, scale)
 }
 
@@ -587,9 +592,14 @@ fn decode_sql_datetime(bytes: &[u8]) -> Value {
         NaiveDate::from_ymd_opt(1900, 1, 1).unwrap(),
         NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
     );
-    let ms = (ticks * 1000) / 300;
-    let dt = epoch + Duration::days(days) + Duration::milliseconds(ms);
-    Value::DateTime(dt)
+    let ms = (ticks * 1000 + 150) / 300;
+    match epoch
+        .checked_add_signed(Duration::days(days))
+        .and_then(|d| d.checked_add_signed(Duration::milliseconds(ms)))
+    {
+        Some(dt) => Value::DateTime(dt),
+        None => Value::Null,
+    }
 }
 
 fn decode_sql_smalldatetime(bytes: &[u8]) -> Value {
@@ -674,14 +684,17 @@ fn decode_sql_datetimeoffset(bytes: &[u8], scale: u8) -> Value {
         return Value::Null;
     };
     let offset_mins = i16::from_le_bytes([bytes[tlen + 3], bytes[tlen + 4]]);
-    let local_dt = NaiveDateTime::new(d, t) + Duration::minutes(offset_mins as i64);
+    let Some(local_dt) = NaiveDateTime::new(d, t).checked_add_signed(Duration::minutes(offset_mins as i64)) else {
+        return Value::Null;
+    };
     let sign = if offset_mins >= 0 { '+' } else { '-' };
     let abs_mins = offset_mins.unsigned_abs();
     let off_h = abs_mins / 60;
     let off_m = abs_mins % 60;
     let formatted = format!(
-        "{} {}{:02}:{:02}",
-        local_dt.format("%Y-%m-%d %H:%M:%S%.f"),
+        "{}{} {}{:02}:{:02}",
+        local_dt.format("%Y-%m-%d %H:%M:%S"),
+        super::tsql_export::format_frac_7(local_dt.nanosecond()),
         sign,
         off_h,
         off_m
@@ -1297,7 +1310,7 @@ pub fn extract_database_from_page_map(pages: &MdfPageMap) -> Result<ExtractedMdf
                     Some(IdentityDef {
                         seed: 1,
                         increment: 1,
-                        current: max_val.map(|m| m + 1).unwrap_or(1),
+                        current: max_val.map(|m| m.saturating_add(1)).unwrap_or(1),
                     })
                 } else {
                     None
@@ -1807,5 +1820,31 @@ mod tests {
             parse_sysallocunit_record(&iter_page_records(&au_page, 1)[0]),
             Some((123456, 9999))
         );
+    }
+
+    #[test]
+    fn test_decode_sql_decimal_and_datetime_edge_cases() {
+        // Out-of-range 17-byte negative decimal (bit 127 set) must return Null, not panic
+        let mut bad_dec = vec![0u8];
+        bad_dec.extend_from_slice(&(i128::MIN as u128).to_le_bytes());
+        assert_eq!(decode_sql_decimal(&bad_dec, 0), Value::Null);
+
+        // DATETIME 2 ticks (2/300s = 6.667ms) rounds to 7ms, matching SQL Server
+        let mut dt_7ms = Vec::new();
+        dt_7ms.extend_from_slice(&2u32.to_le_bytes());
+        dt_7ms.extend_from_slice(&0i32.to_le_bytes());
+        assert_eq!(
+            decode_sql_datetime(&dt_7ms),
+            Value::DateTime(NaiveDateTime::new(
+                NaiveDate::from_ymd_opt(1900, 1, 1).unwrap(),
+                NaiveTime::from_hms_milli_opt(0, 0, 0, 7).unwrap()
+            ))
+        );
+
+        // Corrupt huge day count must return Null instead of panicking in chrono
+        let mut bad_dt = Vec::new();
+        bad_dt.extend_from_slice(&0u32.to_le_bytes());
+        bad_dt.extend_from_slice(&i32::MAX.to_le_bytes());
+        assert_eq!(decode_sql_datetime(&bad_dt), Value::Null);
     }
 }

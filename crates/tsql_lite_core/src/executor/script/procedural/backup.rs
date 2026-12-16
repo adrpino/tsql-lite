@@ -417,7 +417,7 @@ fn headeronly_result(parsed: ParsedBackup) -> QueryResult {
                 if let Some(lsn) = set.database_backup_lsn {
                     r[16] = Value::Decimal(lsn, 0);
                     if set.backup_type == 5 && lsn > 0 {
-                        r[46] = Value::Decimal(lsn, 0);
+                        r[47] = Value::Decimal(lsn, 0);
                     }
                 }
                 r[17] = Value::DateTime(set.backup_start_date);
@@ -638,14 +638,21 @@ fn filelistonly_result_from_files(
 }
 
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
-static RESTORING_MDF_PAGES: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<String, super::mdf::MdfPageMap>>,
+#[derive(Clone, Default)]
+struct RestoringBackupState {
+    mdf_pages: Option<super::mdf::MdfPageMap>,
+    module_ddls: Vec<String>,
+}
+
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+static RESTORING_BACKUP_STATE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<(usize, String), RestoringBackupState>>,
 > = std::sync::OnceLock::new();
 
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
-fn restoring_mdf_pages_store(
-) -> &'static std::sync::Mutex<HashMap<String, super::mdf::MdfPageMap>> {
-    RESTORING_MDF_PAGES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+fn restoring_backup_state_store(
+) -> &'static std::sync::Mutex<HashMap<(usize, String), RestoringBackupState>> {
+    RESTORING_BACKUP_STATE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
@@ -967,8 +974,31 @@ impl<'a> ScriptExecutor<'a> {
                 if stmt.recovery {
                     self.catalog
                         .set_database_restore_state(&target_db, false, None, None)?;
-                    if let Ok(mut guard) = restoring_mdf_pages_store().lock() {
-                        guard.remove(&target_db.to_ascii_lowercase());
+                    let catalog_key = self.catalog as *const dyn crate::catalog::Catalog as *const () as usize;
+                    let pending_ddls = restoring_backup_state_store()
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| {
+                            guard.remove(&(catalog_key, target_db.to_ascii_lowercase()))
+                        })
+                        .map(|st| st.module_ddls)
+                        .unwrap_or_default();
+                    if !pending_ddls.is_empty() {
+                        let prev_db = ctx.metadata.database.clone();
+                        ctx.metadata.database = Some(target_db.clone());
+                        for ddl in &pending_ddls {
+                            if let Ok(stmts) = crate::parser::parse_batch(ddl) {
+                                for mut s in stmts {
+                                    crate::executor::script::db_scope::qualify_statement(
+                                        &mut s,
+                                        ctx,
+                                        self.catalog,
+                                    );
+                                    let _ = self.execute(s, ctx);
+                                }
+                            }
+                        }
+                        ctx.metadata.database = prev_db;
                     }
                 }
                 return Ok(None);
@@ -1006,13 +1036,14 @@ impl<'a> ScriptExecutor<'a> {
                         msg_3013("RESTORE DATABASE", "MTF backup contains no backup sets.")
                     })?;
                     let btype = if set.backup_type == 5 { 5 } else { 1 };
-                    let target_key = target_db.to_ascii_lowercase();
+                    let catalog_key = self.catalog as *const dyn crate::catalog::Catalog as *const () as usize;
+                    let target_key = (catalog_key, target_db.to_ascii_lowercase());
                     let page_map = if btype == 5 {
                         // Differential SQL Server backup: overlay changed pages onto base FULL page map
-                        let mut base_pages = restoring_mdf_pages_store()
+                        let mut base_pages = restoring_backup_state_store()
                             .lock()
                             .ok()
-                            .and_then(|g| g.get(&target_key).cloned())
+                            .and_then(|g| g.get(&target_key).and_then(|st| st.mdf_pages.clone()))
                             .ok_or_else(|| DbError::Custom {
                                 class: 16,
                                 number: 3117,
@@ -1247,11 +1278,20 @@ impl<'a> ScriptExecutor<'a> {
             }
 
             let restoring = !stmt.recovery;
-            if let Ok(mut guard) = restoring_mdf_pages_store().lock() {
-                let key = target_db.to_ascii_lowercase();
+            let catalog_key = self.catalog as *const dyn crate::catalog::Catalog as *const () as usize;
+            if let Ok(mut guard) = restoring_backup_state_store().lock() {
+                let key = (catalog_key, target_db.to_ascii_lowercase());
                 if restoring {
-                    if let Some(pages) = pending_mdf_pages {
-                        guard.insert(key, pages);
+                    if pending_mdf_pages.is_some() || !module_ddls.is_empty() {
+                        guard.insert(
+                            key,
+                            RestoringBackupState {
+                                mdf_pages: pending_mdf_pages,
+                                module_ddls: module_ddls.clone(),
+                            },
+                        );
+                    } else {
+                        guard.remove(&key);
                     }
                 } else {
                     guard.remove(&key);

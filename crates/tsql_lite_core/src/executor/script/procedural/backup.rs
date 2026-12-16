@@ -79,6 +79,10 @@ enum ParsedBackup {
         payload_bytes: Vec<u8>,
     },
     Mtf(super::mtf::MtfParseResult),
+    Bacpac {
+        meta: super::bacpac::BacpacMetadata,
+        raw_bytes: Vec<u8>,
+    },
     Incomplete,
 }
 
@@ -198,6 +202,15 @@ fn read_and_validate_backup(path: &str, cmd: &str) -> Result<ParsedBackup, DbErr
     {
         let mtf = super::mtf::parse_mtf_backup(&bytes);
         return Ok(ParsedBackup::Mtf(mtf));
+    }
+
+    if super::bacpac::is_bacpac_archive(&bytes) {
+        let meta = super::bacpac::inspect_bacpac(&bytes)
+            .map_err(|e| msg_3013(cmd, &format!("Invalid BACPAC archive '{}': {}", path, e)))?;
+        return Ok(ParsedBackup::Bacpac {
+            meta,
+            raw_bytes: bytes,
+        });
     }
 
     if bytes.len() < MAGIC_HEADER.len() + 4 {
@@ -415,11 +428,30 @@ fn headeronly_result(parsed: ParsedBackup) -> QueryResult {
                 if let Some(flags) = set.flags {
                     r[29] = Value::Int(flags);
                 }
-                r[48] = Value::NVarChar(type_desc.to_string());
-                r[50] = Value::BigInt(set.backup_size);
+                r[49] = Value::NVarChar(type_desc.to_string());
+                r[51] = Value::BigInt(set.backup_size);
                 out.push(r);
             }
             out
+        }
+        ParsedBackup::Bacpac { meta, .. } => {
+            let mut r = vec![Value::Null; columns.len()];
+            r[0] = Value::NVarChar(format!("{}-BACPAC", meta.database_name));
+            r[1] = Value::NVarChar(format!(
+                "{} table(s), {} row(s)",
+                meta.table_count, meta.total_rows
+            ));
+            r[2] = Value::TinyInt(1); // Full
+            r[4] = Value::TinyInt(1); // Compressed ZIP
+            r[5] = Value::SmallInt(1);
+            r[6] = Value::TinyInt(2); // Disk
+            r[9] = Value::NVarChar(meta.database_name.clone());
+            r[10] = Value::Int(957);
+            r[12] = Value::BigInt(meta.compressed_size as i64);
+            r[23] = Value::TinyInt(160);
+            r[49] = Value::NVarChar("BACPAC".to_string());
+            r[51] = Value::BigInt(meta.compressed_size as i64);
+            vec![r]
         }
         ParsedBackup::Complete { header, .. } => {
             let type_desc = match header.backup_type {
@@ -677,6 +709,53 @@ impl<'a> ScriptExecutor<'a> {
                 table_rows.insert(tbl.id, rows);
             }
 
+            let lower_path = disk_path.to_ascii_lowercase();
+            if lower_path.ends_with(".sql") {
+                let script = super::tsql_export::export_database_to_tsql(&snapshot, &table_rows);
+                if let Some(parent) = std::path::Path::new(&disk_path).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                std::fs::write(&disk_path, script.as_bytes()).map_err(|e| {
+                    msg_3013(
+                        "BACKUP DATABASE",
+                        &format!(
+                            "Cannot open backup device '{}'. Operating system error: {}.",
+                            disk_path, e
+                        ),
+                    )
+                })?;
+                ctx.set_last_rowcount(0);
+                return Ok(None);
+            }
+            if lower_path.ends_with(".bacpac") {
+                let ts_iso = format!("{}Z", start_dt.format("%Y-%m-%dT%H:%M:%S"));
+                let archive =
+                    super::bacpac::export_bacpac(&snapshot, &table_rows, &ts_iso).map_err(|e| {
+                        msg_3013(
+                            "BACKUP DATABASE",
+                            &format!("Failed to build BACPAC archive '{}': {}.", disk_path, e),
+                        )
+                    })?;
+                if let Some(parent) = std::path::Path::new(&disk_path).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                std::fs::write(&disk_path, &archive).map_err(|e| {
+                    msg_3013(
+                        "BACKUP DATABASE",
+                        &format!(
+                            "Cannot open backup device '{}'. Operating system error: {}.",
+                            disk_path, e
+                        ),
+                    )
+                })?;
+                ctx.set_last_rowcount(0);
+                return Ok(None);
+            }
+
             let (first_lsn, last_lsn, checkpoint_lsn, database_backup_lsn) =
                 self.catalog
                     .record_database_backup(&db_name, stmt.differential, stmt.copy_only)?;
@@ -791,6 +870,16 @@ impl<'a> ScriptExecutor<'a> {
                         ctx.set_last_rowcount(res.rows.len());
                         Ok(Some(res))
                     }
+                    ParsedBackup::Bacpac { meta, .. } => {
+                        let res = filelistonly_result_from_files(
+                            &[],
+                            1,
+                            0,
+                            meta.compressed_size as i64,
+                        );
+                        ctx.set_last_rowcount(res.rows.len());
+                        Ok(Some(res))
+                    }
                     ParsedBackup::Incomplete => Err(msg_3013(
                         cmd,
                         &format!("The backup file '{}' is truncated or corrupt.", disk_path),
@@ -813,6 +902,19 @@ impl<'a> ScriptExecutor<'a> {
                                 &mtf.error_detail.unwrap_or_else(|| {
                                     format!("MTF backup verification failed for '{}'.", disk_path)
                                 }),
+                            ));
+                        }
+                        ctx.set_last_rowcount(0);
+                        Ok(None)
+                    }
+                    ParsedBackup::Bacpac { meta, .. } => {
+                        if !meta.model_sha256_valid {
+                            return Err(msg_3013(
+                                cmd,
+                                &format!(
+                                    "BACPAC verification failed for '{}': model.xml SHA-256 checksum mismatch.",
+                                    disk_path
+                                ),
                             ));
                         }
                         ctx.set_last_rowcount(0);
@@ -969,6 +1071,53 @@ impl<'a> ScriptExecutor<'a> {
                         BackupPayload {
                             catalog: extracted.catalog,
                             table_rows: extracted.table_rows,
+                        },
+                    )
+                }
+                ParsedBackup::Bacpac { meta, raw_bytes } => {
+                    let extracted = super::bacpac::parse_bacpac(&raw_bytes).map_err(|e| {
+                        msg_3013(
+                            "RESTORE DATABASE",
+                            &format!("Failed to parse BACPAC archive '{}': {}", disk_path, e),
+                        )
+                    })?;
+                    let (catalog, table_rows, ddls) =
+                        super::bacpac::bacpac_to_snapshot_and_rows(extracted);
+                    module_ddls = ddls;
+                    let now = self.clock.now_datetime_literal();
+                    let synthetic_header = BackupFileHeader {
+                        backup_name: Some(format!("{}-BACPAC", meta.database_name)),
+                        backup_description: None,
+                        backup_type: 1,
+                        compressed: true,
+                        has_backup_checksums: meta.model_sha256_valid,
+                        is_copy_only: false,
+                        database_name: meta.database_name,
+                        server_name: "localhost".to_string(),
+                        machine_name: "localhost".to_string(),
+                        user_name: "sa".to_string(),
+                        collation: "SQL_Latin1_General_CP1_CI_AS".to_string(),
+                        recovery_model: "SIMPLE".to_string(),
+                        compatibility_level: 160,
+                        backup_start_date: now,
+                        backup_finish_date: now,
+                        first_lsn: 1,
+                        last_lsn: 1,
+                        checkpoint_lsn: 1,
+                        database_backup_lsn: 0,
+                        backup_size: meta.compressed_size as i64,
+                        compressed_backup_size: meta.compressed_size as i64,
+                        backup_set_guid: uuid::Uuid::new_v4().to_string(),
+                        family_guid: uuid::Uuid::new_v4().to_string(),
+                        binding_id: uuid::Uuid::new_v4().to_string(),
+                        recovery_fork_id: uuid::Uuid::new_v4().to_string(),
+                        files: vec![],
+                    };
+                    (
+                        synthetic_header,
+                        BackupPayload {
+                            catalog,
+                            table_rows,
                         },
                     )
                 }

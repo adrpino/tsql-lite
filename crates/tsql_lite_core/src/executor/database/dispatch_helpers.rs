@@ -145,9 +145,27 @@ where
     } else if let Statement::Session(SessionStatement::SetIdentityInsert(ref id_stmt)) = stmt {
         let storage_guard = state.storage.read();
         let (catalog, _) = storage_guard.get_refs();
-        let schema = id_stmt.table.schema_or_dbo();
-        if catalog.find_table(schema, &id_stmt.table.name).is_none() {
-            return Some(Err(DbError::table_not_found(schema, &id_stmt.table.name)));
+        let mut table_obj = id_stmt.table.clone();
+        if let Some(ref db_name) = ctx.metadata.database {
+            if table_obj.database.is_none()
+                && crate::executor::database_catalog::is_user_database(catalog, db_name)
+            {
+                let logical_schema = table_obj.schema_or_dbo();
+                let (owner_db, _) =
+                    crate::executor::database_catalog::split_db_schema(logical_schema);
+                if owner_db.is_none() {
+                    table_obj.schema = Some(
+                        crate::executor::database_catalog::db_schema_key(
+                            db_name,
+                            logical_schema,
+                        ),
+                    );
+                }
+            }
+        }
+        let schema = table_obj.schema_or_dbo();
+        if catalog.find_table(schema, &table_obj.name).is_none() {
+            return Some(Err(DbError::table_not_found(schema, &table_obj.name)));
         }
 
         let table_name = normalize_identifier(&id_stmt.table.name);

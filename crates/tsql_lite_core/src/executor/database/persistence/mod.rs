@@ -408,6 +408,82 @@ where
     pub fn import_checkpoint(&self, payload: &str) -> Result<(), DbError> {
         self.checkpoint_manager().import_checkpoint(payload)
     }
+
+    /// Export a database's schemas, tables, rows, constraints, indexes, views,
+    /// and routines as a deterministic, SQL Server-compatible T-SQL script.
+    pub fn export_database_to_tsql_script(&self, db_name: &str) -> Result<String, DbError> {
+        let guard = self.inner.storage.read();
+        let snapshot = guard.catalog.extract_database_snapshot(db_name)?;
+        let mut table_rows = std::collections::HashMap::new();
+        for tbl in &snapshot.tables {
+            let rows = guard
+                .storage
+                .scan_rows(tbl.id)?
+                .collect::<Result<Vec<_>, _>>()?;
+            table_rows.insert(tbl.id, rows);
+        }
+        Ok(
+            crate::executor::script::procedural::tsql_export::export_database_to_tsql(
+                &snapshot,
+                &table_rows,
+            ),
+        )
+    }
+
+    /// Export a database as a standard SQL Server `.bacpac` archive (OPC ZIP with
+    /// `DacMetadata.xml`, `model.xml`, `Origin.xml`, `[Content_Types].xml`, and BCP data).
+    pub fn export_database_to_bacpac(&self, db_name: &str) -> Result<Vec<u8>, DbError> {
+        let guard = self.inner.storage.read();
+        let snapshot = guard.catalog.extract_database_snapshot(db_name)?;
+        let mut table_rows = std::collections::HashMap::new();
+        for tbl in &snapshot.tables {
+            let rows = guard
+                .storage
+                .scan_rows(tbl.id)?
+                .collect::<Result<Vec<_>, _>>()?;
+            table_rows.insert(tbl.id, rows);
+        }
+        let ts = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        crate::executor::script::procedural::bacpac::export_bacpac(&snapshot, &table_rows, &ts)
+            .map_err(DbError::Execution)
+    }
+
+    /// Import a `.bacpac` archive into `target_db` (creating or replacing the database).
+    pub fn import_database_from_bacpac(
+        &self,
+        target_db: &str,
+        bytes: &[u8],
+    ) -> Result<(), DbError> {
+        let extracted = crate::executor::script::procedural::bacpac::parse_bacpac(bytes)
+            .map_err(DbError::Execution)?;
+        let (snapshot, table_rows, module_ddls) =
+            crate::executor::script::procedural::bacpac::bacpac_to_snapshot_and_rows(extracted);
+        {
+            let mut guard = self.inner.storage.write();
+            let restore_map =
+                guard
+                    .catalog
+                    .restore_database_snapshot(target_db, snapshot, true)?;
+            for old_id in restore_map.dropped_table_ids {
+                let _ = guard.storage.clear_table(old_id);
+            }
+            for (snap_tid, new_tid) in restore_map.table_pairs {
+                guard.storage.ensure_table(new_tid)?;
+                if let Some(rows) = table_rows.get(&snap_tid) {
+                    guard.storage.replace_table(new_tid, rows.clone())?;
+                }
+            }
+        }
+        if !module_ddls.is_empty() {
+            let sid = self.create_session();
+            let _ = self.set_session_database(sid, target_db.to_string());
+            for ddl in &module_ddls {
+                let _ = self.execute_session_batch_sql(sid, ddl);
+            }
+            let _ = self.close_session(sid);
+        }
+        Ok(())
+    }
 }
 
 impl<C, S> SessionManagerTrait for DatabaseInner<C, S>

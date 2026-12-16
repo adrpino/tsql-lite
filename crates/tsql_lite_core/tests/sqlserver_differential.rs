@@ -670,3 +670,214 @@ async fn live_sqlserver_bak_phase1_compressed_lob_catalog_types_and_diff() {
     let _ = std::fs::remove_file(&host_comp);
     let _ = std::fs::remove_file(&host_diff);
 }
+
+#[tokio::test]
+#[ignore = "Requires live SQL Server 2022 container with mounted backup volume (run via ./scripts/test-compat.sh)"]
+async fn live_sqlserver_bak_phase2_export_to_sqlserver() {
+    use sqlserver_diff::harness::{DiffValue, LiveSqlServerConfig, run_sqlserver_batch};
+
+    let host_dir = match std::env::var("SQLSERVER_BAK_HOST_DIR") {
+        Ok(v) if !v.is_empty() => v,
+        _ => {
+            eprintln!("SKIP: SQLSERVER_BAK_HOST_DIR not set (run via ./scripts/test-compat.sh)");
+            return;
+        }
+    };
+    let container_dir = std::env::var("SQLSERVER_BAK_CONTAINER_DIR")
+        .unwrap_or_else(|_| "/var/opt/mssql/backup".to_string());
+
+    let cfg = LiveSqlServerConfig::from_env();
+    let mut client = connect_sqlserver(&cfg)
+        .await
+        .expect("Could not connect to SQL Server");
+
+    let engine = Engine::new();
+
+    // 1. Build a rich database in tsql-lite
+    run_tsql_lite_batch(
+        &engine,
+        "CREATE DATABASE [Phase2Src];
+         USE [Phase2Src];
+         CREATE SCHEMA [app];
+         CREATE TABLE [app].[Accounts] (
+             Id INT IDENTITY(1,1) PRIMARY KEY,
+             Code NVARCHAR(32) NOT NULL,
+             Balance DECIMAL(18,2) NOT NULL,
+             Fee MONEY NOT NULL,
+             CreatedOn DATE NOT NULL,
+             Bio NVARCHAR(MAX) NULL,
+             Payload VARBINARY(MAX) NULL
+         );
+         CREATE TABLE [app].[Ledger] (
+             EntryId INT IDENTITY(10,10) PRIMARY KEY,
+             AccountId INT NOT NULL REFERENCES [app].[Accounts](Id),
+             Delta DECIMAL(18,2) NOT NULL
+         );
+         INSERT INTO [app].[Accounts] (Code, Balance, Fee, CreatedOn, Bio, Payload)
+         VALUES (N'ACC-1', 1500.75, 12.50, '2026-04-16', REPLICATE(N'Q', 11000), 0xCAFEBABE);
+         INSERT INTO [app].[Accounts] (Code, Balance, Fee, CreatedOn, Bio, Payload)
+         VALUES (N'O''Hara', -42.10, 0.00, '2025-12-31', NULL, NULL);
+         INSERT INTO [app].[Ledger] (AccountId, Delta) VALUES (1, 1500.75), (2, -42.10);",
+    )
+    .expect("setup Phase2Src in tsql-lite");
+    run_tsql_lite_batch(&engine, "USE [Phase2Src];").expect("use Phase2Src");
+    run_tsql_lite_batch(
+        &engine,
+        "CREATE VIEW [app].[vAccountSummary] AS
+         SELECT Id, Code, Balance FROM [app].[Accounts];",
+    )
+    .expect("create view in Phase2Src");
+    run_tsql_lite_batch(
+        &engine,
+        "CREATE PROCEDURE [app].[uspLookupAccount] @Code NVARCHAR(32) AS
+         BEGIN
+             SELECT Id, Code, Balance FROM [app].[Accounts] WHERE Code = @Code;
+         END;",
+    )
+    .expect("create proc in Phase2Src");
+
+    // 2. Export to .sql and .bacpac via BACKUP DATABASE
+    let host_sql = format!("{}/phase2_export.sql", host_dir);
+    let host_bacpac = format!("{}/phase2_export.bacpac", host_dir);
+    let _ = std::fs::remove_file(&host_sql);
+    let _ = std::fs::remove_file(&host_bacpac);
+
+    run_tsql_lite_batch(
+        &engine,
+        &format!(
+            "BACKUP DATABASE [Phase2Src] TO DISK = N'{}';
+             BACKUP DATABASE [Phase2Src] TO DISK = N'{}';",
+            host_sql.replace('\'', "''"),
+            host_bacpac.replace('\'', "''")
+        ),
+    )
+    .expect("export Phase2Src to .sql and .bacpac");
+
+    let script = std::fs::read_to_string(&host_sql).expect("read exported .sql");
+
+    // 3. Execute the exported T-SQL script directly on LIVE SQL Server 2022!
+    let ss_db = "TsqlLitePhase2Imported";
+    client
+        .simple_query(&format!(
+            "USE master;
+             IF DB_ID(N'{db}') IS NOT NULL
+             BEGIN
+                 ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+                 DROP DATABASE [{db}];
+             END;
+             CREATE DATABASE [{db}];",
+            db = ss_db
+        ))
+        .await
+        .expect("create target DB on SQL Server 2022")
+        .into_results()
+        .await
+        .expect("drain create DB");
+
+    client
+        .simple_query(&format!("USE [{db}];", db = ss_db))
+        .await
+        .expect("USE target DB on SQL Server 2022")
+        .into_results()
+        .await
+        .expect("drain USE DB");
+
+    for batch in script.split("\nGO\n") {
+        let trimmed = batch.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        client
+            .simple_query(trimmed)
+            .await
+            .unwrap_or_else(|e| panic!("SQL Server 2022 rejected exported batch:\n{trimmed}\nError: {e}"))
+            .into_results()
+            .await
+            .unwrap_or_else(|e| panic!("SQL Server 2022 failed executing exported batch:\n{trimmed}\nError: {e}"));
+    }
+
+    // 4. Query LIVE SQL Server 2022 to verify schema, data, FK, LOBs, VIEW, and PROC!
+    let ss_rows = run_sqlserver_batch(
+        &mut client,
+        &format!(
+            "USE [{db}];
+             SELECT Id, Code, LEN(Bio), DATALENGTH(Payload)
+             FROM [app].[Accounts]
+             ORDER BY Id;",
+            db = ss_db
+        ),
+    )
+    .await
+    .expect("query SQL Server 2022 app.Accounts");
+    assert_eq!(ss_rows.len(), 2);
+    assert_eq!(ss_rows[0][0], DiffValue::Int(1));
+    assert_eq!(ss_rows[0][1], DiffValue::Str("ACC-1".to_string()));
+    assert_eq!(ss_rows[0][2], DiffValue::Int(11000));
+    assert_eq!(ss_rows[0][3], DiffValue::Int(4));
+    assert_eq!(ss_rows[1][0], DiffValue::Int(2));
+    assert_eq!(ss_rows[1][1], DiffValue::Str("O'Hara".to_string()));
+
+    let ss_proc = run_sqlserver_batch(
+        &mut client,
+        &format!(
+            "USE [{db}]; EXEC [app].[uspLookupAccount] @Code = N'O''Hara';",
+            db = ss_db
+        ),
+    )
+    .await
+    .expect("EXEC exported proc on SQL Server 2022");
+    assert_eq!(ss_proc.len(), 1);
+    assert_eq!(ss_proc[0][0], DiffValue::Int(2));
+
+    // 5. Full bidirectional round-trip: SQL Server 2022 BACKUP WITH COMPRESSION -> tsql-lite RESTORE!
+    let bak_name = "phase2_roundtrip.bak";
+    let container_bak = format!("{}/{}", container_dir, bak_name);
+    let host_bak = format!("{}/{}", host_dir, bak_name);
+    let _ = std::fs::remove_file(&host_bak);
+
+    client
+        .simple_query(&format!(
+            "BACKUP DATABASE [{db}] TO DISK = N'{bak}' WITH FORMAT, INIT, COMPRESSION;",
+            db = ss_db,
+            bak = container_bak
+        ))
+        .await
+        .expect("SQL Server 2022 BACKUP WITH COMPRESSION failed")
+        .into_results()
+        .await
+        .expect("drain BACKUP");
+
+    run_tsql_lite_batch(
+        &engine,
+        &format!(
+            "RESTORE DATABASE [RoundTripBack] FROM DISK = N'{}' WITH RECOVERY;",
+            host_bak.replace('\'', "''")
+        ),
+    )
+    .expect("RESTORE SQL Server 2022 compressed .bak back into tsql-lite");
+
+    let rt_rows = run_tsql_lite_batch(
+        &engine,
+        "USE [RoundTripBack];
+         SELECT Id, Code, LEN(Bio), DATALENGTH(Payload)
+         FROM [app].[Accounts]
+         ORDER BY Id;",
+    )
+    .expect("query RoundTripBack in tsql-lite");
+    assert_eq!(rt_rows.len(), 2);
+    assert_eq!(rt_rows[0][1], DiffValue::Str("ACC-1".to_string()));
+    assert_eq!(rt_rows[0][2], DiffValue::Int(11000));
+    assert_eq!(rt_rows[0][3], DiffValue::Int(4));
+    assert_eq!(rt_rows[1][1], DiffValue::Str("O'Hara".to_string()));
+
+    // Cleanup
+    let _ = client
+        .simple_query(&format!(
+            "USE master; ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}];",
+            db = ss_db
+        ))
+        .await;
+    let _ = std::fs::remove_file(&host_sql);
+    let _ = std::fs::remove_file(&host_bacpac);
+    let _ = std::fs::remove_file(&host_bak);
+}

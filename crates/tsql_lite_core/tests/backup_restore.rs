@@ -1029,3 +1029,145 @@ fn test_mtf_mdf_page_restore_database_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_export_tsql_script_and_bacpac_roundtrip() {
+    let dir = temp_dir("export_phase2");
+    let sql_path = dir.join("export.sql");
+    let bacpac_path = dir.join("export.bacpac");
+    let sql_path_s = sql_str(&sql_path);
+    let bacpac_path_s = sql_str(&bacpac_path);
+
+    let mut engine = Engine::new();
+    exec(
+        &mut engine,
+        "CREATE DATABASE ExportSrc;
+         USE ExportSrc;
+         CREATE SCHEMA sales;
+         CREATE TABLE sales.Customers (
+             Id INT IDENTITY(1,1) PRIMARY KEY,
+             Name NVARCHAR(100) NOT NULL,
+             Balance DECIMAL(18,2) NOT NULL,
+             Notes NVARCHAR(MAX) NULL,
+             RawData VARBINARY(MAX) NULL
+         );
+         INSERT INTO sales.Customers (Name, Balance, Notes, RawData)
+         VALUES (N'O''Brien', 1234.56, REPLICATE(N'Z', 9000), 0xDEADBEEF);
+         INSERT INTO sales.Customers (Name, Balance, Notes, RawData)
+         VALUES (N'Bob', -50.25, NULL, NULL);",
+    );
+    exec(&mut engine, "USE ExportSrc;");
+    exec(
+        &mut engine,
+        "CREATE VIEW sales.vCustomers AS SELECT Id, Name, Balance FROM sales.Customers;",
+    );
+    exec(
+        &mut engine,
+        "CREATE PROCEDURE sales.uspGetCustomer @Id INT AS
+         BEGIN
+             SELECT Id, Name FROM sales.Customers WHERE Id = @Id;
+         END;",
+    );
+
+    // 1. Export to .sql via BACKUP DATABASE and verify script replays cleanly into a fresh DB
+    exec(
+        &mut engine,
+        &format!("BACKUP DATABASE ExportSrc TO DISK = N'{sql_path_s}';"),
+    );
+    let script = fs::read_to_string(&sql_path).expect("read exported .sql");
+    assert!(script.contains("CREATE SCHEMA [sales];"));
+    assert!(script.contains("CREATE TABLE [sales].[Customers]"));
+    assert!(script.contains("SET IDENTITY_INSERT [sales].[Customers] ON;"));
+    assert!(script.contains("N'O''Brien'"));
+    assert!(script.contains("0xDEADBEEF"));
+
+    // Also verify Engine::export_database_to_tsql_script matches
+    let api_script = engine
+        .export_database_to_tsql_script("ExportSrc")
+        .expect("api tsql export");
+    assert_eq!(script, api_script);
+
+    // Replay GO-delimited batches into a fresh database
+    exec(&mut engine, "CREATE DATABASE ReplayedSql;");
+    for batch in script.split("\nGO\n") {
+        let trimmed = batch.trim();
+        if trimmed.is_empty() || trimmed.starts_with("--") && !trimmed.contains('\n') {
+            continue;
+        }
+        exec(&mut engine, &format!("USE ReplayedSql;\n{trimmed}"));
+    }
+    let replayed = query(
+        &mut engine,
+        "USE ReplayedSql; SELECT Id, Name, LEN(Notes), DATALENGTH(RawData) FROM sales.Customers ORDER BY Id;",
+    );
+    assert_eq!(replayed.rows.len(), 2);
+    assert_eq!(replayed.rows[0][0], Value::Int(1));
+    assert_eq!(replayed.rows[0][1], Value::NVarChar("O'Brien".into()));
+    assert_eq!(replayed.rows[0][2], Value::Int(9000));
+    assert_eq!(replayed.rows[0][3], Value::Int(4));
+
+    // 2. Export to .bacpac via BACKUP DATABASE, inspect, verify, and restore
+    exec(
+        &mut engine,
+        &format!("BACKUP DATABASE ExportSrc TO DISK = N'{bacpac_path_s}';"),
+    );
+    let hdr = query(
+        &mut engine,
+        &format!("RESTORE HEADERONLY FROM DISK = N'{bacpac_path_s}';"),
+    );
+    assert_eq!(hdr.rows.len(), 1);
+    assert_eq!(
+        hdr.rows[0][col_index(&hdr, "DatabaseName")],
+        Value::NVarChar("ExportSrc".into())
+    );
+    assert_eq!(
+        hdr.rows[0][col_index(&hdr, "BackupTypeDescription")],
+        Value::NVarChar("BACPAC".into())
+    );
+    exec(
+        &mut engine,
+        &format!("RESTORE VERIFYONLY FROM DISK = N'{bacpac_path_s}';"),
+    );
+    exec(
+        &mut engine,
+        &format!("RESTORE DATABASE RestoredBacpac FROM DISK = N'{bacpac_path_s}' WITH RECOVERY;"),
+    );
+
+    let bres = query(
+        &mut engine,
+        "USE RestoredBacpac; SELECT Id, Name, LEN(Notes), DATALENGTH(RawData) FROM sales.Customers ORDER BY Id;",
+    );
+    assert_eq!(bres.rows.len(), 2);
+    assert_eq!(bres.rows[0][1], Value::NVarChar("O'Brien".into()));
+    assert_eq!(bres.rows[0][2], Value::Int(9000));
+    assert_eq!(bres.rows[0][3], Value::Int(4));
+    assert_eq!(bres.rows[1][2], Value::Null);
+
+    let vres = query(
+        &mut engine,
+        "USE RestoredBacpac; SELECT Id, Name FROM sales.vCustomers ORDER BY Id;",
+    );
+    assert_eq!(vres.rows.len(), 2);
+
+    let pres = query(
+        &mut engine,
+        "USE RestoredBacpac; EXEC sales.uspGetCustomer @Id = 1;",
+    );
+    assert_eq!(pres.rows.len(), 1);
+    assert_eq!(pres.rows[0][1], Value::NVarChar("O'Brien".into()));
+
+    // 3. Also verify Engine::export_database_to_bacpac / import_database_from_bacpac in-memory API
+    let mem_bacpac = engine
+        .export_database_to_bacpac("ExportSrc")
+        .expect("in-memory bacpac export");
+    engine
+        .import_database_from_bacpac("MemBacpacDb", &mem_bacpac)
+        .expect("in-memory bacpac import");
+    let mres = query(
+        &mut engine,
+        "USE MemBacpacDb; SELECT COUNT(*) FROM sales.Customers;",
+    );
+    assert_eq!(mres.rows[0][0], Value::BigInt(2));
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -47,7 +47,7 @@ fn col_index(res: &QueryResult, name: &str) -> usize {
         .unwrap_or_else(|| panic!("column `{name}` not found in {:?}", res.columns))
 }
 
-fn sql_str(path: &PathBuf) -> String {
+fn sql_str(path: &std::path::Path) -> String {
     path.to_string_lossy().replace('\'', "''")
 }
 
@@ -559,8 +559,8 @@ fn encode_mtf_datetime(y: u16, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> [u8; 5] {
 
 fn mtf_xor(bytes: &[u8]) -> u16 {
     let mut sum = 0u16;
-    for c in bytes.chunks_exact(2) {
-        sum ^= u16::from_le_bytes([c[0], c[1]]);
+    for c in bytes.as_chunks::<2>().0 {
+        sum ^= u16::from_le_bytes(*c);
     }
     sum
 }
@@ -592,7 +592,7 @@ fn build_mtf_dblk(
         blk.extend_from_slice(&enc);
     }
     // 4-byte align before first stream
-    while blk.len() % 4 != 0 {
+    while !blk.len().is_multiple_of(4) {
         blk.push(0);
     }
     let first_event = blk.len() as u16;
@@ -609,14 +609,14 @@ fn build_mtf_dblk(
         shdr[20..22].copy_from_slice(&sck.to_le_bytes());
         blk.extend_from_slice(&shdr);
         blk.extend_from_slice(payload);
-        while blk.len() % 4 != 0 {
+        while !blk.len().is_multiple_of(4) {
             blk.push(0);
         }
     }
 
     // Emit SPAD stream to align to next FLB boundary
     let cur = blk.len();
-    let target = ((cur + 22 + flb - 1) / flb) * flb;
+    let target = (cur + 22).div_ceil(flb) * flb;
     let pad_len = target - (cur + 22);
     let mut spad = [0u8; 22];
     spad[0..4].copy_from_slice(b"SPAD");
@@ -830,7 +830,7 @@ fn build_mdf_primary_record(
 
     // Null bitmap
     rec.extend_from_slice(&num_cols.to_le_bytes());
-    let mut bm = vec![0u8; ((num_cols as usize) + 7) / 8];
+    let mut bm = vec![0u8; (num_cols as usize).div_ceil(8)];
     for &c in null_cols {
         bm[c / 8] |= 1 << (c % 8);
     }

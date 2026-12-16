@@ -47,8 +47,8 @@ pub struct MtfParseResult {
 /// Compute MTF 16-bit word-wise XOR checksum over a byte slice of even length.
 pub fn mtf_xor_checksum(bytes: &[u8]) -> u16 {
     let mut sum: u16 = 0;
-    for chunk in bytes.chunks_exact(2) {
-        sum ^= u16::from_le_bytes([chunk[0], chunk[1]]);
+    for chunk in bytes.as_chunks::<2>().0 {
+        sum ^= u16::from_le_bytes(*chunk);
     }
     sum
 }
@@ -106,8 +106,10 @@ fn read_mtf_string(block: &[u8], addr_off: usize, string_type: u8) -> Option<Str
         2 => {
             // UTF-16LE
             let units: Vec<u16> = slice
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect();
             String::from_utf16_lossy(&units)
         }

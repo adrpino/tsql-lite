@@ -70,7 +70,7 @@ struct BackupPayload {
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 enum ParsedBackup {
     Complete {
-        header: BackupFileHeader,
+        header: Box<BackupFileHeader>,
         payload_bytes: Vec<u8>,
     },
     Mtf(super::mtf::MtfParseResult),
@@ -250,7 +250,7 @@ fn read_and_validate_backup(path: &str, cmd: &str) -> Result<ParsedBackup, DbErr
     }
 
     Ok(ParsedBackup::Complete {
-        header,
+        header: Box::new(header),
         payload_bytes: bytes[payload_start..payload_end].to_vec(),
     })
 }
@@ -822,7 +822,7 @@ impl<'a> ScriptExecutor<'a> {
                     payload_bytes,
                 } => {
                     let payload = decode_payload(&header, &payload_bytes, "RESTORE DATABASE")?;
-                    (header, payload)
+                    (*header, payload)
                 }
                 ParsedBackup::Mtf(mtf) => {
                     if !mtf.valid {

@@ -85,7 +85,7 @@ pub fn find_mdf_page_alignment(mqda_bytes: &[u8]) -> Option<usize> {
             return 0;
         }
         let mut valid_pages = 0usize;
-        for chunk in mqda_bytes[off..].chunks_exact(MDF_PAGE_SIZE).take(64) {
+        for chunk in mqda_bytes[off..].as_chunks::<MDF_PAGE_SIZE>().0.iter().take(64) {
             if let Some(hdr) = MdfPageHeader::parse(chunk) {
                 if hdr.page_type == 1 || hdr.page_type == 15 || hdr.page_type == 13 || hdr.page_type == 8 || hdr.page_type == 11 {
                     valid_pages += 1;
@@ -136,16 +136,16 @@ pub fn find_mdf_page_alignment(mqda_bytes: &[u8]) -> Option<usize> {
 
 /// Pure function: collect all valid leaf 8KB MDF data pages (`m_type == 1`, `m_level == 0`)
 /// across one or more `MQDA` streams, aligning each stream independently.
-pub fn collect_leaf_data_pages<'a>(streams: &'a [Vec<u8>]) -> Vec<(MdfPageHeader, &'a [u8])> {
+pub fn collect_leaf_data_pages(streams: &[Vec<u8>]) -> Vec<(MdfPageHeader, &[u8])> {
     let mut data_pages = Vec::new();
     for stream in streams {
         let Some(page_offset) = find_mdf_page_alignment(stream) else {
             continue;
         };
-        for chunk in stream[page_offset..].chunks_exact(MDF_PAGE_SIZE) {
+        for chunk in stream[page_offset..].as_chunks::<MDF_PAGE_SIZE>().0 {
             if let Some(hdr) = MdfPageHeader::parse(chunk) {
                 if hdr.page_type == 1 && hdr.level == 0 {
-                    data_pages.push((hdr, chunk));
+                    data_pages.push((hdr, chunk.as_slice()));
                 }
             }
         }
@@ -199,7 +199,7 @@ fn parse_primary_record<'a>(page: &'a [u8], offset: usize) -> Option<RawRecord<'
         }
         let num_cols = u16::from_le_bytes([rec[pos], rec[pos + 1]]) as usize;
         pos += 2;
-        let bitmap_len = (num_cols + 7) / 8;
+        let bitmap_len = num_cols.div_ceil(8);
         if pos + bitmap_len > rec.len() {
             return None;
         }
@@ -255,8 +255,10 @@ fn iter_page_records<'a>(page: &'a [u8], slot_cnt: u16) -> Vec<RawRecord<'a>> {
 
 fn decode_utf16le(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     String::from_utf16_lossy(&units)
 }

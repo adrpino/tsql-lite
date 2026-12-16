@@ -64,10 +64,7 @@ pub fn parse_backup_database(parser: &mut Parser) -> Result<Statement, ParseErro
 
     if parser.at_keyword(Keyword::With) {
         let _ = parser.next();
-        loop {
-            let Some(opt) = token_word(parser.peek()) else {
-                break;
-            };
+        while let Some(opt) = token_word(parser.peek()) {
             let _ = parser.next();
             match opt.as_str() {
                 "DIFFERENTIAL" => differential = true,
@@ -154,10 +151,7 @@ fn parse_restore_inspect(
 
     if parser.at_keyword(Keyword::With) {
         let _ = parser.next();
-        loop {
-            let Some(opt) = token_word(parser.peek()) else {
-                break;
-            };
+        while let Some(opt) = token_word(parser.peek()) {
             let _ = parser.next();
             match opt.as_str() {
                 "CHECKSUM" => checksum = true,
@@ -214,10 +208,7 @@ fn parse_restore_database(parser: &mut Parser) -> Result<Statement, ParseError> 
 
     if parser.at_keyword(Keyword::With) {
         let _ = parser.next();
-        loop {
-            let Some(opt) = token_word(parser.peek()) else {
-                break;
-            };
+        while let Some(opt) = token_word(parser.peek()) {
             let _ = parser.next();
             match opt.as_str() {
                 "REPLACE" => replace = true,

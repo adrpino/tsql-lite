@@ -79,6 +79,10 @@ enum ParsedBackup {
         payload_bytes: Vec<u8>,
     },
     Mtf(super::mtf::MtfParseResult),
+    Bacpac {
+        meta: super::bacpac::BacpacMetadata,
+        raw_bytes: Vec<u8>,
+    },
     Incomplete,
 }
 
@@ -193,9 +197,20 @@ fn read_and_validate_backup(path: &str, cmd: &str) -> Result<ParsedBackup, DbErr
         )
     })?;
 
-    if bytes.len() >= 4 && &bytes[..4] == super::mtf::MTF_TAPE_MAGIC {
+    if bytes.len() >= 4 && &bytes[..4] == super::mtf::MTF_TAPE_MAGIC
+        || super::mtf_compress::is_mssql_compressed_bak(&bytes)
+    {
         let mtf = super::mtf::parse_mtf_backup(&bytes);
         return Ok(ParsedBackup::Mtf(mtf));
+    }
+
+    if super::bacpac::is_bacpac_archive(&bytes) {
+        let meta = super::bacpac::inspect_bacpac(&bytes)
+            .map_err(|e| msg_3013(cmd, &format!("Invalid BACPAC archive '{}': {}", path, e)))?;
+        return Ok(ParsedBackup::Bacpac {
+            meta,
+            raw_bytes: bytes,
+        });
     }
 
     if bytes.len() < MAGIC_HEADER.len() + 4 {
@@ -366,6 +381,10 @@ fn headeronly_result(parsed: ParsedBackup) -> QueryResult {
             let mut out = Vec::with_capacity(mtf.sets.len());
             for set in mtf.sets {
                 let mut r = vec![Value::Null; columns.len()];
+                let type_desc = match set.backup_type {
+                    5 => "Database Differential",
+                    _ => "Database",
+                };
                 r[0] = set
                     .backup_name
                     .map(Value::NVarChar)
@@ -374,25 +393,65 @@ fn headeronly_result(parsed: ParsedBackup) -> QueryResult {
                     .backup_description
                     .map(Value::NVarChar)
                     .unwrap_or(Value::Null);
-                r[2] = Value::TinyInt(1); // Database
+                r[2] = Value::TinyInt(set.backup_type);
                 r[4] = Value::TinyInt(if set.compressed { 1 } else { 0 });
                 r[5] = Value::SmallInt(set.position);
                 r[6] = Value::TinyInt(2); // Disk
                 r[7] = Value::NVarChar(set.user_name);
                 r[8] = Value::NVarChar(set.server_name.clone());
                 r[9] = Value::NVarChar(set.database_name);
+                if let Some(ver) = set.database_version {
+                    r[10] = Value::Int(ver);
+                }
                 r[11] = Value::DateTime(set.backup_start_date);
                 r[12] = Value::BigInt(set.backup_size);
+                if let Some(lsn) = set.first_lsn {
+                    r[13] = Value::Decimal(lsn, 0);
+                }
+                if let Some(lsn) = set.last_lsn {
+                    r[14] = Value::Decimal(lsn, 0);
+                }
+                if let Some(lsn) = set.checkpoint_lsn {
+                    r[15] = Value::Decimal(lsn, 0);
+                }
+                if let Some(lsn) = set.database_backup_lsn {
+                    r[16] = Value::Decimal(lsn, 0);
+                    if set.backup_type == 5 && lsn > 0 {
+                        r[47] = Value::Decimal(lsn, 0);
+                    }
+                }
                 r[17] = Value::DateTime(set.backup_start_date);
                 r[18] = Value::DateTime(set.backup_finish_date);
                 r[25] = Value::Int(set.software_major as i32);
                 r[26] = Value::Int(set.software_minor as i32);
                 r[28] = Value::NVarChar(set.server_name);
-                r[48] = Value::NVarChar("Database".to_string());
-                r[50] = Value::BigInt(set.backup_size);
+                if let Some(flags) = set.flags {
+                    r[29] = Value::Int(flags);
+                }
+                r[49] = Value::NVarChar(type_desc.to_string());
+                r[51] = Value::BigInt(set.backup_size);
                 out.push(r);
             }
             out
+        }
+        ParsedBackup::Bacpac { meta, .. } => {
+            let mut r = vec![Value::Null; columns.len()];
+            r[0] = Value::NVarChar(format!("{}-BACPAC", meta.database_name));
+            r[1] = Value::NVarChar(format!(
+                "{} table(s), {} row(s)",
+                meta.table_count, meta.total_rows
+            ));
+            r[2] = Value::TinyInt(1); // Full
+            r[4] = Value::TinyInt(1); // Compressed ZIP
+            r[5] = Value::SmallInt(1);
+            r[6] = Value::TinyInt(2); // Disk
+            r[9] = Value::NVarChar(meta.database_name.clone());
+            r[10] = Value::Int(957);
+            r[12] = Value::BigInt(meta.compressed_size as i64);
+            r[23] = Value::TinyInt(160);
+            r[49] = Value::NVarChar("BACPAC".to_string());
+            r[51] = Value::BigInt(meta.compressed_size as i64);
+            vec![r]
         }
         ParsedBackup::Complete { header, .. } => {
             let type_desc = match header.backup_type {
@@ -578,6 +637,33 @@ fn filelistonly_result_from_files(
     }
 }
 
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+#[derive(Clone, Default)]
+struct RestoringBackupState {
+    mdf_pages: Option<super::mdf::MdfPageMap>,
+    module_ddls: Vec<String>,
+}
+
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+static RESTORING_BACKUP_STATE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<(usize, String), RestoringBackupState>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+fn restoring_backup_state_store(
+) -> &'static std::sync::Mutex<HashMap<(usize, String), RestoringBackupState>> {
+    RESTORING_BACKUP_STATE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+fn lsn_i128_to_u64(lsn: Option<i128>, fallback: u64) -> u64 {
+    match lsn {
+        Some(v) if v >= 0 && v <= u64::MAX as i128 => v as u64,
+        Some(v) if v > 0 => (v as u128 & (u64::MAX as u128)) as u64,
+        _ => fallback,
+    }
+}
+
 impl<'a> ScriptExecutor<'a> {
     pub(crate) fn execute_backup_database(
         &mut self,
@@ -628,6 +714,53 @@ impl<'a> ScriptExecutor<'a> {
                     .scan_rows(tbl.id)?
                     .collect::<Result<Vec<_>, _>>()?;
                 table_rows.insert(tbl.id, rows);
+            }
+
+            let lower_path = disk_path.to_ascii_lowercase();
+            if lower_path.ends_with(".sql") {
+                let script = super::tsql_export::export_database_to_tsql(&snapshot, &table_rows);
+                if let Some(parent) = std::path::Path::new(&disk_path).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                std::fs::write(&disk_path, script.as_bytes()).map_err(|e| {
+                    msg_3013(
+                        "BACKUP DATABASE",
+                        &format!(
+                            "Cannot open backup device '{}'. Operating system error: {}.",
+                            disk_path, e
+                        ),
+                    )
+                })?;
+                ctx.set_last_rowcount(0);
+                return Ok(None);
+            }
+            if lower_path.ends_with(".bacpac") {
+                let ts_iso = format!("{}Z", start_dt.format("%Y-%m-%dT%H:%M:%S"));
+                let archive =
+                    super::bacpac::export_bacpac(&snapshot, &table_rows, &ts_iso).map_err(|e| {
+                        msg_3013(
+                            "BACKUP DATABASE",
+                            &format!("Failed to build BACPAC archive '{}': {}.", disk_path, e),
+                        )
+                    })?;
+                if let Some(parent) = std::path::Path::new(&disk_path).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                std::fs::write(&disk_path, &archive).map_err(|e| {
+                    msg_3013(
+                        "BACKUP DATABASE",
+                        &format!(
+                            "Cannot open backup device '{}'. Operating system error: {}.",
+                            disk_path, e
+                        ),
+                    )
+                })?;
+                ctx.set_last_rowcount(0);
+                return Ok(None);
             }
 
             let (first_lsn, last_lsn, checkpoint_lsn, database_backup_lsn) =
@@ -728,12 +861,29 @@ impl<'a> ScriptExecutor<'a> {
                                 }),
                             ));
                         }
-                        let (files, bsize) = mtf
+                        let (files, btype, base_lsn, bsize) = mtf
                             .sets
                             .first()
-                            .map(|s| (s.files.as_slice(), s.backup_size))
-                            .unwrap_or((&[], 0));
-                        let res = filelistonly_result_from_files(files, 1, 0, bsize);
+                            .map(|s| {
+                                (
+                                    s.files.as_slice(),
+                                    s.backup_type,
+                                    s.database_backup_lsn.unwrap_or(0) as u64,
+                                    s.backup_size,
+                                )
+                            })
+                            .unwrap_or((&[], 1, 0, 0));
+                        let res = filelistonly_result_from_files(files, btype, base_lsn, bsize);
+                        ctx.set_last_rowcount(res.rows.len());
+                        Ok(Some(res))
+                    }
+                    ParsedBackup::Bacpac { meta, .. } => {
+                        let res = filelistonly_result_from_files(
+                            &[],
+                            1,
+                            0,
+                            meta.compressed_size as i64,
+                        );
                         ctx.set_last_rowcount(res.rows.len());
                         Ok(Some(res))
                     }
@@ -759,6 +909,19 @@ impl<'a> ScriptExecutor<'a> {
                                 &mtf.error_detail.unwrap_or_else(|| {
                                     format!("MTF backup verification failed for '{}'.", disk_path)
                                 }),
+                            ));
+                        }
+                        ctx.set_last_rowcount(0);
+                        Ok(None)
+                    }
+                    ParsedBackup::Bacpac { meta, .. } => {
+                        if !meta.model_sha256_valid {
+                            return Err(msg_3013(
+                                cmd,
+                                &format!(
+                                    "BACPAC verification failed for '{}': model.xml SHA-256 checksum mismatch.",
+                                    disk_path
+                                ),
                             ));
                         }
                         ctx.set_last_rowcount(0);
@@ -811,6 +974,32 @@ impl<'a> ScriptExecutor<'a> {
                 if stmt.recovery {
                     self.catalog
                         .set_database_restore_state(&target_db, false, None, None)?;
+                    let catalog_key = self.catalog as *const dyn crate::catalog::Catalog as *const () as usize;
+                    let pending_ddls = restoring_backup_state_store()
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| {
+                            guard.remove(&(catalog_key, target_db.to_ascii_lowercase()))
+                        })
+                        .map(|st| st.module_ddls)
+                        .unwrap_or_default();
+                    if !pending_ddls.is_empty() {
+                        let prev_db = ctx.metadata.database.clone();
+                        ctx.metadata.database = Some(target_db.clone());
+                        for ddl in &pending_ddls {
+                            if let Ok(stmts) = crate::parser::parse_batch(ddl) {
+                                for mut s in stmts {
+                                    crate::executor::script::db_scope::qualify_statement(
+                                        &mut s,
+                                        ctx,
+                                        self.catalog,
+                                    );
+                                    let _ = self.execute(s, ctx);
+                                }
+                            }
+                        }
+                        ctx.metadata.database = prev_db;
+                    }
                 }
                 return Ok(None);
             };
@@ -824,6 +1013,8 @@ impl<'a> ScriptExecutor<'a> {
             }
 
             let parsed = read_and_validate_backup(&disk_path, "RESTORE DATABASE")?;
+            let mut module_ddls: Vec<String> = Vec::new();
+            let mut pending_mdf_pages: Option<super::mdf::MdfPageMap> = None;
             let (header, payload) = match parsed {
                 ParsedBackup::Complete {
                     header,
@@ -844,22 +1035,44 @@ impl<'a> ScriptExecutor<'a> {
                     let set = mtf.sets.into_iter().next().ok_or_else(|| {
                         msg_3013("RESTORE DATABASE", "MTF backup contains no backup sets.")
                     })?;
-                    let (catalog, table_rows) =
-                        super::mdf::extract_database_from_mdf_streams(&set.mqda_streams).map_err(
-                            |e| {
-                                msg_3013(
-                                    "RESTORE DATABASE",
-                                    &format!(
-                                        "Failed to extract MDF pages from Microsoft SQL Server MTF backup '{}' (database '{}', MQDA {} bytes): {}",
-                                        disk_path, set.database_name, set.mqda_length, e
-                                    ),
-                                )
-                            },
-                        )?;
+                    let btype = if set.backup_type == 5 { 5 } else { 1 };
+                    let catalog_key = self.catalog as *const dyn crate::catalog::Catalog as *const () as usize;
+                    let target_key = (catalog_key, target_db.to_ascii_lowercase());
+                    let page_map = if btype == 5 {
+                        // Differential SQL Server backup: overlay changed pages onto base FULL page map
+                        let mut base_pages = restoring_backup_state_store()
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.get(&target_key).and_then(|st| st.mdf_pages.clone()))
+                            .ok_or_else(|| DbError::Custom {
+                                class: 16,
+                                number: 3117,
+                                message: format!(
+                                    "The differential backup cannot be restored because database '{}' has no base FULL backup in RESTORING state.",
+                                    target_db
+                                ),
+                            })?;
+                        super::mdf::overlay_mdf_pages(&mut base_pages, &set.mqda_streams);
+                        base_pages
+                    } else {
+                        super::mdf::collect_mdf_pages_map(&set.mqda_streams)
+                    };
+                    let extracted =
+                        super::mdf::extract_database_from_page_map(&page_map).map_err(|e| {
+                            msg_3013(
+                                "RESTORE DATABASE",
+                                &format!(
+                                    "Failed to extract MDF pages from Microsoft SQL Server MTF backup '{}' (database '{}', MQDA {} bytes): {}",
+                                    disk_path, set.database_name, set.mqda_length, e
+                                ),
+                            )
+                        })?;
+                    module_ddls = extracted.module_ddls;
+                    pending_mdf_pages = Some(page_map);
                     let synthetic_header = BackupFileHeader {
                         backup_name: set.backup_name,
                         backup_description: set.backup_description,
-                        backup_type: 1,
+                        backup_type: btype,
                         compressed: set.compressed,
                         has_backup_checksums: false,
                         is_copy_only: false,
@@ -872,10 +1085,10 @@ impl<'a> ScriptExecutor<'a> {
                         compatibility_level: 160,
                         backup_start_date: set.backup_start_date,
                         backup_finish_date: set.backup_finish_date,
-                        first_lsn: 1,
-                        last_lsn: 1,
-                        checkpoint_lsn: 1,
-                        database_backup_lsn: 0,
+                        first_lsn: lsn_i128_to_u64(set.first_lsn, 1),
+                        last_lsn: lsn_i128_to_u64(set.last_lsn, 1),
+                        checkpoint_lsn: lsn_i128_to_u64(set.checkpoint_lsn, 1),
+                        database_backup_lsn: lsn_i128_to_u64(set.database_backup_lsn, 0),
                         backup_size: set.backup_size,
                         compressed_backup_size: set.backup_size,
                         backup_set_guid: uuid::Uuid::new_v4().to_string(),
@@ -883,6 +1096,53 @@ impl<'a> ScriptExecutor<'a> {
                         binding_id: uuid::Uuid::new_v4().to_string(),
                         recovery_fork_id: uuid::Uuid::new_v4().to_string(),
                         files: set.files,
+                    };
+                    (
+                        synthetic_header,
+                        BackupPayload {
+                            catalog: extracted.catalog,
+                            table_rows: extracted.table_rows,
+                        },
+                    )
+                }
+                ParsedBackup::Bacpac { meta, raw_bytes } => {
+                    let extracted = super::bacpac::parse_bacpac(&raw_bytes).map_err(|e| {
+                        msg_3013(
+                            "RESTORE DATABASE",
+                            &format!("Failed to parse BACPAC archive '{}': {}", disk_path, e),
+                        )
+                    })?;
+                    let (catalog, table_rows, ddls) =
+                        super::bacpac::bacpac_to_snapshot_and_rows(extracted);
+                    module_ddls = ddls;
+                    let now = self.clock.now_datetime_literal();
+                    let synthetic_header = BackupFileHeader {
+                        backup_name: Some(format!("{}-BACPAC", meta.database_name)),
+                        backup_description: None,
+                        backup_type: 1,
+                        compressed: true,
+                        has_backup_checksums: meta.model_sha256_valid,
+                        is_copy_only: false,
+                        database_name: meta.database_name,
+                        server_name: "localhost".to_string(),
+                        machine_name: "localhost".to_string(),
+                        user_name: "sa".to_string(),
+                        collation: "SQL_Latin1_General_CP1_CI_AS".to_string(),
+                        recovery_model: "SIMPLE".to_string(),
+                        compatibility_level: 160,
+                        backup_start_date: now,
+                        backup_finish_date: now,
+                        first_lsn: 1,
+                        last_lsn: 1,
+                        checkpoint_lsn: 1,
+                        database_backup_lsn: 0,
+                        backup_size: meta.compressed_size as i64,
+                        compressed_backup_size: meta.compressed_size as i64,
+                        backup_set_guid: uuid::Uuid::new_v4().to_string(),
+                        family_guid: uuid::Uuid::new_v4().to_string(),
+                        binding_id: uuid::Uuid::new_v4().to_string(),
+                        recovery_fork_id: uuid::Uuid::new_v4().to_string(),
+                        files: vec![],
                     };
                     (
                         synthetic_header,
@@ -1018,6 +1278,25 @@ impl<'a> ScriptExecutor<'a> {
             }
 
             let restoring = !stmt.recovery;
+            let catalog_key = self.catalog as *const dyn crate::catalog::Catalog as *const () as usize;
+            if let Ok(mut guard) = restoring_backup_state_store().lock() {
+                let key = (catalog_key, target_db.to_ascii_lowercase());
+                if restoring {
+                    if pending_mdf_pages.is_some() || !module_ddls.is_empty() {
+                        guard.insert(
+                            key,
+                            RestoringBackupState {
+                                mdf_pages: pending_mdf_pages,
+                                module_ddls: module_ddls.clone(),
+                            },
+                        );
+                    } else {
+                        guard.remove(&key);
+                    }
+                } else {
+                    guard.remove(&key);
+                }
+            }
             let next_checkpoint_lsn = if restoring {
                 if header.backup_type == 1 {
                     Some(header.checkpoint_lsn)
@@ -1035,6 +1314,25 @@ impl<'a> ScriptExecutor<'a> {
                 next_checkpoint_lsn,
                 Some(restored_files),
             )?;
+
+            // Replay recovered SQL Server view / procedure / function DDLs once the database is ONLINE
+            if !restoring && !module_ddls.is_empty() {
+                let prev_db = ctx.metadata.database.clone();
+                ctx.metadata.database = Some(target_db.clone());
+                for ddl in &module_ddls {
+                    if let Ok(stmts) = crate::parser::parse_batch(ddl) {
+                        for mut s in stmts {
+                            crate::executor::script::db_scope::qualify_statement(
+                                &mut s,
+                                ctx,
+                                self.catalog,
+                            );
+                            let _ = self.execute(s, ctx);
+                        }
+                    }
+                }
+                ctx.metadata.database = prev_db;
+            }
 
             ctx.set_last_rowcount(0);
             Ok(None)

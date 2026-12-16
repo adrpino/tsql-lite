@@ -4,21 +4,38 @@
 //! mappings (`sys.sysrowsets`, `sys.sysallocunits`), and in-row `PRIMARY_RECORD`
 //! data rows from raw 8KB MDF pages contained inside an MTF `MQDA` stream.
 
-use crate::catalog::{ColumnDef, DatabaseCatalogSnapshot, TableDef};
+use crate::catalog::{ColumnDef, DatabaseCatalogSnapshot, IdentityDef, TableDef};
 use crate::error::DbError;
 use crate::storage::StoredRow;
 use crate::types::{DataType, Value};
-use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
-use std::collections::HashMap;
+use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use std::collections::{HashMap, HashSet};
 
 pub const MDF_PAGE_SIZE: usize = 8192;
 pub const MDF_HEADER_SIZE: usize = 96;
+
+/// Map of `(file_id, page_id) -> 8KB raw MDF page bytes`.
+/// Used both for LOB/overflow page lookups and for SQL Server DIFF page overlays.
+pub type MdfPageMap = HashMap<(u16, u32), [u8; MDF_PAGE_SIZE]>;
+
+/// Result of extracting a database from an MDF page map.
+pub struct ExtractedMdfDatabase {
+    pub catalog: DatabaseCatalogSnapshot,
+    pub table_rows: HashMap<u32, Vec<StoredRow>>,
+    /// Raw T-SQL `CREATE VIEW` / `CREATE PROCEDURE` / `CREATE FUNCTION` definitions
+    /// recovered from `sys.sysobjvalues` (`valclass = 1`).
+    pub module_ddls: Vec<String>,
+}
 
 // SQL Server 2005–2022 fixed system base table object IDs
 const SYSROWSETS_OBJ_ID: u32 = 5;
 const SYSALLOCUNITS_OBJ_ID: u32 = 7;
 const SYSSCHOBJS_OBJ_ID: u32 = 34;
 const SYSCOLPARS_OBJ_ID: u32 = 41;
+const SYSIDXSTATS_OBJ_ID: u32 = 54;
+const SYSISCOLS_OBJ_ID: u32 = 55;
+const SYSOBJVALUES_OBJ_ID: u32 = 60;
+const SYSBINOBJS_OBJ_ID: u32 = 64;
 
 /// Parsed 96-byte SQL Server MDF page header.
 #[derive(Debug, Clone, Copy)]
@@ -134,8 +151,34 @@ pub fn find_mdf_page_alignment(mqda_bytes: &[u8]) -> Option<usize> {
     best_off
 }
 
+/// Pure function: collect all valid 8KB MDF pages across one or more `MQDA` streams
+/// keyed by `(file_id, page_id)`. Later pages overwrite earlier copies of the same key.
+pub fn collect_mdf_pages_map(streams: &[Vec<u8>]) -> MdfPageMap {
+    let mut map = MdfPageMap::new();
+    overlay_mdf_pages(&mut map, streams);
+    map
+}
+
+/// Pure function: overlay changed 8KB MDF pages from `streams` (e.g. a SQL Server
+/// `WITH DIFFERENTIAL` backup) onto an existing base `MdfPageMap`.
+pub fn overlay_mdf_pages(base: &mut MdfPageMap, streams: &[Vec<u8>]) {
+    for stream in streams {
+        let Some(page_offset) = find_mdf_page_alignment(stream) else {
+            continue;
+        };
+        for chunk in stream[page_offset..].as_chunks::<MDF_PAGE_SIZE>().0 {
+            if let Some(hdr) = MdfPageHeader::parse(chunk) {
+                if matches!(hdr.page_type, 1..=4) {
+                    base.insert((hdr.file_id, hdr.page_id), *chunk);
+                }
+            }
+        }
+    }
+}
+
 /// Pure function: collect all valid leaf 8KB MDF data pages (`m_type == 1`, `m_level == 0`)
 /// across one or more `MQDA` streams, aligning each stream independently.
+#[allow(dead_code)]
 pub fn collect_leaf_data_pages(streams: &[Vec<u8>]) -> Vec<(MdfPageHeader, &[u8])> {
     let mut data_pages = Vec::new();
     for stream in streams {
@@ -153,12 +196,30 @@ pub fn collect_leaf_data_pages(streams: &[Vec<u8>]) -> Vec<(MdfPageHeader, &[u8]
     data_pages
 }
 
+/// Variable-length column payload extracted from a SQL Server record.
+#[derive(Debug, Clone, Copy)]
+enum VarColSlice<'a> {
+    Inline(&'a [u8]),
+    /// Complex pointer (`raw_off & 0x8000 != 0`): `BLOB_INLINE_DATA`, `ROW_OVERFLOW`, or `BLOB_INLINE_ROOT`.
+    Complex(&'a [u8]),
+    Empty,
+}
+
+impl<'a> VarColSlice<'a> {
+    fn as_inline(&self) -> Option<&'a [u8]> {
+        match self {
+            VarColSlice::Inline(b) => Some(b),
+            _ => None,
+        }
+    }
+}
+
 /// Decoded SQL Server `PRIMARY_RECORD` parts.
 #[derive(Debug)]
 struct RawRecord<'a> {
     fixed_data: &'a [u8],
     null_bitmap: &'a [u8],
-    var_cols: Vec<Option<&'a [u8]>>,
+    var_cols: Vec<VarColSlice<'a>>,
 }
 
 impl<'a> RawRecord<'a> {
@@ -172,6 +233,28 @@ impl<'a> RawRecord<'a> {
     }
 }
 
+/// Pure function: parse a heap `FORWARDING_STUB` (`rec_type == 2`) record and return
+/// the target `(file_id, page_id, slot_id)`.
+#[allow(dead_code)]
+pub fn parse_forwarding_stub(page: &[u8], offset: usize) -> Option<(u16, u32, u16)> {
+    if offset < MDF_HEADER_SIZE || offset + 9 > MDF_PAGE_SIZE {
+        return None;
+    }
+    let rec_type = (page[offset] >> 1) & 0x07;
+    if rec_type != 2 {
+        return None;
+    }
+    let page_id = u32::from_le_bytes([
+        page[offset + 1],
+        page[offset + 2],
+        page[offset + 3],
+        page[offset + 4],
+    ]);
+    let file_id = u16::from_le_bytes([page[offset + 5], page[offset + 6]]);
+    let slot_id = u16::from_le_bytes([page[offset + 7], page[offset + 8]]);
+    Some((file_id, page_id, slot_id))
+}
+
 fn parse_primary_record<'a>(page: &'a [u8], offset: usize) -> Option<RawRecord<'a>> {
     if offset < MDF_HEADER_SIZE || offset + 4 > MDF_PAGE_SIZE {
         return None;
@@ -179,7 +262,7 @@ fn parse_primary_record<'a>(page: &'a [u8], offset: usize) -> Option<RawRecord<'
     let rec = &page[offset..];
     let status_a = rec[0];
     let rec_type = (status_a >> 1) & 0x07;
-    // 0 = primary record, 1 = forwarded record
+    // 0 = primary record, 1 = forwarded record; skip stubs (2) and ghost records (5/6/7)
     if rec_type != 0 && rec_type != 1 {
         return None;
     }
@@ -221,11 +304,16 @@ fn parse_primary_record<'a>(page: &'a [u8], offset: usize) -> Option<RawRecord<'
                 let raw_off = u16::from_le_bytes([rec[pos + i * 2], rec[pos + i * 2 + 1]]);
                 let is_complex = (raw_off & 0x8000) != 0;
                 let end = (raw_off & 0x7FFF) as usize;
-                if is_complex || end < prev_end || end > rec.len() {
-                    var_cols.push(None);
+                if end < prev_end || end > rec.len() {
+                    var_cols.push(VarColSlice::Empty);
                 } else {
-                    var_cols.push(Some(&rec[prev_end..end]));
+                    let slice = &rec[prev_end..end];
                     prev_end = end;
+                    if is_complex {
+                        var_cols.push(VarColSlice::Complex(slice));
+                    } else {
+                        var_cols.push(VarColSlice::Inline(slice));
+                    }
                 }
             }
         }
@@ -236,6 +324,104 @@ fn parse_primary_record<'a>(page: &'a [u8], offset: usize) -> Option<RawRecord<'
         null_bitmap,
         var_cols,
     })
+}
+
+/// Pure function: read a LOB fragment from a `TEXT_MIX` (`page_type == 3`) or `TEXT_TREE`
+/// (`page_type == 4`) page slot. Returns `(frag_type, payload_bytes)`.
+pub fn decode_lob_fragment(
+    pages: &MdfPageMap,
+    file_id: u16,
+    page_id: u32,
+    slot_id: u16,
+) -> Option<(u16, &[u8])> {
+    let page = pages.get(&(file_id, page_id))?;
+    let hdr = MdfPageHeader::parse(page)?;
+    if hdr.page_type != 3 && hdr.page_type != 4 {
+        return None;
+    }
+    if slot_id >= hdr.slot_cnt {
+        return None;
+    }
+    let slot_pos = MDF_PAGE_SIZE.checked_sub(2 * (slot_id as usize + 1))?;
+    if slot_pos < MDF_HEADER_SIZE {
+        return None;
+    }
+    let off = u16::from_le_bytes([page[slot_pos], page[slot_pos + 1]]) as usize;
+    if off < MDF_HEADER_SIZE || off + 14 > MDF_PAGE_SIZE {
+        return None;
+    }
+    let rec_len = u16::from_le_bytes([page[off + 2], page[off + 3]]) as usize;
+    if rec_len < 14 || off + rec_len > MDF_PAGE_SIZE {
+        return None;
+    }
+    let frag_type = u16::from_le_bytes([page[off + 12], page[off + 13]]);
+    Some((frag_type, &page[off + 14..off + rec_len]))
+}
+
+fn collect_lob_links(
+    links_bytes: &[u8],
+    level: u8,
+    pages: &MdfPageMap,
+    depth: u8,
+    out: &mut Vec<u8>,
+) {
+    if depth > 8 {
+        return;
+    }
+    for link in links_bytes.as_chunks::<12>().0 {
+        let page_id = u32::from_le_bytes([link[4], link[5], link[6], link[7]]);
+        let file_id = u16::from_le_bytes([link[8], link[9]]);
+        let slot_id = u16::from_le_bytes([link[10], link[11]]);
+        let Some((frag_type, body)) = decode_lob_fragment(pages, file_id, page_id, slot_id) else {
+            continue;
+        };
+        if level == 0 || frag_type == 3 {
+            out.extend_from_slice(body);
+        } else if frag_type == 2 && body.len() >= 10 {
+            // INTERNAL node: 10-byte header (max_links, cur_links, level, ...) followed by 12-byte child links
+            let child_level = level.saturating_sub(1);
+            collect_lob_links(&body[10..], child_level, pages, depth + 1, out);
+        }
+    }
+}
+
+/// Pure function: resolve a complex variable-length column pointer (`raw_off & 0x8000 != 0`):
+/// - `0x00` `BLOB_INLINE_DATA`: inline payload after 8-byte header
+/// - `0x02` `ROW_OVERFLOW`: 24-byte pointer to a `TEXT_MIX` `DATA` fragment
+/// - `0x04` `BLOB_INLINE_ROOT`: 12-byte header + array of 12-byte LOB links (level 0 or multi-level)
+pub fn resolve_complex_var_column(vbytes: &[u8], pages: &MdfPageMap) -> Option<Vec<u8>> {
+    let ptr_type = *vbytes.first()?;
+    match ptr_type {
+        0x00 => {
+            // BLOB_INLINE_DATA
+            if vbytes.len() < 8 {
+                return None;
+            }
+            Some(vbytes[8..].to_vec())
+        }
+        0x02 => {
+            // ROW_OVERFLOW_DATA (24-byte pointer: total_len@12, page_id@16, file_id@20, slot_id@22)
+            if vbytes.len() < 24 {
+                return None;
+            }
+            let page_id = u32::from_le_bytes([vbytes[16], vbytes[17], vbytes[18], vbytes[19]]);
+            let file_id = u16::from_le_bytes([vbytes[20], vbytes[21]]);
+            let slot_id = u16::from_le_bytes([vbytes[22], vbytes[23]]);
+            let (_frag_type, body) = decode_lob_fragment(pages, file_id, page_id, slot_id)?;
+            Some(body.to_vec())
+        }
+        0x04 => {
+            // BLOB_INLINE_ROOT (12-byte header: type@0, level@1, + 12-byte links)
+            if vbytes.len() < 24 {
+                return None;
+            }
+            let level = vbytes[1];
+            let mut out = Vec::new();
+            collect_lob_links(&vbytes[12..], level, pages, 0, &mut out);
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 fn iter_page_records<'a>(page: &'a [u8], slot_cnt: u16) -> Vec<RawRecord<'a>> {
@@ -268,6 +454,7 @@ fn decode_utf16le(bytes: &[u8]) -> String {
 struct SysSchObj {
     id: i32,
     nsid: i32,
+    pid: i32,
     obj_type: String,
     name: String,
 }
@@ -282,6 +469,7 @@ struct SysColPar {
     prec: u8,
     scale: u8,
     nullable: bool,
+    is_identity: bool,
     name: String,
 }
 
@@ -322,14 +510,27 @@ fn sql_xtype_to_datatype(xtype: u8, length: i16, prec: u8, scale: u8) -> DataTyp
             len: length.max(1) as u16,
         },
         61 => DataType::DateTime,
+        58 => DataType::SmallDateTime,
         40 => DataType::Date,
+        41 => DataType::Time,
         42 => DataType::DateTime2,
+        43 => DataType::DateTimeOffset,
         36 => DataType::UniqueIdentifier,
         _ => DataType::NVarChar { max_len: u16::MAX },
     }
 }
 
-fn fixed_col_byte_len(xtype: u8, length: i16, prec: u8) -> Option<usize> {
+/// Pure function: byte width of SQL Server's fractional-time component for `TIME(n)`,
+/// `DATETIME2(n)`, and `DATETIMEOFFSET(n)` by scale `0..=7`.
+pub fn sql_time_byte_len(scale: u8) -> usize {
+    match scale {
+        0..=2 => 3,
+        3..=4 => 4,
+        _ => 5,
+    }
+}
+
+fn fixed_col_byte_len(xtype: u8, length: i16, prec: u8, scale: u8) -> Option<usize> {
     match xtype {
         48 => Some(1),  // tinyint
         52 => Some(2),  // smallint
@@ -340,8 +541,12 @@ fn fixed_col_byte_len(xtype: u8, length: i16, prec: u8) -> Option<usize> {
         62 => Some(8),  // float
         60 => Some(8),  // money
         122 => Some(4), // smallmoney
+        58 => Some(4),  // smalldatetime
         61 => Some(8),  // datetime
         40 => Some(3),  // date
+        41 => Some(sql_time_byte_len(scale)),     // time(scale)
+        42 => Some(sql_time_byte_len(scale) + 3), // datetime2(scale)
+        43 => Some(sql_time_byte_len(scale) + 5), // datetimeoffset(scale)
         36 => Some(16), // uniqueidentifier
         106 | 108 => {
             // SQL Server decimal/numeric fixed storage length by precision
@@ -354,7 +559,7 @@ fn fixed_col_byte_len(xtype: u8, length: i16, prec: u8) -> Option<usize> {
             Some(len)
         }
         175 | 173 | 239 => Some(length.max(0) as usize), // char / binary / nchar
-        _ => None, // variable-length (varchar, nvarchar, varbinary, etc.)
+        _ => None, // variable-length (varchar, nvarchar, varbinary, xml, etc.)
     }
 }
 
@@ -363,11 +568,16 @@ fn decode_sql_decimal(bytes: &[u8], scale: u8) -> Value {
         return Value::Null;
     }
     let positive = bytes[0] != 0;
-    let mut mag: i128 = 0;
+    let mut raw_mag: u128 = 0;
     for (i, &b) in bytes[1..].iter().enumerate().take(16) {
-        mag |= (b as i128) << (i * 8);
+        raw_mag |= (b as u128) << (i * 8);
     }
-    let signed = if positive { mag } else { -mag };
+    let Ok(mag) = i128::try_from(raw_mag) else {
+        return Value::Null;
+    };
+    let Some(signed) = (if positive { Some(mag) } else { mag.checked_neg() }) else {
+        return Value::Null;
+    };
     Value::Decimal(signed, scale)
 }
 
@@ -382,24 +592,117 @@ fn decode_sql_datetime(bytes: &[u8]) -> Value {
         NaiveDate::from_ymd_opt(1900, 1, 1).unwrap(),
         NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
     );
-    let ms = (ticks * 1000) / 300;
-    let dt = epoch + Duration::days(days) + Duration::milliseconds(ms);
-    Value::DateTime(dt)
+    let ms = (ticks * 1000 + 150) / 300;
+    match epoch
+        .checked_add_signed(Duration::days(days))
+        .and_then(|d| d.checked_add_signed(Duration::milliseconds(ms)))
+    {
+        Some(dt) => Value::DateTime(dt),
+        None => Value::Null,
+    }
+}
+
+fn decode_sql_smalldatetime(bytes: &[u8]) -> Value {
+    if bytes.len() < 4 {
+        return Value::Null;
+    }
+    // SQL Server SMALLDATETIME: 2B minutes since midnight + 2B days since 1900-01-01
+    let mins = u16::from_le_bytes([bytes[0], bytes[1]]) as i64;
+    let days = u16::from_le_bytes([bytes[2], bytes[3]]) as i64;
+    let epoch = NaiveDateTime::new(
+        NaiveDate::from_ymd_opt(1900, 1, 1).unwrap(),
+        NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
+    );
+    Value::SmallDateTime(epoch + Duration::days(days) + Duration::minutes(mins))
+}
+
+fn decode_sql_date_raw(bytes: &[u8]) -> Option<NaiveDate> {
+    if bytes.len() < 3 {
+        return None;
+    }
+    let days = (bytes[0] as u32) | ((bytes[1] as u32) << 8) | ((bytes[2] as u32) << 16);
+    let epoch = NaiveDate::from_ymd_opt(1, 1, 1)?;
+    epoch.checked_add_days(chrono::Days::new(days as u64))
 }
 
 fn decode_sql_date(bytes: &[u8]) -> Value {
-    if bytes.len() < 3 {
-        return Value::Null;
-    }
-    let days = (bytes[0] as u32) | ((bytes[1] as u32) << 8) | ((bytes[2] as u32) << 16);
-    let epoch = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
-    match epoch.checked_add_days(chrono::Days::new(days as u64)) {
+    match decode_sql_date_raw(bytes) {
         Some(d) => Value::Date(d),
         None => Value::Null,
     }
 }
 
-fn decode_user_row(rec: &RawRecord<'_>, cols: &[SysColPar]) -> StoredRow {
+fn decode_sql_time_raw(bytes: &[u8], scale: u8) -> Option<NaiveTime> {
+    let tlen = sql_time_byte_len(scale);
+    if bytes.len() < tlen {
+        return None;
+    }
+    let mut ticks: u64 = 0;
+    for (i, &b) in bytes[..tlen].iter().enumerate() {
+        ticks |= (b as u64) << (i * 8);
+    }
+    let scale_pow = 10u64.pow((scale.min(7)) as u32);
+    let total_secs = ticks / scale_pow;
+    let frac = ticks % scale_pow;
+    let nanos = frac * 10u64.pow(9u32.saturating_sub(scale.min(7) as u32));
+    let hours = (total_secs / 3600) as u32;
+    let mins = ((total_secs % 3600) / 60) as u32;
+    let secs = (total_secs % 60) as u32;
+    NaiveTime::from_hms_nano_opt(hours, mins, secs, nanos as u32)
+}
+
+fn decode_sql_time(bytes: &[u8], scale: u8) -> Value {
+    match decode_sql_time_raw(bytes, scale) {
+        Some(t) => Value::Time(t),
+        None => Value::Null,
+    }
+}
+
+fn decode_sql_datetime2(bytes: &[u8], scale: u8) -> Value {
+    let tlen = sql_time_byte_len(scale);
+    if bytes.len() < tlen + 3 {
+        return Value::Null;
+    }
+    match (
+        decode_sql_date_raw(&bytes[tlen..tlen + 3]),
+        decode_sql_time_raw(&bytes[..tlen], scale),
+    ) {
+        (Some(d), Some(t)) => Value::DateTime2(NaiveDateTime::new(d, t)),
+        _ => Value::Null,
+    }
+}
+
+fn decode_sql_datetimeoffset(bytes: &[u8], scale: u8) -> Value {
+    let tlen = sql_time_byte_len(scale);
+    if bytes.len() < tlen + 5 {
+        return Value::Null;
+    }
+    let (Some(d), Some(t)) = (
+        decode_sql_date_raw(&bytes[tlen..tlen + 3]),
+        decode_sql_time_raw(&bytes[..tlen], scale),
+    ) else {
+        return Value::Null;
+    };
+    let offset_mins = i16::from_le_bytes([bytes[tlen + 3], bytes[tlen + 4]]);
+    let Some(local_dt) = NaiveDateTime::new(d, t).checked_add_signed(Duration::minutes(offset_mins as i64)) else {
+        return Value::Null;
+    };
+    let sign = if offset_mins >= 0 { '+' } else { '-' };
+    let abs_mins = offset_mins.unsigned_abs();
+    let off_h = abs_mins / 60;
+    let off_m = abs_mins % 60;
+    let formatted = format!(
+        "{}{} {}{:02}:{:02}",
+        local_dt.format("%Y-%m-%d %H:%M:%S"),
+        super::tsql_export::format_frac_7(local_dt.nanosecond()),
+        sign,
+        off_h,
+        off_m
+    );
+    Value::DateTimeOffset(formatted)
+}
+
+fn decode_user_row(rec: &RawRecord<'_>, cols: &[SysColPar], pages: &MdfPageMap) -> StoredRow {
     let mut values = Vec::with_capacity(cols.len());
     let mut fixed_off: usize = 0;
     let mut bit_byte_off: Option<usize> = None;
@@ -408,7 +711,7 @@ fn decode_user_row(rec: &RawRecord<'_>, cols: &[SysColPar]) -> StoredRow {
 
     for (i, col) in cols.iter().enumerate() {
         let is_null = rec.is_null(i);
-        if let Some(flen) = fixed_col_byte_len(col.xtype, col.length, col.prec) {
+        if let Some(flen) = fixed_col_byte_len(col.xtype, col.length, col.prec, col.scale) {
             if col.xtype == 104 {
                 // BIT column: packed 8 bits per byte
                 let b_off = match bit_byte_off {
@@ -448,9 +751,17 @@ fn decode_user_row(rec: &RawRecord<'_>, cols: &[SysColPar]) -> StoredRow {
                         62 => Value::Float(u64::from_le_bytes([
                             s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
                         ])),
+                        60 => Value::Money(i64::from_le_bytes([
+                            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                        ]) as i128),
+                        122 => Value::SmallMoney(i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as i64),
                         106 | 108 => decode_sql_decimal(s, col.scale),
+                        58 => decode_sql_smalldatetime(s),
                         61 => decode_sql_datetime(s),
                         40 => decode_sql_date(s),
+                        41 => decode_sql_time(s, col.scale),
+                        42 => decode_sql_datetime2(s, col.scale),
+                        43 => decode_sql_datetimeoffset(s, col.scale),
                         36 => {
                             let mut arr = [0u8; 16];
                             arr.copy_from_slice(&s[..16]);
@@ -467,21 +778,32 @@ fn decode_user_row(rec: &RawRecord<'_>, cols: &[SysColPar]) -> StoredRow {
                 }
             }
         } else {
-            // Variable-length column
-            let vslice = rec.var_cols.get(var_idx).and_then(|o| *o);
+            // Variable-length column (inline or complex LOB/ROW_OVERFLOW pointer)
+            let vslot = rec.var_cols.get(var_idx).copied().unwrap_or(VarColSlice::Empty);
             var_idx += 1;
             if is_null {
                 values.push(Value::Null);
-            } else if let Some(s) = vslice {
-                let v = match col.xtype {
-                    167 => Value::VarChar(String::from_utf8_lossy(s).into_owned()),
-                    231 => Value::NVarChar(decode_utf16le(s)),
-                    165 => Value::VarBinary(s.to_vec()),
-                    _ => Value::NVarChar(decode_utf16le(s)),
-                };
-                values.push(v);
             } else {
-                values.push(Value::Null);
+                let resolved_owned: Option<Vec<u8>> = match vslot {
+                    VarColSlice::Complex(ptr) => resolve_complex_var_column(ptr, pages),
+                    _ => None,
+                };
+                let slice_opt: Option<&[u8]> = match vslot {
+                    VarColSlice::Inline(s) => Some(s),
+                    VarColSlice::Complex(_) => resolved_owned.as_deref(),
+                    VarColSlice::Empty => None,
+                };
+                if let Some(s) = slice_opt {
+                    let v = match col.xtype {
+                        167 => Value::VarChar(String::from_utf8_lossy(s).into_owned()),
+                        231 => Value::NVarChar(decode_utf16le(s)),
+                        165 => Value::VarBinary(s.to_vec()),
+                        _ => Value::NVarChar(decode_utf16le(s)),
+                    };
+                    values.push(v);
+                } else {
+                    values.push(Value::Null);
+                }
             }
         }
     }
@@ -511,16 +833,27 @@ fn parse_sysschobj_record(rec: &RawRecord<'_>) -> Option<SysSchObj> {
     let obj_type = String::from_utf8_lossy(&rec.fixed_data[13..15])
         .trim()
         .to_string();
+    let pid = if rec.fixed_data.len() >= 19 {
+        i32::from_le_bytes([
+            rec.fixed_data[15],
+            rec.fixed_data[16],
+            rec.fixed_data[17],
+            rec.fixed_data[18],
+        ])
+    } else {
+        0
+    };
     let name = rec
         .var_cols
         .first()
-        .and_then(|o| *o)
+        .and_then(|o| o.as_inline())
         .map(decode_utf16le)
         .unwrap_or_default();
-    if obj_type == "U" && !name.is_empty() {
+    if matches!(obj_type.as_str(), "U" | "V" | "P" | "FN" | "IF" | "TF" | "PK") && !name.is_empty() {
         Some(SysSchObj {
             id,
             nsid,
+            pid,
             obj_type,
             name,
         })
@@ -559,11 +892,12 @@ fn parse_syscolpar_record(rec: &RawRecord<'_>) -> Option<SysColPar> {
         rec.fixed_data[25],
         rec.fixed_data[26],
     ]);
-    let nullable = (status & 1) != 0;
+    let nullable = (status & 0x01) == 0;
+    let is_identity = (status & 0x04) != 0;
     let name = rec
         .var_cols
         .first()
-        .and_then(|o| *o)
+        .and_then(|o| o.as_inline())
         .map(decode_utf16le)
         .unwrap_or_else(|| format!("col_{}", colid));
     Some(SysColPar {
@@ -574,8 +908,139 @@ fn parse_syscolpar_record(rec: &RawRecord<'_>) -> Option<SysColPar> {
         prec,
         scale,
         nullable,
+        is_identity,
         name,
     })
+}
+
+/// Parse `sys.sysbinobjs` (`obj_id = 64`) schema records (`class == 0x32`).
+fn parse_sysbinobj_schema(rec: &RawRecord<'_>) -> Option<(i32, String)> {
+    if rec.fixed_data.len() < 5 || rec.fixed_data[0] != 0x32 {
+        return None;
+    }
+    let schema_id = i32::from_le_bytes([
+        rec.fixed_data[1],
+        rec.fixed_data[2],
+        rec.fixed_data[3],
+        rec.fixed_data[4],
+    ]);
+    let name = rec
+        .var_cols
+        .first()
+        .and_then(|o| o.as_inline())
+        .map(decode_utf16le)?;
+    if name.is_empty() {
+        return None;
+    }
+    Some((schema_id, name))
+}
+
+/// Parse `sys.sysidxstats` (`obj_id = 54`) index metadata: `(table_id, indid, name)`.
+fn parse_sysidxstat_record(rec: &RawRecord<'_>) -> Option<(i32, i32, String)> {
+    if rec.fixed_data.len() < 8 {
+        return None;
+    }
+    let table_id = i32::from_le_bytes([
+        rec.fixed_data[0],
+        rec.fixed_data[1],
+        rec.fixed_data[2],
+        rec.fixed_data[3],
+    ]);
+    let indid = i32::from_le_bytes([
+        rec.fixed_data[4],
+        rec.fixed_data[5],
+        rec.fixed_data[6],
+        rec.fixed_data[7],
+    ]);
+    let name = rec
+        .var_cols
+        .first()
+        .and_then(|o| o.as_inline())
+        .map(decode_utf16le)
+        .unwrap_or_default();
+    if indid > 0 && !name.is_empty() {
+        Some((table_id, indid, name))
+    } else {
+        None
+    }
+}
+
+/// Parse `sys.sysiscols` (`obj_id = 55`) index key column mappings: `(table_id, indid, subid, colid)`.
+fn parse_sysiscol_record(rec: &RawRecord<'_>) -> Option<(i32, i32, i32, i32)> {
+    if rec.fixed_data.len() < 16 {
+        return None;
+    }
+    let table_id = i32::from_le_bytes([
+        rec.fixed_data[0],
+        rec.fixed_data[1],
+        rec.fixed_data[2],
+        rec.fixed_data[3],
+    ]);
+    let indid = i32::from_le_bytes([
+        rec.fixed_data[4],
+        rec.fixed_data[5],
+        rec.fixed_data[6],
+        rec.fixed_data[7],
+    ]);
+    let subid = i32::from_le_bytes([
+        rec.fixed_data[8],
+        rec.fixed_data[9],
+        rec.fixed_data[10],
+        rec.fixed_data[11],
+    ]);
+    let colid = i32::from_le_bytes([
+        rec.fixed_data[12],
+        rec.fixed_data[13],
+        rec.fixed_data[14],
+        rec.fixed_data[15],
+    ]);
+    if indid > 0 && subid > 0 && colid > 0 {
+        Some((table_id, indid, subid, colid))
+    } else {
+        None
+    }
+}
+
+/// Decode SQL text stored in `sys.sysobjvalues` (`valclass == 1`, `imageval` at `var_cols[1]`).
+/// SQL Server stores ASCII/UTF-8 or UTF-16LE (inline or LOB-backed).
+fn parse_sysobjvalue_sql(rec: &RawRecord<'_>, pages: &MdfPageMap) -> Option<(i32, String)> {
+    if rec.fixed_data.len() < 5 || rec.fixed_data[0] != 1 {
+        return None;
+    }
+    let obj_id = i32::from_le_bytes([
+        rec.fixed_data[1],
+        rec.fixed_data[2],
+        rec.fixed_data[3],
+        rec.fixed_data[4],
+    ]);
+    let vslot = *rec.var_cols.get(1)?;
+    let owned = match vslot {
+        VarColSlice::Complex(ptr) => resolve_complex_var_column(ptr, pages),
+        _ => None,
+    };
+    let raw: &[u8] = match vslot {
+        VarColSlice::Inline(s) => s,
+        VarColSlice::Complex(_) => owned.as_deref()?,
+        VarColSlice::Empty => return None,
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    // Heuristic: UTF-16LE ASCII has 0x00 in odd bytes; otherwise treat as UTF-8
+    let looks_utf16le = raw.len() >= 4
+        && raw.len().is_multiple_of(2)
+        && raw.iter().skip(1).step_by(2).take(8).filter(|&&b| b == 0).count() >= 4;
+    let sql = if looks_utf16le {
+        decode_utf16le(raw)
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
+    };
+    let trimmed = sql.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some((obj_id, trimmed))
+    }
 }
 
 fn parse_sysrowset_record(rec: &RawRecord<'_>) -> Option<(i64, i32)> {
@@ -643,38 +1108,111 @@ fn parse_sysallocunit_record(rec: &RawRecord<'_>) -> Option<(u64, i64)> {
     }
 }
 
-/// Extract a `tsql-lite` database snapshot and table rows from one or more
-/// `MQDA` streams extracted from an MTF backup set.
-pub fn extract_database_from_mdf_streams(
-    mqda_streams: &[Vec<u8>],
-) -> Result<(DatabaseCatalogSnapshot, HashMap<u32, Vec<StoredRow>>), DbError> {
-    if mqda_streams.iter().all(|s| s.len() < MDF_PAGE_SIZE) {
-        return Err(DbError::Execution(
-            "MTF MQDA stream does not contain any 8KB MDF pages.".into(),
-        ));
+/// Extract a `tsql-lite` database snapshot, table rows, and module DDLs from a pre-built
+/// `(file_id, page_id) -> 8KB page` map (enabling FULL + DIFF page overlays).
+pub fn extract_database_from_page_map(pages: &MdfPageMap) -> Result<ExtractedMdfDatabase, DbError> {
+    let mut data_pages: Vec<(MdfPageHeader, &[u8])> = Vec::new();
+    let mut sorted_keys: Vec<(u16, u32)> = pages.keys().copied().collect();
+    sorted_keys.sort();
+    for key in sorted_keys {
+        let page = &pages[&key];
+        if let Some(hdr) = MdfPageHeader::parse(page) {
+            if hdr.page_type == 1 && hdr.level == 0 {
+                data_pages.push((hdr, page.as_slice()));
+            }
+        }
     }
-
-    let data_pages = collect_leaf_data_pages(mqda_streams);
     if data_pages.is_empty() {
         return Err(DbError::Execution(
             "No readable 8KB MDF data pages found in MQDA stream (backup may be compressed or TDE-encrypted).".into(),
         ));
     }
 
-    // 1. Parse sys.sysschobjs (obj_id = 34)
+    // 1. Parse sys.sysbinobjs (obj_id = 64) for real schema names
+    let mut schema_names: HashMap<i32, String> = HashMap::new();
+    schema_names.insert(1, "dbo".to_string());
+    for &(hdr, page) in &data_pages {
+        if hdr.obj_id != SYSBINOBJS_OBJ_ID {
+            continue;
+        }
+        for rec in iter_page_records(page, hdr.slot_cnt) {
+            if let Some((sid, name)) = parse_sysbinobj_schema(&rec) {
+                schema_names.insert(sid, name);
+            }
+        }
+    }
+
+    // 2. Parse sys.sysschobjs (obj_id = 34): tables (U), PKs (PK), views (V), procs (P), functions (FN/IF/TF)
     let mut user_tables: Vec<SysSchObj> = Vec::new();
+    let mut pk_by_table_and_name: HashSet<(i32, String)> = HashSet::new();
+    let mut user_module_ids: HashSet<i32> = HashSet::new();
     for &(hdr, page) in &data_pages {
         if hdr.obj_id != SYSSCHOBJS_OBJ_ID {
             continue;
         }
         for rec in iter_page_records(page, hdr.slot_cnt) {
             if let Some(obj) = parse_sysschobj_record(&rec) {
-                user_tables.push(obj);
+                match obj.obj_type.as_str() {
+                    "U" => user_tables.push(obj),
+                    "PK" => {
+                        pk_by_table_and_name.insert((obj.pid, obj.name));
+                    }
+                    "V" | "P" | "FN" | "IF" | "TF" => {
+                        // Positive object IDs are user modules; negative are internal system modules
+                        if obj.id > 0 {
+                            user_module_ids.insert(obj.id);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
 
-    // 2. Parse sys.syscolpars (obj_id = 41)
+    // 3. Parse sys.sysidxstats (54) & sys.sysiscols (55) to identify Primary Key columns
+    let mut pk_indids: HashSet<(i32, i32)> = HashSet::new();
+    for &(hdr, page) in &data_pages {
+        if hdr.obj_id != SYSIDXSTATS_OBJ_ID {
+            continue;
+        }
+        for rec in iter_page_records(page, hdr.slot_cnt) {
+            if let Some((tid, indid, name)) = parse_sysidxstat_record(&rec) {
+                if pk_by_table_and_name.contains(&(tid, name)) {
+                    pk_indids.insert((tid, indid));
+                }
+            }
+        }
+    }
+    let mut pk_cols_by_table: HashMap<i32, HashSet<i32>> = HashMap::new();
+    for &(hdr, page) in &data_pages {
+        if hdr.obj_id != SYSISCOLS_OBJ_ID {
+            continue;
+        }
+        for rec in iter_page_records(page, hdr.slot_cnt) {
+            if let Some((tid, indid, _subid, colid)) = parse_sysiscol_record(&rec) {
+                if pk_indids.contains(&(tid, indid)) {
+                    pk_cols_by_table.entry(tid).or_default().insert(colid);
+                }
+            }
+        }
+    }
+
+    // 4. Parse sys.sysobjvalues (60) for user views / procedures / functions T-SQL DDLs
+    let mut module_ddls: Vec<String> = Vec::new();
+    for &(hdr, page) in &data_pages {
+        if hdr.obj_id != SYSOBJVALUES_OBJ_ID {
+            continue;
+        }
+        for rec in iter_page_records(page, hdr.slot_cnt) {
+            if let Some((oid, sql)) = parse_sysobjvalue_sql(&rec, pages) {
+                if user_module_ids.contains(&oid) {
+                    module_ddls.push(sql);
+                }
+            }
+        }
+    }
+
+    // 5. Parse sys.syscolpars (obj_id = 41)
     let mut cols_by_table: HashMap<i32, Vec<SysColPar>> = HashMap::new();
     for &(hdr, page) in &data_pages {
         if hdr.obj_id != SYSCOLPARS_OBJ_ID {
@@ -687,7 +1225,7 @@ pub fn extract_database_from_mdf_streams(
         }
     }
 
-    // 3. Parse sys.sysrowsets (obj_id = 5) & sys.sysallocunits (obj_id = 7)
+    // 6. Parse sys.sysrowsets (obj_id = 5) & sys.sysallocunits (obj_id = 7)
     let mut rowset_to_table: HashMap<i64, i32> = HashMap::new();
     for &(hdr, page) in &data_pages {
         if hdr.obj_id != SYSROWSETS_OBJ_ID {
@@ -714,9 +1252,10 @@ pub fn extract_database_from_mdf_streams(
         }
     }
 
-    // 4. Build TableDefs & decode user table rows
+    // 7. Build TableDefs & decode user table rows
     let mut tables: Vec<TableDef> = Vec::new();
     let mut table_rows: HashMap<u32, Vec<StoredRow>> = HashMap::new();
+    let mut used_schemas: Vec<String> = vec!["dbo".to_string()];
     let mut next_synthetic_id: u32 = 1;
 
     for obj in &user_tables {
@@ -729,32 +1268,71 @@ pub fn extract_database_from_mdf_streams(
         let synthetic_tbl_id = next_synthetic_id;
         next_synthetic_id += 1;
 
-        let schema_name = if obj.nsid == 1 {
-            "dbo".to_string()
-        } else {
-            format!("schema_{}", obj.nsid)
-        };
+        let schema_name = schema_names
+            .get(&obj.nsid)
+            .cloned()
+            .unwrap_or_else(|| format!("schema_{}", obj.nsid));
+        if !used_schemas.iter().any(|s| s.eq_ignore_ascii_case(&schema_name)) {
+            used_schemas.push(schema_name.clone());
+        }
 
+        let mut rows = Vec::new();
+        for &(hdr, page) in &data_pages {
+            let page_belongs = auid_to_table
+                .get(&hdr.alloc_unit_id())
+                .map(|&tid| tid == obj.id)
+                .unwrap_or_else(|| hdr.obj_id == obj.id as u32);
+            if !page_belongs {
+                continue;
+            }
+            for rec in iter_page_records(page, hdr.slot_cnt) {
+                rows.push(decode_user_row(&rec, &cols, pages));
+            }
+        }
+
+        let pk_col_ids = pk_cols_by_table.get(&obj.id);
         let col_defs: Vec<ColumnDef> = cols
             .iter()
             .enumerate()
-            .map(|(idx, c)| ColumnDef {
-                id: (idx + 1) as u32,
-                name: c.name.clone(),
-                data_type: sql_xtype_to_datatype(c.xtype, c.length, c.prec, c.scale),
-                nullable: c.nullable,
-                primary_key: false,
-                unique: false,
-                identity: None,
-                default: None,
-                default_constraint_name: None,
-                check: None,
-                check_constraint_name: None,
-                computed_expr: None,
-                collation: None,
-                is_clustered: false,
-                ansi_padding_on: true,
-                is_rowversion: false,
+            .map(|(idx, c)| {
+                let is_pk = pk_col_ids.is_some_and(|set| set.contains(&c.colid));
+                let identity = if c.is_identity {
+                    let max_val = rows
+                        .iter()
+                        .filter_map(|r| match r.values.get(idx) {
+                            Some(Value::Int(v)) => Some(*v as i64),
+                            Some(Value::BigInt(v)) => Some(*v),
+                            Some(Value::SmallInt(v)) => Some(*v as i64),
+                            Some(Value::TinyInt(v)) => Some(*v as i64),
+                            _ => None,
+                        })
+                        .max();
+                    Some(IdentityDef {
+                        seed: 1,
+                        increment: 1,
+                        current: max_val.map(|m| m.saturating_add(1)).unwrap_or(1),
+                    })
+                } else {
+                    None
+                };
+                ColumnDef {
+                    id: (idx + 1) as u32,
+                    name: c.name.clone(),
+                    data_type: sql_xtype_to_datatype(c.xtype, c.length, c.prec, c.scale),
+                    nullable: c.nullable,
+                    primary_key: is_pk,
+                    unique: false,
+                    identity,
+                    default: None,
+                    default_constraint_name: None,
+                    check: None,
+                    check_constraint_name: None,
+                    computed_expr: None,
+                    collation: None,
+                    is_clustered: is_pk,
+                    ansi_padding_on: true,
+                    is_rowversion: false,
+                }
             })
             .collect();
 
@@ -769,19 +1347,6 @@ pub fn extract_database_from_mdf_streams(
             unique_constraints: Vec::new(),
         });
 
-        let mut rows = Vec::new();
-        for &(hdr, page) in &data_pages {
-            let page_belongs = auid_to_table
-                .get(&hdr.alloc_unit_id())
-                .map(|&tid| tid == obj.id)
-                .unwrap_or_else(|| hdr.obj_id == obj.id as u32);
-            if !page_belongs {
-                continue;
-            }
-            for rec in iter_page_records(page, hdr.slot_cnt) {
-                rows.push(decode_user_row(&rec, &cols));
-            }
-        }
         table_rows.insert(synthetic_tbl_id, rows);
     }
 
@@ -792,7 +1357,7 @@ pub fn extract_database_from_mdf_streams(
         recovery_model: "FULL".to_string(),
         read_committed_snapshot: false,
         allow_snapshot_isolation: false,
-        schemas: vec!["dbo".to_string()],
+        schemas: used_schemas,
         tables,
         indexes: Vec::new(),
         views: Vec::new(),
@@ -802,7 +1367,26 @@ pub fn extract_database_from_mdf_streams(
         synonyms: Vec::new(),
     };
 
-    Ok((snapshot, table_rows))
+    Ok(ExtractedMdfDatabase {
+        catalog: snapshot,
+        table_rows,
+        module_ddls,
+    })
+}
+
+/// Extract a `tsql-lite` database snapshot, table rows, and module DDLs from one or more
+/// `MQDA` streams extracted from an MTF backup set.
+#[allow(dead_code)]
+pub fn extract_database_from_mdf_streams(
+    mqda_streams: &[Vec<u8>],
+) -> Result<ExtractedMdfDatabase, DbError> {
+    if mqda_streams.iter().all(|s| s.len() < MDF_PAGE_SIZE) {
+        return Err(DbError::Execution(
+            "MTF MQDA stream does not contain any 8KB MDF pages.".into(),
+        ));
+    }
+    let pages = collect_mdf_pages_map(mqda_streams);
+    extract_database_from_page_map(&pages)
 }
 
 #[cfg(test)]
@@ -940,6 +1524,7 @@ mod tests {
                 prec: 10,
                 scale: 0,
                 nullable: false,
+                is_identity: false,
                 name: "Id".into(),
             },
             SysColPar {
@@ -950,6 +1535,7 @@ mod tests {
                 prec: 1,
                 scale: 0,
                 nullable: false,
+                is_identity: false,
                 name: "FlagA".into(),
             },
             SysColPar {
@@ -960,6 +1546,7 @@ mod tests {
                 prec: 1,
                 scale: 0,
                 nullable: false,
+                is_identity: false,
                 name: "FlagB".into(),
             },
             SysColPar {
@@ -970,6 +1557,7 @@ mod tests {
                 prec: 0,
                 scale: 0,
                 nullable: true,
+                is_identity: false,
                 name: "Note".into(),
             },
         ];
@@ -981,7 +1569,7 @@ mod tests {
         let page = make_data_page(100, 0, 1, &[raw]);
         let recs = iter_page_records(&page, 1);
         assert_eq!(recs.len(), 1);
-        let row = decode_user_row(&recs[0], &cols);
+        let row = decode_user_row(&recs[0], &cols, &MdfPageMap::new());
         assert_eq!(
             row.values,
             vec![
@@ -990,6 +1578,208 @@ mod tests {
                 Value::Bit(false),
                 Value::Null,
             ]
+        );
+    }
+
+    fn make_text_mix_page(page_id: u32, fragments: &[(u16, &[u8])]) -> [u8; MDF_PAGE_SIZE] {
+        let mut page = [0u8; MDF_PAGE_SIZE];
+        page[0] = 1;
+        page[1] = 3; // TEXT_MIX
+        page[22..24].copy_from_slice(&(fragments.len() as u16).to_le_bytes());
+        page[32..36].copy_from_slice(&page_id.to_le_bytes());
+        page[36..38].copy_from_slice(&1u16.to_le_bytes());
+        let mut cursor = MDF_HEADER_SIZE;
+        for (idx, &(frag_type, body)) in fragments.iter().enumerate() {
+            let rec_len = (14 + body.len()) as u16;
+            page[cursor] = 0x08;
+            page[cursor + 2..cursor + 4].copy_from_slice(&rec_len.to_le_bytes());
+            page[cursor + 12..cursor + 14].copy_from_slice(&frag_type.to_le_bytes());
+            page[cursor + 14..cursor + 14 + body.len()].copy_from_slice(body);
+            let slot_pos = MDF_PAGE_SIZE - 2 * (idx + 1);
+            page[slot_pos..slot_pos + 2].copy_from_slice(&(cursor as u16).to_le_bytes());
+            cursor += rec_len as usize;
+        }
+        page[30..32].copy_from_slice(&(cursor as u16).to_le_bytes());
+        page
+    }
+
+    #[test]
+    fn test_resolve_complex_var_column_blob_inline_root_and_row_overflow() {
+        let mut pages = MdfPageMap::new();
+        pages.insert(
+            (1, 336),
+            make_text_mix_page(336, &[(3, b"Hello, "), (3, b"LOB World!")]),
+        );
+        pages.insert(
+            (1, 337),
+            make_text_mix_page(337, &[(3, b"OverflowPayload")]),
+        );
+
+        // 1. BLOB_INLINE_DATA (0x00)
+        let mut inline_blob = vec![0x00u8; 8];
+        inline_blob.extend_from_slice(b"InlineData");
+        assert_eq!(
+            resolve_complex_var_column(&inline_blob, &pages).as_deref(),
+            Some(b"InlineData".as_slice())
+        );
+
+        // 2. ROW_OVERFLOW (0x02, 24 bytes)
+        let mut overflow_ptr = vec![0u8; 24];
+        overflow_ptr[0] = 0x02;
+        overflow_ptr[12..16].copy_from_slice(&15u32.to_le_bytes());
+        overflow_ptr[16..20].copy_from_slice(&337u32.to_le_bytes());
+        overflow_ptr[20..22].copy_from_slice(&1u16.to_le_bytes());
+        overflow_ptr[22..24].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            resolve_complex_var_column(&overflow_ptr, &pages).as_deref(),
+            Some(b"OverflowPayload".as_slice())
+        );
+
+        // 3. BLOB_INLINE_ROOT (0x04, level 0, 2 links)
+        let mut root_ptr = vec![0u8; 12 + 24];
+        root_ptr[0] = 0x04;
+        root_ptr[1] = 0; // level 0
+        // link 0 -> (1:336:0)
+        root_ptr[12..16].copy_from_slice(&7u32.to_le_bytes());
+        root_ptr[16..20].copy_from_slice(&336u32.to_le_bytes());
+        root_ptr[20..22].copy_from_slice(&1u16.to_le_bytes());
+        root_ptr[22..24].copy_from_slice(&0u16.to_le_bytes());
+        // link 1 -> (1:336:1)
+        root_ptr[24..28].copy_from_slice(&17u32.to_le_bytes());
+        root_ptr[28..32].copy_from_slice(&336u32.to_le_bytes());
+        root_ptr[32..34].copy_from_slice(&1u16.to_le_bytes());
+        root_ptr[34..36].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(
+            resolve_complex_var_column(&root_ptr, &pages).as_deref(),
+            Some(b"Hello, LOB World!".as_slice())
+        );
+    }
+
+    #[test]
+    fn test_decode_sql_extra_temporal_and_money_types() {
+        // SMALLDATETIME: 2026-04-15 14:30:00
+        let d = NaiveDate::from_ymd_opt(2026, 4, 15).unwrap();
+        let days_1900 = (d - NaiveDate::from_ymd_opt(1900, 1, 1).unwrap()).num_days() as u16;
+        let mins: u16 = 14 * 60 + 30;
+        let mut sdt = Vec::new();
+        sdt.extend_from_slice(&mins.to_le_bytes());
+        sdt.extend_from_slice(&days_1900.to_le_bytes());
+        assert_eq!(
+            decode_sql_smalldatetime(&sdt),
+            Value::SmallDateTime(NaiveDateTime::new(
+                d,
+                NaiveTime::from_hms_opt(14, 30, 0).unwrap()
+            ))
+        );
+
+        // TIME(3): 14:30:05.123 -> 4 bytes
+        let t_ticks: u64 = ((14 * 3600 + 30 * 60 + 5) * 1000) + 123;
+        let t_bytes = t_ticks.to_le_bytes();
+        assert_eq!(
+            decode_sql_time(&t_bytes[..4], 3),
+            Value::Time(NaiveTime::from_hms_milli_opt(14, 30, 5, 123).unwrap())
+        );
+
+        // DATETIME2(3): 2026-04-15 14:30:05.123 -> 4B time + 3B date
+        let days_0001 = (d - NaiveDate::from_ymd_opt(1, 1, 1).unwrap()).num_days() as u32;
+        let mut dt2 = t_bytes[..4].to_vec();
+        dt2.extend_from_slice(&days_0001.to_le_bytes()[..3]);
+        assert_eq!(
+            decode_sql_datetime2(&dt2, 3),
+            Value::DateTime2(NaiveDateTime::new(
+                d,
+                NaiveTime::from_hms_milli_opt(14, 30, 5, 123).unwrap()
+            ))
+        );
+
+        // DATETIMEOFFSET(0): UTC 14:30:05 + offset +120m => local 16:30:05 +02:00
+        let t0_ticks: u64 = 14 * 3600 + 30 * 60 + 5;
+        let mut dto = t0_ticks.to_le_bytes()[..3].to_vec();
+        dto.extend_from_slice(&days_0001.to_le_bytes()[..3]);
+        dto.extend_from_slice(&120i16.to_le_bytes());
+        assert_eq!(
+            decode_sql_datetimeoffset(&dto, 0),
+            Value::DateTimeOffset("2026-04-15 16:30:05 +02:00".to_string())
+        );
+    }
+
+    #[test]
+    fn test_parse_forwarding_stub_and_skip_ghost_records() {
+        let mut stub = vec![0u8; 9];
+        stub[0] = 0x04; // rec_type = 2 (FORWARDING_STUB)
+        stub[1..5].copy_from_slice(&400u32.to_le_bytes());
+        stub[5..7].copy_from_slice(&1u16.to_le_bytes());
+        stub[7..9].copy_from_slice(&3u16.to_le_bytes());
+
+        let mut ghost = make_primary_record(&42i32.to_le_bytes(), 1, &[0], &[]);
+        ghost[0] = (ghost[0] & !0x0E) | (6 << 1); // rec_type = 6 (GHOST_DATA_RECORD)
+
+        let mut forwarded = make_primary_record(&99i32.to_le_bytes(), 1, &[0], &[]);
+        forwarded[0] = (forwarded[0] & !0x0E) | (1 << 1); // rec_type = 1 (FORWARDED_RECORD)
+
+        let page = make_data_page(200, 0, 10, &[stub, ghost, forwarded]);
+        // Slot 0 is a forwarding stub
+        let slot0_off = u16::from_le_bytes([page[MDF_PAGE_SIZE - 2], page[MDF_PAGE_SIZE - 1]]) as usize;
+        assert_eq!(parse_forwarding_stub(&page, slot0_off), Some((1, 400, 3)));
+
+        // iter_page_records skips both stub (2) and ghost (6), returning only the forwarded record (1)
+        let recs = iter_page_records(&page, 3);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(i32::from_le_bytes(recs[0].fixed_data[0..4].try_into().unwrap()), 99);
+    }
+
+    #[test]
+    fn test_overlay_mdf_pages_for_differential_backup() {
+        let base_p1 = make_data_page(100, 0, 50, &[make_primary_record(&1i32.to_le_bytes(), 1, &[0], &[])]);
+        let base_p2 = make_data_page(100, 0, 51, &[make_primary_record(&2i32.to_le_bytes(), 1, &[0], &[])]);
+        let mut full_stream = Vec::new();
+        full_stream.extend_from_slice(&base_p1);
+        full_stream.extend_from_slice(&base_p2);
+
+        let mut map = collect_mdf_pages_map(&[full_stream]);
+        assert_eq!(map.len(), 2);
+
+        // DIFF backup modifies page (1:51) with value 222 and adds page (1:52) with value 333
+        let diff_p2 = make_data_page(100, 0, 51, &[make_primary_record(&222i32.to_le_bytes(), 1, &[0], &[])]);
+        let diff_p3 = make_data_page(100, 0, 52, &[make_primary_record(&333i32.to_le_bytes(), 1, &[0], &[])]);
+        let mut diff_stream = Vec::new();
+        diff_stream.extend_from_slice(&diff_p2);
+        diff_stream.extend_from_slice(&diff_p3);
+
+        overlay_mdf_pages(&mut map, &[diff_stream]);
+        assert_eq!(map.len(), 3);
+        let r50 = iter_page_records(&map[&(1, 50)], 1);
+        let r51 = iter_page_records(&map[&(1, 51)], 1);
+        let r52 = iter_page_records(&map[&(1, 52)], 1);
+        assert_eq!(i32::from_le_bytes(r50[0].fixed_data[0..4].try_into().unwrap()), 1);
+        assert_eq!(i32::from_le_bytes(r51[0].fixed_data[0..4].try_into().unwrap()), 222);
+        assert_eq!(i32::from_le_bytes(r52[0].fixed_data[0..4].try_into().unwrap()), 333);
+    }
+
+    #[test]
+    fn test_parse_sysbinobj_schema_and_sysobjvalue_sql() {
+        // sys.sysbinobjs schema record: class=0x32, id=5, name="sales"
+        let mut sb_fixed = vec![0u8; 5];
+        sb_fixed[0] = 0x32;
+        sb_fixed[1..5].copy_from_slice(&5i32.to_le_bytes());
+        let sales_u16: Vec<u8> = "sales".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let sb_raw = make_primary_record(&sb_fixed, 2, &[0], &[&sales_u16]);
+        let sb_page = make_data_page(SYSBINOBJS_OBJ_ID, 0, 1, &[sb_raw]);
+        assert_eq!(
+            parse_sysbinobj_schema(&iter_page_records(&sb_page, 1)[0]),
+            Some((5, "sales".to_string()))
+        );
+
+        // sys.sysobjvalues SQL record: valclass=1, objid=777, var[1]=ASCII SQL
+        let mut ov_fixed = vec![0u8; 5];
+        ov_fixed[0] = 1;
+        ov_fixed[1..5].copy_from_slice(&777i32.to_le_bytes());
+        let sql = b"CREATE VIEW sales.v1 AS SELECT 1 AS x;";
+        let ov_raw = make_primary_record(&ov_fixed, 3, &[0], &[b"meta", sql]);
+        let ov_page = make_data_page(SYSOBJVALUES_OBJ_ID, 0, 2, &[ov_raw]);
+        assert_eq!(
+            parse_sysobjvalue_sql(&iter_page_records(&ov_page, 1)[0], &MdfPageMap::new()),
+            Some((777, "CREATE VIEW sales.v1 AS SELECT 1 AS x;".to_string()))
         );
     }
 
@@ -1030,5 +1820,31 @@ mod tests {
             parse_sysallocunit_record(&iter_page_records(&au_page, 1)[0]),
             Some((123456, 9999))
         );
+    }
+
+    #[test]
+    fn test_decode_sql_decimal_and_datetime_edge_cases() {
+        // Out-of-range 17-byte negative decimal (bit 127 set) must return Null, not panic
+        let mut bad_dec = vec![0u8];
+        bad_dec.extend_from_slice(&(i128::MIN as u128).to_le_bytes());
+        assert_eq!(decode_sql_decimal(&bad_dec, 0), Value::Null);
+
+        // DATETIME 2 ticks (2/300s = 6.667ms) rounds to 7ms, matching SQL Server
+        let mut dt_7ms = Vec::new();
+        dt_7ms.extend_from_slice(&2u32.to_le_bytes());
+        dt_7ms.extend_from_slice(&0i32.to_le_bytes());
+        assert_eq!(
+            decode_sql_datetime(&dt_7ms),
+            Value::DateTime(NaiveDateTime::new(
+                NaiveDate::from_ymd_opt(1900, 1, 1).unwrap(),
+                NaiveTime::from_hms_milli_opt(0, 0, 0, 7).unwrap()
+            ))
+        );
+
+        // Corrupt huge day count must return Null instead of panicking in chrono
+        let mut bad_dt = Vec::new();
+        bad_dt.extend_from_slice(&0u32.to_le_bytes());
+        bad_dt.extend_from_slice(&i32::MAX.to_le_bytes());
+        assert_eq!(decode_sql_datetime(&bad_dt), Value::Null);
     }
 }

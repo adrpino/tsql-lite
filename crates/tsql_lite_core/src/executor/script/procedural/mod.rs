@@ -1,9 +1,13 @@
 pub(crate) mod assignment;
+pub(crate) mod bacpac;
 pub(crate) mod backup;
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 pub(crate) mod mdf;
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 pub(crate) mod mtf;
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+pub(crate) mod mtf_compress;
+pub(crate) mod tsql_export;
 pub(crate) mod control_flow;
 pub(crate) mod cursor;
 pub(crate) mod definitions;

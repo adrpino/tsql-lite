@@ -237,6 +237,25 @@ impl EngineInner<CatalogImpl, InMemoryStorage> {
         self.db.checkpoint_manager().import_checkpoint(payload)
     }
 
+    /// Export a database as a deterministic, SQL Server-compatible T-SQL script.
+    pub fn export_database_to_tsql_script(&self, db_name: &str) -> Result<String, DbError> {
+        self.db.export_database_to_tsql_script(db_name)
+    }
+
+    /// Export a database as a standard SQL Server `.bacpac` archive.
+    pub fn export_database_to_bacpac(&self, db_name: &str) -> Result<Vec<u8>, DbError> {
+        self.db.export_database_to_bacpac(db_name)
+    }
+
+    /// Import a `.bacpac` archive into `target_db`.
+    pub fn import_database_from_bacpac(
+        &self,
+        target_db: &str,
+        bytes: &[u8],
+    ) -> Result<(), DbError> {
+        self.db.import_database_from_bacpac(target_db, bytes)
+    }
+
     pub fn session_isolation_level(&self) -> IsolationLevel {
         self.db
             .analyzer()

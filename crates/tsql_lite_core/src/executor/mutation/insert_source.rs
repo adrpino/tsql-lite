@@ -196,42 +196,94 @@ impl<'a> MutationExecutor<'a> {
                 0
             };
 
-        for row in rows {
-            if has_unique {
-                crate::executor::mutation::validation::enforce_unique_on_insert(
+        let use_batch_validators = rows.len() > 1;
+        let mut unique_batch = if has_unique && use_batch_validators {
+            Some(
+                crate::executor::mutation::validation::UniqueBatchValidator::new(
                     table,
                     self.storage,
                     table_id,
-                    &row,
-                )?;
-                if has_unique_index {
-                    crate::executor::mutation::validation::enforce_unique_indexes_on_write(
+                )?,
+            )
+        } else {
+            None
+        };
+        let mut fk_batch = if has_fks && use_batch_validators {
+            Some(
+                crate::executor::mutation::validation::ForeignKeyBatchValidator::new(
+                    table,
+                    self.catalog,
+                    self.storage,
+                )?,
+            )
+        } else {
+            None
+        };
+
+        if use_batch_validators {
+            // Validate all rows before mutating storage so a constraint failure on row K
+            // never leaves rows 0..K-1 committed (SQL Server statement atomicity).
+            for row in &rows {
+                if let Some(ref mut validator) = unique_batch {
+                    validator.validate_and_record(table, self.storage, table_id, row)?;
+                }
+                if let Some(ref validator) = fk_batch {
+                    validator.validate_row(row, self.storage)?;
+                }
+                if has_checks {
+                    crate::executor::mutation::validation::enforce_checks_on_row(
                         table,
+                        row,
+                        ctx,
                         self.catalog,
+                        self.storage,
+                        self.clock,
+                    )?;
+                }
+                if let Some(ref mut validator) = fk_batch {
+                    validator.record_inserted_row(row);
+                }
+            }
+        }
+
+        for row in rows {
+            if !use_batch_validators {
+                if has_unique {
+                    crate::executor::mutation::validation::enforce_unique_on_insert(
+                        table,
                         self.storage,
                         table_id,
                         &row,
-                        None,
+                    )?;
+                }
+                if has_fks {
+                    crate::executor::mutation::validation::enforce_foreign_keys_on_insert(
+                        table,
+                        self.catalog,
+                        self.storage,
+                        &row,
+                    )?;
+                }
+                if has_checks {
+                    crate::executor::mutation::validation::enforce_checks_on_row(
+                        table,
+                        &row,
                         ctx,
+                        self.catalog,
+                        self.storage,
                         self.clock,
                     )?;
                 }
             }
-            if has_fks {
-                crate::executor::mutation::validation::enforce_foreign_keys_on_insert(
+            if has_unique_index {
+                crate::executor::mutation::validation::enforce_unique_indexes_on_write(
                     table,
                     self.catalog,
                     self.storage,
+                    table_id,
                     &row,
-                )?;
-            }
-            if has_checks {
-                crate::executor::mutation::validation::enforce_checks_on_row(
-                    table,
-                    &row,
+                    None,
                     ctx,
-                    self.catalog,
-                    self.storage,
                     self.clock,
                 )?;
             }

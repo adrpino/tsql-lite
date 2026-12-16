@@ -430,6 +430,9 @@ impl<'a> MutationExecutor<'a> {
                         self.storage,
                         stored_row,
                         &new_row,
+                        idx,
+                        ctx,
+                        self.clock,
                     )?;
                 }
                 validate_row_against_table(&table, &new_row.values)?;

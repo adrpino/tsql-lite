@@ -261,7 +261,17 @@ impl Storage for InMemoryStorage {
                 index, table_id
             )));
         }
-        Arc::make_mut(&mut Arc::make_mut(rows)[index]).deleted = true;
+        let slot = &mut Arc::make_mut(rows)[index];
+        if Arc::strong_count(slot) == 1 {
+            let row = Arc::make_mut(slot);
+            row.deleted = true;
+            row.values = Vec::new();
+        } else {
+            *slot = Arc::new(StoredRow {
+                values: Vec::new(),
+                deleted: true,
+            });
+        }
         Ok(())
     }
 
@@ -563,5 +573,48 @@ mod tests {
         let after = storage.get_table(1).unwrap();
         assert!(after.is_empty());
         assert_eq!(after.capacity(), 0);
+    }
+
+    #[test]
+    fn delete_row_releases_tombstone_payload_and_preserves_snapshots() {
+        let mut storage = InMemoryStorage::default();
+        storage.ensure_table(1).unwrap();
+        storage
+            .insert_row(
+                1,
+                StoredRow {
+                    values: vec![Value::Int(1), Value::NVarChar("x".repeat(4096))],
+                    deleted: false,
+                },
+            )
+            .unwrap();
+        storage
+            .insert_row(
+                1,
+                StoredRow {
+                    values: vec![Value::Int(2), Value::NVarChar("y".repeat(4096))],
+                    deleted: false,
+                },
+            )
+            .unwrap();
+
+        // Unshared delete frees row payload and Vec capacity in-place.
+        storage.delete_row(1, 0).unwrap();
+        let slice = storage.get_table_slice(1).unwrap();
+        assert!(slice[0].deleted);
+        assert!(slice[0].values.is_empty());
+        assert_eq!(slice[0].values.capacity(), 0);
+
+        // Snapshot-shared delete preserves snapshot payload while tombstoning the live slot empty.
+        let snap = storage.clone();
+        storage.delete_row(1, 1).unwrap();
+        let live = storage.get_table_slice(1).unwrap();
+        assert!(live[1].deleted);
+        assert!(live[1].values.is_empty());
+        assert_eq!(live[1].values.capacity(), 0);
+
+        let snap_slice = snap.get_table_slice(1).unwrap();
+        assert!(!snap_slice[1].deleted);
+        assert_eq!(snap_slice[1].values.len(), 2);
     }
 }

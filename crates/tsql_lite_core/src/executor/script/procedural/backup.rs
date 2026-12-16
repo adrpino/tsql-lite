@@ -1,16 +1,19 @@
 use super::ScriptExecutor;
 use crate::ast::{
-    BackupDatabaseStmt, DbNameTarget, DbccShrinkFileStmt, RestoreDatabaseStmt, RestoreInspectKind,
-    RestoreInspectStmt,
+    BackupDatabaseStmt, DbccShrinkFileStmt, RestoreDatabaseStmt, RestoreInspectStmt,
 };
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+use crate::ast::{DbNameTarget, RestoreInspectKind};
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 use crate::catalog::{DatabaseCatalogSnapshot, DatabaseFileDef};
 use crate::error::DbError;
 use crate::executor::context::ExecutionContext;
-use crate::executor::database_catalog::{
-    current_database_id_in, current_database_name, database_id_for_name_in,
-};
+use crate::executor::database_catalog::{current_database_id_in, current_database_name};
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+use crate::executor::database_catalog::database_id_for_name_in;
 use crate::executor::evaluator::eval_expr;
 use crate::executor::result::QueryResult;
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 use crate::storage::StoredRow;
 use crate::types::{DataType, Value};
 
@@ -25,7 +28,9 @@ use std::collections::HashMap;
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 use std::io::{Read, Write};
 
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 const MAGIC_HEADER: &[u8; 8] = b"TSQLBAK\x01";
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 const MAGIC_FOOTER: &[u8; 8] = b"TSQLEND\x01";
 
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
@@ -77,6 +82,7 @@ enum ParsedBackup {
     Incomplete,
 }
 
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 fn msg_3013(cmd: &str, detail: &str) -> DbError {
     DbError::Custom {
         class: 16,
@@ -85,6 +91,7 @@ fn msg_3013(cmd: &str, detail: &str) -> DbError {
     }
 }
 
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 fn resolve_db_target(
     exec: &ScriptExecutor<'_>,
     target: &DbNameTarget,
@@ -109,6 +116,7 @@ fn resolve_db_target(
     }
 }
 
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 fn eval_string_expr(
     exec: &ScriptExecutor<'_>,
     expr: &crate::ast::Expr,
@@ -579,9 +587,9 @@ impl<'a> ScriptExecutor<'a> {
         #[cfg(not(all(feature = "checkpoint", not(target_arch = "wasm32"))))]
         {
             let _ = (stmt, ctx);
-            return Err(DbError::Execution(
+            Err(DbError::Execution(
                 "BACKUP DATABASE is not supported on this build target.".into(),
-            ));
+            ))
         }
 
         #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
@@ -679,9 +687,9 @@ impl<'a> ScriptExecutor<'a> {
         #[cfg(not(all(feature = "checkpoint", not(target_arch = "wasm32"))))]
         {
             let _ = (stmt, ctx);
-            return Err(DbError::Execution(
+            Err(DbError::Execution(
                 "RESTORE inspection commands are not supported on this build target.".into(),
-            ));
+            ))
         }
 
         #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
@@ -773,9 +781,9 @@ impl<'a> ScriptExecutor<'a> {
         #[cfg(not(all(feature = "checkpoint", not(target_arch = "wasm32"))))]
         {
             let _ = (stmt, ctx);
-            return Err(DbError::Execution(
+            Err(DbError::Execution(
                 "RESTORE DATABASE is not supported on this build target.".into(),
-            ));
+            ))
         }
 
         #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]

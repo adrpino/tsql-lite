@@ -1,7 +1,6 @@
-use regex::Regex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use tsql_lite_core::SessionId;
 
@@ -75,12 +74,91 @@ impl TdsSession {
     }
 }
 
-static SQL_KEYWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(SELECT|FROM|WHERE|GROUP BY|ORDER BY|HAVING|JOIN|INNER|LEFT|RIGHT|FULL|ON|AS|CAST|CONVERT|DECLARE|SET|IF|BEGIN|END|ELSE|EXEC|EXECUTE|INSERT|INTO|UPDATE|DELETE|CREATE|TABLE|VIEW|VALUES|TOP|DISTINCT|ISNULL|SERVERPROPERTY|OBJECT_ID|CROSS APPLY)\b",
-    )
-    .expect("valid SQL keyword regex")
-});
+const SQL_HIGHLIGHT_KEYWORDS: &[&str] = &[
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "GROUP BY",
+    "ORDER BY",
+    "HAVING",
+    "JOIN",
+    "INNER",
+    "LEFT",
+    "RIGHT",
+    "FULL",
+    "ON",
+    "AS",
+    "CAST",
+    "CONVERT",
+    "DECLARE",
+    "SET",
+    "IF",
+    "BEGIN",
+    "END",
+    "ELSE",
+    "EXEC",
+    "EXECUTE",
+    "INSERT",
+    "INTO",
+    "UPDATE",
+    "DELETE",
+    "CREATE",
+    "TABLE",
+    "VIEW",
+    "VALUES",
+    "TOP",
+    "DISTINCT",
+    "ISNULL",
+    "SERVERPROPERTY",
+    "OBJECT_ID",
+    "CROSS APPLY",
+];
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+pub(crate) fn highlight_sql_keywords(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut idx = 0usize;
+    let mut prev_word = false;
+
+    while idx < text.len() {
+        let rest = &text[idx..];
+        let ch = rest.chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+
+        if !prev_word && is_word_char(ch) {
+            let mut matched_len: Option<usize> = None;
+            for &kw in SQL_HIGHLIGHT_KEYWORDS {
+                if rest.len() >= kw.len()
+                    && rest.is_char_boundary(kw.len())
+                    && rest[..kw.len()].eq_ignore_ascii_case(kw)
+                {
+                    let next_is_word = rest[kw.len()..].chars().next().is_some_and(is_word_char);
+                    if !next_is_word {
+                        matched_len = Some(kw.len());
+                        break;
+                    }
+                }
+            }
+            if let Some(len) = matched_len {
+                out.push_str("\x1b[1;36m");
+                out.push_str(&rest[..len]);
+                out.push_str("\x1b[0m");
+                idx += len;
+                prev_word = true;
+                continue;
+            }
+        }
+
+        out.push(ch);
+        prev_word = is_word_char(ch);
+        idx += ch_len;
+    }
+
+    out
+}
 
 pub(crate) fn format_sql_for_log(sql: &str) -> String {
     let text = if std::env::var("TSQL_LITE_LOG_FULL_SQL")
@@ -101,11 +179,7 @@ pub(crate) fn format_sql_for_log(sql: &str) -> String {
         return text;
     }
 
-    SQL_KEYWORD_RE
-        .replace_all(&text, |caps: &regex::Captures| {
-            format!("\x1b[1;36m{}\x1b[0m", &caps[0])
-        })
-        .to_string()
+    highlight_sql_keywords(&text)
 }
 
 pub(crate) fn log_sql_execution(connection_id: u64, sql: &str) {
@@ -148,7 +222,48 @@ pub(crate) fn log_packet(
         connection_id,
         stage,
         header.packet_type,
-        header.length,
+        data.len(),
         &data[..preview_len]
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HI: &str = "\x1b[1;36m";
+    const RST: &str = "\x1b[0m";
+
+    #[test]
+    fn highlight_sql_keywords_preserves_case_and_matches_multi_word_phrases() {
+        let got = highlight_sql_keywords(
+            "select TOP 5 Id from dbo.Orders cross apply fn(Id) group by Id order by Id",
+        );
+        let expected = format!(
+            "{HI}select{RST} {HI}TOP{RST} 5 Id {HI}from{RST} dbo.Orders {HI}cross apply{RST} fn(Id) {HI}group by{RST} Id {HI}order by{RST} Id"
+        );
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn highlight_sql_keywords_respects_word_boundaries_and_exec_vs_execute() {
+        // Substrings inside larger identifiers must NOT be highlighted
+        let untouched = "SELECTIVE FROM_DATE ORDER_BY MY_SET OBJECT_ID_2 ISNULLABLE café_select";
+        assert_eq!(highlight_sql_keywords(untouched), untouched);
+
+        // EXEC vs EXECUTE both match cleanly
+        let got = highlight_sql_keywords("EXEC p1; EXECUTE p2;");
+        assert_eq!(got, format!("{HI}EXEC{RST} p1; {HI}EXECUTE{RST} p2;"));
+    }
+
+    #[test]
+    fn highlight_sql_keywords_handles_unicode_and_punctuation_boundaries() {
+        let got = highlight_sql_keywords("SELECT N'café 🚀' AS Label WHERE OBJECT_ID('dbo.T') IS NOT NULL");
+        assert_eq!(
+            got,
+            format!(
+                "{HI}SELECT{RST} N'café 🚀' {HI}AS{RST} Label {HI}WHERE{RST} {HI}OBJECT_ID{RST}('dbo.T') IS NOT NULL"
+            )
+        );
+    }
 }

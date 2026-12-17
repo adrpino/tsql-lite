@@ -448,6 +448,28 @@ where
             .map_err(DbError::Execution)
     }
 
+    /// Export a database as a standalone Microsoft SQL Server 2022 MTF 1.0 `.bak` archive.
+    #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+    pub fn export_database_to_bak(&self, db_name: &str) -> Result<Vec<u8>, DbError> {
+        let guard = self.inner.storage.read();
+        let snapshot = guard.catalog.extract_database_snapshot(db_name)?;
+        let mut table_rows = std::collections::HashMap::new();
+        for tbl in &snapshot.tables {
+            let rows = guard
+                .storage
+                .scan_rows(tbl.id)?
+                .collect::<Result<Vec<_>, _>>()?;
+            table_rows.insert(tbl.id, rows);
+        }
+        let ts = chrono::Utc::now().naive_utc();
+        crate::executor::script::procedural::bak_writer::export_database_to_sqlserver_bak(
+            &snapshot,
+            &table_rows,
+            ts,
+        )
+        .map_err(DbError::Execution)
+    }
+
     /// Import a `.bacpac` archive into `target_db` (creating or replacing the database).
     pub fn import_database_from_bacpac(
         &self,

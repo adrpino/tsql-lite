@@ -247,6 +247,12 @@ impl EngineInner<CatalogImpl, InMemoryStorage> {
         self.db.export_database_to_bacpac(db_name)
     }
 
+    /// Export a database as a standalone Microsoft SQL Server 2022 MTF 1.0 `.bak` archive.
+    #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+    pub fn export_database_to_bak(&self, db_name: &str) -> Result<Vec<u8>, DbError> {
+        self.db.export_database_to_bak(db_name)
+    }
+
     /// Import a `.bacpac` archive into `target_db`.
     pub fn import_database_from_bacpac(
         &self,

@@ -176,6 +176,46 @@ pub fn overlay_mdf_pages(base: &mut MdfPageMap, streams: &[Vec<u8>]) {
     }
 }
 
+/// Verify SQL Server 32-bit `m_tornBits` page checksums (`m_flagBits & 0x0200 != 0`) across
+/// all aligned 8KB MDF pages in `MQDA` streams.
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+pub fn verify_mdf_page_checksums(streams: &[Vec<u8>]) -> Result<(), String> {
+    for stream in streams {
+        let Some(page_offset) = find_mdf_page_alignment(stream) else {
+            continue;
+        };
+        for (idx, chunk) in stream[page_offset..]
+            .as_chunks::<MDF_PAGE_SIZE>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            if chunk.iter().all(|&b| b == 0) {
+                continue;
+            }
+            if let Some(hdr) = MdfPageHeader::parse(chunk) {
+                let flag_bits = u16::from_le_bytes([chunk[4], chunk[5]]);
+                let torn_bits = u32::from_le_bytes([chunk[60], chunk[61], chunk[62], chunk[63]]);
+                if (flag_bits & 0x0200) != 0 && torn_bits != 0 {
+                    let computed = super::mdf_checksum::compute_mdf_page_checksum(chunk);
+                    if computed != torn_bits {
+                        return Err(format!(
+                            "MDF page ({}:{}) checksum mismatch: stored 0x{:08x}, computed 0x{:08x}.",
+                            hdr.file_id, hdr.page_id, torn_bits, computed
+                        ));
+                    }
+                }
+            } else {
+                return Err(format!(
+                    "Corrupt non-zero MDF page header at stream page index {}.",
+                    idx
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Pure function: collect all valid leaf 8KB MDF data pages (`m_type == 1`, `m_level == 0`)
 /// across one or more `MQDA` streams, aligning each stream independently.
 #[allow(dead_code)]
@@ -1846,5 +1886,37 @@ mod tests {
         bad_dt.extend_from_slice(&0u32.to_le_bytes());
         bad_dt.extend_from_slice(&i32::MAX.to_le_bytes());
         assert_eq!(decode_sql_datetime(&bad_dt), Value::Null);
+    }
+
+    #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+    #[test]
+    fn test_verify_mdf_page_checksums_accepts_valid_and_rejects_corrupt() {
+        use super::super::mdf_checksum::apply_mdf_page_checksum;
+
+        let mut pg0: [u8; MDF_PAGE_SIZE] = make_data_page(99, 0, 0, &[]).try_into().unwrap();
+        pg0[1] = 15; // FileHeader so alignment detector scores it
+        apply_mdf_page_checksum(&mut pg0);
+
+        let mut pg1: [u8; MDF_PAGE_SIZE] = make_data_page(34, 1, 1, &[]).try_into().unwrap();
+        apply_mdf_page_checksum(&mut pg1);
+
+        let zero_pg = [0u8; MDF_PAGE_SIZE];
+        let mut stream = Vec::with_capacity(MDF_PAGE_SIZE * 3);
+        stream.extend_from_slice(&pg0);
+        stream.extend_from_slice(&pg1);
+        stream.extend_from_slice(&zero_pg);
+        assert!(verify_mdf_page_checksums(&[stream.clone()]).is_ok());
+
+        // Single bit flip inside checksummed page 1 must fail
+        let mut bad_checksum = stream.clone();
+        bad_checksum[MDF_PAGE_SIZE + 200] ^= 0x01;
+        let err = verify_mdf_page_checksums(&[bad_checksum]).unwrap_err();
+        assert!(err.contains("checksum mismatch"), "unexpected error: {err}");
+
+        // Single non-zero byte inside unallocated zero page 2 must fail
+        let mut bad_zero = stream;
+        bad_zero[MDF_PAGE_SIZE * 2 + 500] = 0xFF;
+        let err2 = verify_mdf_page_checksums(&[bad_zero]).unwrap_err();
+        assert!(err2.contains("Corrupt non-zero MDF page header"), "unexpected error: {err2}");
     }
 }

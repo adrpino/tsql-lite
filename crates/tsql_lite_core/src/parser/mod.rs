@@ -239,8 +239,158 @@ pub fn parse_batch_with_quoted_ident(
                 _ => {}
             }
         }
+    } else if lowered.len() > 1 {
+        let slices = split_top_level_semicolon_statements(sql);
+        if slices.len() == lowered.len() {
+            for (stmt, slice) in lowered.iter_mut().zip(slices.iter()) {
+                if let Statement::Procedural(proc_stmt) = stmt {
+                    match proc_stmt {
+                        crate::ast::ProceduralStatement::CreateView(v) => {
+                            v.definition_sql = Some(normalize_module_definition_sql(slice));
+                        }
+                        crate::ast::ProceduralStatement::CreateProcedure(p) => {
+                            p.definition_sql = Some(normalize_module_definition_sql(slice));
+                        }
+                        crate::ast::ProceduralStatement::CreateFunction(f) => {
+                            f.definition_sql = Some(normalize_module_definition_sql(slice));
+                        }
+                        crate::ast::ProceduralStatement::CreateTrigger(t) => {
+                            t.definition_sql = Some(normalize_module_definition_sql(slice));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
     Ok(lowered)
+}
+
+fn split_top_level_semicolon_statements(sql: &str) -> Vec<&str> {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_bracket = false;
+    let mut in_line_comment = false;
+    let mut block_comment_depth = 0usize;
+    let mut begin_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if block_comment_depth > 0 {
+            if b == b'/' && next == Some(b'*') {
+                block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if b == b'*' && next == Some(b'/') {
+                block_comment_depth -= 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                if next == Some(b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if next == Some(b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_bracket {
+            if b == b']' {
+                if next == Some(b']') {
+                    i += 2;
+                    continue;
+                }
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'-' && next == Some(b'-') {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && next == Some(b'*') {
+            block_comment_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let word_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[word_start..i];
+            if word.eq_ignore_ascii_case("BEGIN") {
+                // Do not treat `BEGIN TRAN` / `BEGIN TRANSACTION` / `BEGIN DISTRIBUTED ...` as a block opener
+                let rest = sql[i..].trim_start();
+                let next_word = rest
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or("");
+                if !next_word.eq_ignore_ascii_case("TRAN")
+                    && !next_word.eq_ignore_ascii_case("TRANSACTION")
+                    && !next_word.eq_ignore_ascii_case("DISTRIBUTED")
+                {
+                    begin_depth += 1;
+                }
+            } else if word.eq_ignore_ascii_case("CASE") {
+                begin_depth += 1;
+            } else if word.eq_ignore_ascii_case("END") {
+                begin_depth = begin_depth.saturating_sub(1);
+            }
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'[' => in_bracket = true,
+            b';' if begin_depth == 0 => {
+                let seg = sql[start..i].trim();
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = sql[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
 }
 
 pub fn parse_sql(sql: &str) -> Result<Statement, DbError> {
@@ -264,5 +414,38 @@ pub fn parse_sql_with_quoted_ident(
         Ok(stmt)
     } else {
         Err(DbError::Parse("Expected exactly one statement".into()))
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::split_top_level_semicolon_statements;
+
+    #[test]
+    fn splits_respecting_begin_end_quotes_and_comments() {
+        let sql = "USE [Db;1];
+            -- comment; ignored
+            /* nested /* ; */ comment */
+            CREATE PROCEDURE dbo.P AS BEGIN SELECT ';'; SELECT 1; END;
+            BEGIN TRANSACTION;
+            CREATE VIEW dbo.V AS SELECT 1 AS X;";
+        let parts = split_top_level_semicolon_statements(sql);
+        assert_eq!(parts.len(), 4, "got parts: {parts:?}");
+        assert_eq!(parts[0], "USE [Db;1]");
+        assert!(parts[1].contains("CREATE PROCEDURE dbo.P"));
+        assert!(parts[1].ends_with("END"));
+        assert_eq!(parts[2], "BEGIN TRANSACTION");
+        assert_eq!(parts[3], "CREATE VIEW dbo.V AS SELECT 1 AS X");
+    }
+
+    #[test]
+    fn repro_split_top_level_semicolon_breaks_on_case_end() {
+        let sql = "CREATE PROCEDURE dbo.P AS BEGIN SELECT CASE WHEN 1=1 THEN 1 END; SELECT 2; END;";
+        let parts = split_top_level_semicolon_statements(sql);
+        assert_eq!(
+            parts.len(),
+            1,
+            "CASE ... END must not close BEGIN ... END block; got {parts:?}"
+        );
     }
 }

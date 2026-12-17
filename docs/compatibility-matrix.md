@@ -121,7 +121,7 @@ The baseline below is seeded from the current README, tests, and explicit code-l
 | Area | Status | Notes | Evidence |
 |---|---|---|---|
 | Playground server for local tooling | shim | Useful for compatibility testing, not a SQL Server-equivalent admin surface | `README.md`, `crates/tsql_lite_server/src/playground/*`, `scripts/start-playground-sa.ps1` |
-| Backup / restore | unsupported | No implementation present. `BACKUP`/`RESTORE` are lexically reserved (`parser/token/keyword.rs`) and `phase7_admin_classification.rs` asserts execution fails; see the per-axis breakdown below | aggregate repo state, `crates/tsql_lite_core/tests/phase7_admin_classification.rs` |
+| Backup / restore | compatible subset | Supports `BACKUP DATABASE ... TO DISK`, `RESTORE DATABASE ... FROM DISK` (`WITH REPLACE`, `MOVE`, `FORMAT`/`INIT`, `COPY_ONLY`), `RESTORE HEADERONLY`, `RESTORE FILELISTONLY`, and `RESTORE VERIFYONLY` with pure-Rust native SQL Server 2022 `.bak` (MTF + MDF + LDF) read & write (verified against live SQL Server 2022), plus `.sql` script and DacFx `.bacpac` export/import | `crates/tsql_lite_core/src/executor/script/procedural/backup.rs`, `crates/tsql_lite_core/src/executor/script/procedural/bak_writer.rs`, `crates/tsql_lite_core/tests/backup_restore.rs`, `crates/tsql_lite_core/tests/sqlserver_differential.rs` |
 | SQL Agent | unsupported | No implementation present | aggregate repo state |
 | Linked servers | unsupported | No implementation present | aggregate repo state |
 | Service Broker | unsupported | No implementation present | aggregate repo state |
@@ -135,7 +135,7 @@ separates lexical recognition from parser, executor, metadata, and wire support
 
 | Feature / Keyword | Lexical | Parser | Execution | Metadata | TDS Client | Notes |
 |---|:---:|:---:|:---:|:---:|:---:|---|
-| `BACKUP` / `RESTORE` | ✅ | ❌ | ❌ | — | ❌ | Lexically reserved; `phase7_admin_classification.rs` asserts execution fails |
+| `BACKUP` / `RESTORE` | ✅ | ✅ | ✅ | — | ✅ | Full `BACKUP DATABASE`, `RESTORE DATABASE`, `HEADERONLY`/`FILELISTONLY`/`VERIFYONLY` with native SQL Server 2022 `.bak` (MTF+MDF+LDF) read/write, `.sql`, and `.bacpac` |
 | `BULK INSERT` | ✅ | ✅ | 📝 | — | ✅ | `SqlBulkCopy` native TDS bulk load supported; `BULK INSERT` file path is a row-by-row shim |
 | `CLUSTERED` | ✅ | ✅ | 📝 | ✅ | 📝 | Parsed and cataloged; storage engine is not physically B-tree clustered |
 | `COLLATE` | ✅ | ✅ | 📝 | ✅ | 📝 | Per-column metadata + `_CS_`/`_BIN` vs `_CI_` and accent sensitivity (`_AI` vs `_AS`) enforced; full locale sort orders not modeled |

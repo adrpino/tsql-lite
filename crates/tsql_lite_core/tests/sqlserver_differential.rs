@@ -1261,3 +1261,288 @@ async fn live_sqlserver_bak_weird_columns_roundtrip() {
     let _ = std::fs::remove_file(&host_bacpac);
     let _ = std::fs::remove_file(&host_bak);
 }
+
+/// Live SQL Server 2022 end-to-end differential test for `tsql-lite`'s pure-Rust,
+/// zero-seed native SQL Server `.bak` writer:
+///   1. `tsql-lite`: `BACKUP DATABASE [CleanBakSrc] TO DISK = N'*.bak'`
+///   2. Live SQL Server 2022: `RESTORE VERIFYONLY`, `HEADERONLY`, `FILELISTONLY`,
+///      `RESTORE DATABASE`, `DBCC CHECKDB`, `DBCC CHECKCATALOG`, `SELECT`, `EXEC`,
+///      live `INSERT`, live `CREATE TABLE`, `BACKUP DATABASE ... WITH COMPRESSION`
+///   3. `tsql-lite`: `RESTORE DATABASE [CleanBakRoundtrip]` from the SQL Server
+///      compressed `.bak` and verify every row (including rows inserted on SQL Server 2022).
+#[tokio::test]
+#[ignore]
+async fn live_sqlserver_cleanroom_bak_roundtrip() {
+    use crate::sqlserver_diff::harness::{run_sqlserver_batch, DiffValue, LiveSqlServerConfig};
+
+    let cfg = LiveSqlServerConfig::from_env();
+    let mut client = connect_sqlserver(&cfg)
+        .await
+        .expect("connect to live SQL Server 2022");
+    let container_dir = std::env::var("SQLSERVER_BAK_CONTAINER_DIR")
+        .unwrap_or_else(|_| "/tmp/bak_spike".to_string());
+    let host_dir = std::env::var("SQLSERVER_BAK_HOST_DIR")
+        .expect("SQLSERVER_BAK_HOST_DIR must point to the host directory bind-mounted to SQLSERVER_BAK_CONTAINER_DIR");
+
+    let from_tl_name = "cleanroom_from_tsqllite.bak";
+    let from_ss_name = "cleanroom_back_from_ss.bak";
+    let host_from_tl = format!("{}/{}", host_dir, from_tl_name);
+    let container_from_tl = format!("{}/{}", container_dir, from_tl_name);
+    let host_from_ss = format!("{}/{}", host_dir, from_ss_name);
+    let container_from_ss = format!("{}/{}", container_dir, from_ss_name);
+    let _ = std::fs::remove_file(&host_from_tl);
+    let _ = std::fs::remove_file(&host_from_ss);
+
+    // 1. Build rich database in tsql-lite and write native SQL Server 2022 .bak via BACKUP DATABASE
+    let engine = Engine::new();
+    run_tsql_lite_batch(
+        &engine,
+        "CREATE DATABASE [CleanBakSrc];
+         USE [CleanBakSrc];
+         CREATE SCHEMA [app];
+         CREATE TABLE [app].[Catalog] (
+             Id INT NOT NULL,
+             Tiny TINYINT NULL,
+             Small SMALLINT NULL,
+             Big BIGINT NULL,
+             B0 BIT NULL, B1 BIT NULL, B2 BIT NULL, B3 BIT NULL, B4 BIT NULL,
+             B5 BIT NULL, B6 BIT NULL, B7 BIT NULL, B8 BIT NULL, B9 BIT NULL,
+             Price DECIMAL(18, 4) NULL,
+             BigDec DECIMAL(38, 10) NULL,
+             MoneyCol MONEY NULL,
+             FloatCol FLOAT NULL,
+             D DATE NULL,
+             Dt DATETIME2 NULL,
+             Dto DATETIMEOFFSET NULL,
+             G UNIQUEIDENTIFIER NULL,
+             Code VARCHAR(40) NULL,
+             Title NVARCHAR(100) NULL,
+             Notes NVARCHAR(MAX) NULL,
+             Payload VARBINARY(MAX) NULL
+         );
+         INSERT INTO [app].[Catalog] (
+             Id, Tiny, Small, Big,
+             B0, B1, B2, B3, B4, B5, B6, B7, B8, B9,
+             Price, BigDec, MoneyCol, FloatCol,
+             D, Dt, Dto, G, Code, Title, Notes, Payload
+         ) VALUES (
+             1, 255, -32768, 9223372036854775807,
+             1, 0, 1, 0, 1, 0, 1, 0, 1, 1,
+             12345.6789, -98765432109876543210.1234567890, 999.95, 3.1415926535,
+             '2026-04-16', '2026-04-16 14:35:22.1234567', '2026-04-16 14:35:22.1234567 +02:00',
+             'A1B2C3D4-E5F6-47A8-9B0C-1D2E3F4A5B6C',
+             'SKU-001', N'Widget café 🚀',
+             REPLICATE(N'L', 10500),
+             CONVERT(VARBINARY(MAX), REPLICATE('Z', 9000))
+         ), (
+             2, NULL, NULL, NULL,
+             NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+             NULL, NULL, NULL, NULL,
+             NULL, NULL, NULL, NULL,
+             NULL, N'All-Nulls', NULL, NULL
+         );",
+    )
+    .expect("seed CleanBakSrc in tsql-lite");
+
+    run_tsql_lite_batch(
+        &engine,
+        "USE [CleanBakSrc];
+         CREATE PROCEDURE [app].[GetCatalogCount] AS BEGIN SELECT COUNT(*) AS Cnt FROM [app].[Catalog]; END;",
+    )
+    .expect("create proc in CleanBakSrc");
+
+    run_tsql_lite_batch(
+        &engine,
+        &format!(
+            "USE master;
+             BACKUP DATABASE [CleanBakSrc] TO DISK = N'{}'
+             WITH FORMAT, INIT, NAME = N'CleanBakSrc-Native', DESCRIPTION = N'Clean-room MTF 1.0';",
+            host_from_tl.replace('\'', "''")
+        ),
+    )
+    .expect("BACKUP DATABASE CleanBakSrc to native .bak");
+
+    let raw_bak = std::fs::read(&host_from_tl).expect("read generated .bak");
+    assert_eq!(&raw_bak[0..4], b"TAPE", "generated .bak must be native MTF");
+
+    // 2. Restore directly on LIVE Microsoft SQL Server 2022 + DBCC CHECKDB + DBCC CHECKCATALOG
+    let ss_db = "CleanBakOnSS";
+    client
+        .simple_query(&format!(
+            "USE master;
+             IF DB_ID(N'{db}') IS NOT NULL
+             BEGIN
+                 IF DATABASEPROPERTYEX(N'{db}', 'Status') = 'ONLINE'
+                     ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+                 DROP DATABASE [{db}];
+             END;",
+            db = ss_db
+        ))
+        .await
+        .expect("drop prior CleanBakOnSS")
+        .into_results()
+        .await
+        .expect("drain drop");
+
+    client
+        .simple_query(&format!(
+            "RESTORE VERIFYONLY FROM DISK = N'{bak}';",
+            bak = container_from_tl
+        ))
+        .await
+        .expect("SQL Server RESTORE VERIFYONLY failed")
+        .into_results()
+        .await
+        .expect("drain VERIFYONLY");
+
+    let hdr = run_sqlserver_batch(
+        &mut client,
+        &format!("RESTORE HEADERONLY FROM DISK = N'{bak}';", bak = container_from_tl),
+    )
+    .await
+    .expect("SQL Server RESTORE HEADERONLY failed");
+    assert_eq!(hdr.len(), 1);
+    assert_eq!(hdr[0][0], DiffValue::Str("CleanBakSrc-Native".to_string()));
+    assert_eq!(hdr[0][9], DiffValue::Str("CleanBakSrc".to_string()));
+    assert_eq!(hdr[0][10], DiffValue::Int(957));
+
+    client
+        .simple_query(&format!(
+            "RESTORE DATABASE [{db}] FROM DISK = N'{bak}'
+             WITH MOVE N'CleanBakSrc' TO N'/var/opt/mssql/data/{db}.mdf',
+                  MOVE N'CleanBakSrc_log' TO N'/var/opt/mssql/data/{db}_log.ldf',
+                  REPLACE, RECOVERY;",
+            db = ss_db,
+            bak = container_from_tl
+        ))
+        .await
+        .expect("SQL Server RESTORE DATABASE failed")
+        .into_results()
+        .await
+        .expect("drain RESTORE DATABASE");
+
+    // DBCC CHECKDB & DBCC CHECKCATALOG must report ZERO errors
+    let checkdb = run_sqlserver_batch(
+        &mut client,
+        &format!("DBCC CHECKDB ([{db}]) WITH ALL_ERRORMSGS, NO_INFOMSGS;", db = ss_db),
+    )
+    .await
+    .expect("DBCC CHECKDB failed on restored database");
+    assert!(checkdb.is_empty(), "DBCC CHECKDB reported errors: {:?}", checkdb);
+
+    client
+        .simple_query(&format!("DBCC CHECKCATALOG ([{db}]);", db = ss_db))
+        .await
+        .expect("DBCC CHECKCATALOG failed")
+        .into_results()
+        .await
+        .expect("drain CHECKCATALOG");
+
+    // Verify all data, LOBs, and stored procedure on live SQL Server 2022
+    let ss_rows = run_sqlserver_batch(
+        &mut client,
+        &format!(
+            "USE [{db}];
+             SELECT Id, Tiny, Small, Big, B0, B8, B9,
+                    CAST(Price AS VARCHAR(40)), CAST(BigDec AS VARCHAR(60)),
+                    Code, Title, LEN(Notes), DATALENGTH(Payload)
+             FROM [app].[Catalog]
+             ORDER BY Id;",
+            db = ss_db
+        ),
+    )
+    .await
+    .expect("SELECT from restored app.Catalog on SQL Server 2022");
+    assert_eq!(ss_rows.len(), 2);
+    assert_eq!(ss_rows[0][0], DiffValue::Int(1));
+    assert_eq!(ss_rows[0][1], DiffValue::Int(255));
+    assert_eq!(ss_rows[0][2], DiffValue::Int(-32768));
+    assert_eq!(ss_rows[0][3], DiffValue::Int(i64::MAX));
+    assert_eq!(ss_rows[0][4], DiffValue::Bool(true));
+    assert_eq!(ss_rows[0][5], DiffValue::Bool(true));
+    assert_eq!(ss_rows[0][6], DiffValue::Bool(true));
+    assert_eq!(ss_rows[0][7], DiffValue::Str("12345.6789".to_string()));
+    assert_eq!(
+        ss_rows[0][8],
+        DiffValue::Str("-98765432109876543210.1234567890".to_string())
+    );
+    assert_eq!(ss_rows[0][9], DiffValue::Str("SKU-001".to_string()));
+    assert_eq!(ss_rows[0][10], DiffValue::Str("Widget café 🚀".to_string()));
+    assert_eq!(ss_rows[0][11], DiffValue::Int(10500));
+    assert_eq!(ss_rows[0][12], DiffValue::Int(9000));
+    assert_eq!(ss_rows[1][1], DiffValue::Null);
+    assert_eq!(ss_rows[1][10], DiffValue::Str("All-Nulls".to_string()));
+
+    let ss_proc = run_sqlserver_batch(
+        &mut client,
+        &format!("USE [{db}]; EXEC [app].[GetCatalogCount];", db = ss_db),
+    )
+    .await
+    .expect("EXEC app.GetCatalogCount on SQL Server 2022");
+    assert_eq!(ss_proc[0][0], DiffValue::Int(2));
+
+    // Mutate restored DB live on SQL Server 2022 (INSERT + CREATE TABLE) and back it up compressed!
+    client
+        .simple_query(&format!(
+            "USE [{db}];
+             INSERT INTO [app].[Catalog] (Id, Code, Title, Notes)
+             VALUES (3, 'SKU-SS', N'Added by SQL Server 2022', REPLICATE(CAST(N'S' AS NVARCHAR(MAX)), 12000));
+             CREATE TABLE dbo.PostRestoreTable (K INT NOT NULL, V NVARCHAR(50) NOT NULL);
+             INSERT INTO dbo.PostRestoreTable VALUES (99, N'live-ddl-works');
+             BACKUP DATABASE [{db}] TO DISK = N'{bak}' WITH FORMAT, INIT, COMPRESSION;",
+            db = ss_db,
+            bak = container_from_ss
+        ))
+        .await
+        .expect("live mutation + BACKUP WITH COMPRESSION on SQL Server 2022")
+        .into_results()
+        .await
+        .expect("drain live mutation + backup");
+
+    // 3. Restore SQL Server 2022 compressed .bak back into tsql-lite and verify full round-trip!
+    run_tsql_lite_batch(
+        &engine,
+        &format!(
+            "USE master;
+             RESTORE DATABASE [CleanBakRoundtrip] FROM DISK = N'{}' WITH RECOVERY;",
+            host_from_ss.replace('\'', "''")
+        ),
+    )
+    .expect("RESTORE SQL Server 2022 compressed .bak back into tsql-lite");
+
+    let rt_rows = run_tsql_lite_batch(
+        &engine,
+        "USE [CleanBakRoundtrip];
+         SELECT Id, Code, Title, LEN(Notes), DATALENGTH(Payload)
+         FROM [app].[Catalog]
+         ORDER BY Id;",
+    )
+    .expect("query CleanBakRoundtrip in tsql-lite");
+    assert_eq!(rt_rows.len(), 3);
+    assert_eq!(rt_rows[0][2], DiffValue::Str("Widget café 🚀".to_string()));
+    assert_eq!(rt_rows[0][3], DiffValue::Int(10500));
+    assert_eq!(rt_rows[0][4], DiffValue::Int(9000));
+    assert_eq!(rt_rows[2][0], DiffValue::Int(3));
+    assert_eq!(rt_rows[2][1], DiffValue::Str("SKU-SS".to_string()));
+    assert_eq!(rt_rows[2][2], DiffValue::Str("Added by SQL Server 2022".to_string()));
+    assert_eq!(rt_rows[2][3], DiffValue::Int(12000));
+
+    let rt_extra = run_tsql_lite_batch(
+        &engine,
+        "USE [CleanBakRoundtrip]; SELECT K, V FROM dbo.PostRestoreTable;",
+    )
+    .expect("query PostRestoreTable in tsql-lite");
+    assert_eq!(rt_extra.len(), 1);
+    assert_eq!(rt_extra[0][0], DiffValue::Int(99));
+    assert_eq!(rt_extra[0][1], DiffValue::Str("live-ddl-works".to_string()));
+
+    // Cleanup
+    let _ = client
+        .simple_query(&format!(
+            "USE master; ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}];",
+            db = ss_db
+        ))
+        .await;
+    let _ = std::fs::remove_file(&host_from_tl);
+    let _ = std::fs::remove_file(&host_from_ss);
+}

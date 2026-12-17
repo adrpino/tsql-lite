@@ -2,11 +2,31 @@ pub(crate) mod assignment;
 pub(crate) mod bacpac;
 pub(crate) mod backup;
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+pub(crate) mod bak_writer;
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 pub(crate) mod mdf;
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+pub(crate) mod mdf_alloc;
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+pub(crate) mod mdf_bootstrap;
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+pub(crate) mod mdf_bootstrap_data;
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+pub(crate) mod mdf_btree;
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+pub(crate) mod mdf_catalog;
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+pub(crate) mod mdf_checksum;
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+pub(crate) mod mdf_encoder;
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+pub(crate) mod mdf_log;
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 pub(crate) mod mtf;
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 pub(crate) mod mtf_compress;
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+pub(crate) mod mtf_writer;
 pub(crate) mod tsql_export;
 pub(crate) mod control_flow;
 pub(crate) mod cursor;

@@ -135,6 +135,7 @@ fn eval_string_expr(
 }
 
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+#[allow(dead_code)]
 fn write_backup_file(
     path: &str,
     mut header: BackupFileHeader,
@@ -428,6 +429,7 @@ fn headeronly_result(parsed: ParsedBackup) -> QueryResult {
                 if let Some(flags) = set.flags {
                     r[29] = Value::Int(flags);
                 }
+                r[38] = Value::Bit(true); // HasBackupChecksums (MDF 32-bit page checksums + MTF header checksums)
                 r[49] = Value::NVarChar(type_desc.to_string());
                 r[51] = Value::BigInt(set.backup_size);
                 out.push(r);
@@ -763,50 +765,62 @@ impl<'a> ScriptExecutor<'a> {
                 return Ok(None);
             }
 
-            let (first_lsn, last_lsn, checkpoint_lsn, database_backup_lsn) =
+            let (_first_lsn, _last_lsn, checkpoint_lsn, database_backup_lsn) =
                 self.catalog
                     .record_database_backup(&db_name, stmt.differential, stmt.copy_only)?;
 
             let files = self.catalog.get_database_files(&db_name);
-            let finish_dt = self.clock.now_datetime_literal();
-            let header = BackupFileHeader {
+            let ckpt_sql_lsn = catalog_lsn_to_sql_lsn(checkpoint_lsn);
+            let db_backup_sql_lsn = catalog_lsn_to_sql_lsn(database_backup_lsn);
+            let data_file = files.iter().find(|f| f.file_type.eq_ignore_ascii_case("D"));
+            let log_file = files.iter().find(|f| f.file_type.eq_ignore_ascii_case("L"));
+            let bak_opts = super::bak_writer::BakExportOptions {
                 backup_name,
                 backup_description,
-                backup_type: if stmt.differential { 5 } else { 1 },
-                compressed: stmt.compression,
-                has_backup_checksums: stmt.checksum,
-                is_copy_only: stmt.copy_only,
-                database_name: db_name,
-                server_name: "localhost".to_string(),
-                machine_name: "localhost".to_string(),
+                is_differential: stmt.differential,
+                vlf_seq: ckpt_sql_lsn.vlf,
+                base_blk: ckpt_sql_lsn.blk,
+                database_backup_lsn: db_backup_sql_lsn,
                 user_name: ctx
                     .metadata
                     .user
                     .clone()
                     .unwrap_or_else(|| "sa".to_string()),
-                collation: "SQL_Latin1_General_CP1_CI_AS".to_string(),
-                recovery_model: opts.recovery_model,
-                compatibility_level: opts.compatibility_level,
-                backup_start_date: start_dt,
-                backup_finish_date: finish_dt,
-                first_lsn,
-                last_lsn,
-                checkpoint_lsn,
-                database_backup_lsn,
-                backup_size: 0,
-                compressed_backup_size: 0,
-                backup_set_guid: uuid::Uuid::new_v4().to_string(),
-                family_guid: uuid::Uuid::new_v4().to_string(),
-                binding_id: uuid::Uuid::new_v4().to_string(),
-                recovery_fork_id: uuid::Uuid::new_v4().to_string(),
-                files,
+                server_name: "TSQLLITE".to_string(),
+                logical_data_name: data_file.map(|f| f.logical_name.clone()),
+                physical_data_name: data_file.map(|f| f.physical_name.clone()),
+                logical_log_name: log_file.map(|f| f.logical_name.clone()),
+                physical_log_name: log_file.map(|f| f.physical_name.clone()),
             };
-
-            let payload = BackupPayload {
-                catalog: snapshot,
-                table_rows,
-            };
-            write_backup_file(&disk_path, header, &payload)?;
+            let bak_bytes = super::bak_writer::export_database_to_sqlserver_bak_with_options(
+                &snapshot,
+                &table_rows,
+                start_dt,
+                &bak_opts,
+            )
+            .map_err(|e| {
+                msg_3013(
+                    "BACKUP DATABASE",
+                    &format!(
+                        "Failed to build SQL Server MTF backup '{}': {}.",
+                        disk_path, e
+                    ),
+                )
+            })?;
+            if let Some(parent) = std::path::Path::new(&disk_path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            std::fs::write(&disk_path, &bak_bytes).map_err(|e| {
+                msg_3013(
+                    "BACKUP DATABASE",
+                    &format!(
+                        "Cannot open backup device '{}'. Operating system error: {}.",
+                        disk_path, e
+                    ),
+                )
+            })?;
             ctx.set_last_rowcount(0);
             Ok(None)
         }
@@ -1405,5 +1419,95 @@ impl<'a> ScriptExecutor<'a> {
         };
         ctx.set_last_rowcount(1);
         Ok(Some(res))
+    }
+}
+
+/// Maximum number of 32-sector backup slots that fit inside VLF 0 (`0x001F_0000` bytes = 3968
+/// sectors) starting at block 288 without `active_end_offset` overflowing VLF 0 (`0x1F_2000`).
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+const BACKUP_SLOTS_PER_VLF: u64 = 114;
+
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+fn catalog_lsn_seq(lsn: u64) -> u64 {
+    lsn.saturating_sub(37_000_000_000_000_000) / 2
+}
+
+/// Pure mapping from internal catalog backup LSN counter to a deterministic SQL Server
+/// 32-bit log block number (`base_blk`) within a VLF (`288..=3904`).
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+fn catalog_lsn_to_sql_blk(lsn: u64) -> u32 {
+    let slot_in_vlf = (catalog_lsn_seq(lsn) % BACKUP_SLOTS_PER_VLF) as u32;
+    288u32 + slot_in_vlf * 32
+}
+
+/// Pure mapping from internal catalog backup LSN counter to a monotonic SQL Server 10-byte
+/// `SqlLsn`, advancing `vlf` whenever `base_blk` wraps within VLF 0's sector budget.
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+fn catalog_lsn_to_sql_lsn(lsn: u64) -> super::mtf_writer::SqlLsn {
+    if lsn == 0 {
+        super::mtf_writer::SqlLsn::ZERO
+    } else {
+        let vlf_offset = (catalog_lsn_seq(lsn) / BACKUP_SLOTS_PER_VLF) as u32;
+        super::mtf_writer::SqlLsn {
+            vlf: 42u32.saturating_add(vlf_offset),
+            blk: catalog_lsn_to_sql_blk(lsn),
+            slot: 1,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "checkpoint", not(target_arch = "wasm32")))]
+mod lsn_mapping_tests {
+    use super::{catalog_lsn_to_sql_blk, catalog_lsn_to_sql_lsn};
+    use crate::executor::script::procedural::mtf_writer::SqlLsn;
+
+    #[test]
+    fn catalog_lsn_mapping_is_monotonic_and_preserves_zero_and_diff_base() {
+        assert_eq!(catalog_lsn_to_sql_lsn(0), SqlLsn::ZERO);
+
+        let full1_ckpt = 37_000_000_000_000_001u64;
+        let full2_ckpt = 37_000_000_000_000_003u64;
+        let diff2_ckpt = 37_000_000_000_000_005u64;
+
+        let b1 = catalog_lsn_to_sql_blk(full1_ckpt);
+        let b2 = catalog_lsn_to_sql_blk(full2_ckpt);
+        let b3 = catalog_lsn_to_sql_blk(diff2_ckpt);
+        assert_eq!(b1, 288);
+        assert_eq!(b2, 320);
+        assert_eq!(b3, 352);
+        assert!(b1 < b2 && b2 < b3);
+
+        // DIFF base LSN mapped from full2_ckpt matches full2's CheckpointLSN
+        assert_eq!(
+            catalog_lsn_to_sql_lsn(full2_ckpt),
+            SqlLsn {
+                vlf: 42,
+                blk: b2,
+                slot: 1
+            }
+        );
+    }
+
+    #[test]
+    fn repro_catalog_lsn_to_sql_blk_overflows_vlf0_after_114_backups() {
+        use crate::executor::script::procedural::mdf_log::build_clean_checkpoint_log;
+        use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+
+        let ts = NaiveDateTime::new(
+            NaiveDate::from_ymd_opt(2026, 4, 16).unwrap(),
+            NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+        );
+        // 120th backup in a session
+        let ckpt_lsn_120 = 37_000_000_000_000_001u64 + 120 * 2;
+        let base_blk = catalog_lsn_to_sql_blk(ckpt_lsn_120);
+        let vlf0_offset = 0x2000u64;
+        let vlf0_size = 0x001F_0000u64;
+        let pure_log = build_clean_checkpoint_log(42, base_blk, vlf0_offset, ts);
+        assert!(
+            pure_log.active_end_offset <= vlf0_offset + vlf0_size,
+            "active_end_offset (0x{:X}) overflows VLF 0 end (0x{:X}) at backup #120 (base_blk={base_blk})",
+            pure_log.active_end_offset,
+            vlf0_offset + vlf0_size
+        );
     }
 }

@@ -62,7 +62,7 @@ impl MdfFileImage {
         }
         Ok(Self {
             pages,
-            next_extent_hint: 4,
+            next_extent_hint: 2,
             max_file_pages,
         })
     }
@@ -130,6 +130,16 @@ impl MdfFileImage {
         if (flags & MDF_FLAG_CHECKSUM) != 0 {
             apply_mdf_page_checksum(&mut self.pages[1]);
         }
+    }
+
+    /// Allocate a specific 8-page uniform extent (e.g. extent 4 = page 32 for `sys.sysfiles1`).
+    pub fn alloc_specific_uniform_extent(&mut self, ext: usize) -> Result<u32, String> {
+        if !self.gam_bit(ext) {
+            return Err(format!("Uniform extent {ext} is already allocated in GAM"));
+        }
+        self.ensure_page_capacity(ext * 8 + 7)?;
+        self.set_gam_allocated(ext);
+        Ok(ext as u32)
     }
 
     /// Allocate a fresh 8-page uniform extent (`extent_id`, first `page_id = extent_id * 8`)
@@ -283,5 +293,28 @@ mod tests {
             .expect("write iam");
         assert!(verify_mdf_page_checksum(&img.pages[iam_pid as usize]));
         assert_ne!(img.pages[iam_pid as usize][EXTENT_BITMAP_OFFSET] & (1 << 2), 0);
+    }
+
+    #[test]
+    fn alloc_specific_uniform_extent_reserves_extent_and_skips_in_sequential_alloc() {
+        let mut img = make_minimal_image();
+        assert_eq!(img.alloc_specific_uniform_extent(4).unwrap(), 4);
+        assert!(!img.gam_bit(4), "extent 4 should be marked allocated in GAM");
+        // Re-allocating the same extent must fail
+        assert!(img.alloc_specific_uniform_extent(4).is_err());
+
+        // Sequential allocator must allocate 2, 3, then skip 4 and allocate 5
+        assert_eq!(img.alloc_uniform_extent().unwrap(), 2);
+        assert_eq!(img.alloc_uniform_extent().unwrap(), 3);
+        assert_eq!(img.alloc_uniform_extent().unwrap(), 5);
+    }
+
+    #[test]
+    fn pfs_fullness_code_boundaries_match_sql_server_thresholds() {
+        assert_eq!(pfs_fullness_code(0), 0);
+        assert_eq!(pfs_fullness_code(4000), 1); // 1-50%
+        assert_eq!(pfs_fullness_code(5000), 2); // 51-80%
+        assert_eq!(pfs_fullness_code(7000), 3); // 81-95%
+        assert_eq!(pfs_fullness_code(8000), 4); // 96-100%
     }
 }

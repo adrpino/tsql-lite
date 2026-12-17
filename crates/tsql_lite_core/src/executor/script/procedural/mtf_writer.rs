@@ -172,6 +172,9 @@ pub struct MtfBackupSpec {
     pub database_name: String,
     pub server_name: String,
     pub user_name: String,
+    pub backup_name: Option<String>,
+    pub backup_description: Option<String>,
+    pub is_differential: bool,
     pub media_family_id: u32,
     pub media_set_guid: Uuid,
     pub backup_set_guid: Uuid,
@@ -208,7 +211,12 @@ pub fn build_mqci(spec: &MtfBackupSpec, backup_size_bytes: u64) -> Vec<u8> {
     let mut scin = vec![0u8; scin_len];
     scin[0..4].copy_from_slice(b"SCIN");
     scin[4..8].copy_from_slice(&(scin_len as u32).to_le_bytes());
-    scin[8..12].copy_from_slice(&0x0000_0200u32.to_le_bytes()); // Full database backup
+    let scin_flags: u32 = if spec.is_differential {
+        0x0000_0A00 // Database Differential (0x0800 | 0x0200)
+    } else {
+        0x0000_0200 // Full database backup
+    };
+    scin[8..12].copy_from_slice(&scin_flags.to_le_bytes());
     scin[12..16].copy_from_slice(&1u32.to_le_bytes());
     scin[16..20].copy_from_slice(&1u32.to_le_bytes());
     scin[24..28].copy_from_slice(&0x1000_10E5u32.to_le_bytes()); // SQL Server 16.0.4325
@@ -367,8 +375,16 @@ pub fn build_mtf_backup(spec: &MtfBackupSpec) -> Vec<u8> {
     // 3. SSET
     let sset_off = out.len();
     let user_u16 = encode_utf16le(&spec.user_name);
-    let user_off = 0x7Au16;
-    let sset_len = align_up(user_off as usize + user_u16.len() + 2, 4);
+    let bname_u16 = spec.backup_name.as_deref().map(encode_utf16le).unwrap_or_default();
+    let bdesc_u16 = spec
+        .backup_description
+        .as_deref()
+        .map(encode_utf16le)
+        .unwrap_or_default();
+    let user_off = 0x7Ausize;
+    let bname_off = user_off + user_u16.len();
+    let bdesc_off = bname_off + bname_u16.len();
+    let sset_len = align_up(bdesc_off + bdesc_u16.len() + 2, 4);
     let mut sset = vec![0u8; sset_len];
     sset[0..4].copy_from_slice(b"SSET");
     sset[8..10].copy_from_slice(&(sset_len as u16).to_le_bytes());
@@ -380,15 +396,29 @@ pub fn build_mtf_backup(spec: &MtfBackupSpec) -> Vec<u8> {
     sset[0x34..0x38].copy_from_slice(&4u32.to_le_bytes()); // SSET attrs
     sset[0x3C..0x3E].copy_from_slice(&0x1200u16.to_le_bytes()); // vendor id
     sset[0x3E..0x40].copy_from_slice(&1u16.to_le_bytes()); // data set number
+    if !bname_u16.is_empty() {
+        sset[0x40..0x42].copy_from_slice(&(bname_u16.len() as u16).to_le_bytes());
+        sset[0x42..0x44].copy_from_slice(&(bname_off as u16).to_le_bytes());
+    }
+    if !bdesc_u16.is_empty() {
+        sset[0x44..0x46].copy_from_slice(&(bdesc_u16.len() as u16).to_le_bytes());
+        sset[0x46..0x48].copy_from_slice(&(bdesc_off as u16).to_le_bytes());
+    }
     sset[0x4C..0x4E].copy_from_slice(&(user_u16.len() as u16).to_le_bytes());
-    sset[0x4E..0x50].copy_from_slice(&user_off.to_le_bytes());
+    sset[0x4E..0x50].copy_from_slice(&(user_off as u16).to_le_bytes());
     sset[0x50..0x58].copy_from_slice(&(sset_off as u64).to_le_bytes());
     sset[0x58..0x5D].copy_from_slice(&write_dt);
     sset[0x5D] = 16; // SQL Server 2022 major
     sset[0x5E] = 0;
     sset[0x60..0x64].copy_from_slice(&0x0000_0200u32.to_le_bytes());
     sset[0x64..0x74].copy_from_slice(&spec.backup_set_guid.to_bytes_le());
-    sset[user_off as usize..user_off as usize + user_u16.len()].copy_from_slice(&user_u16);
+    sset[user_off..user_off + user_u16.len()].copy_from_slice(&user_u16);
+    if !bname_u16.is_empty() {
+        sset[bname_off..bname_off + bname_u16.len()].copy_from_slice(&bname_u16);
+    }
+    if !bdesc_u16.is_empty() {
+        sset[bdesc_off..bdesc_off + bdesc_u16.len()].copy_from_slice(&bdesc_u16);
+    }
     finalize_dblk(&mut sset);
     out.extend_from_slice(&sset);
     let target = align_up(out.len() + 22, MTF_FLB);
@@ -667,6 +697,9 @@ mod tests {
             database_name: "SynthDb".to_string(),
             server_name: "TSQL_LITE".to_string(),
             user_name: "sa".to_string(),
+            backup_name: Some("Synth-Full".to_string()),
+            backup_description: None,
+            is_differential: false,
             media_family_id: 0x1234_5678,
             media_set_guid: Uuid::new_v4(),
             backup_set_guid: Uuid::new_v4(),
@@ -748,6 +781,65 @@ mod tests {
     }
 
     #[test]
+    fn build_mtf_backup_differential_sets_diff_type_base_lsn_name_and_description() {
+        let dt = NaiveDateTime::new(
+            NaiveDate::from_ymd_opt(2026, 4, 16).unwrap(),
+            NaiveTime::from_hms_opt(18, 30, 0).unwrap(),
+        );
+        let base_lsn = SqlLsn {
+            vlf: 42,
+            blk: 288,
+            slot: 1,
+        };
+        let spec = MtfBackupSpec {
+            database_name: "DiffDb".to_string(),
+            server_name: "TSQLLITE".to_string(),
+            user_name: "sa".to_string(),
+            backup_name: Some("DiffDb-Nightly".to_string()),
+            backup_description: Some("Differential snapshot".to_string()),
+            is_differential: true,
+            media_family_id: 0xABCD_1234,
+            media_set_guid: Uuid::new_v4(),
+            backup_set_guid: Uuid::new_v4(),
+            binding_id: Uuid::new_v4(),
+            recovery_fork_id: Uuid::new_v4(),
+            creation_date: dt,
+            backup_start_date: dt,
+            backup_finish_date: dt,
+            first_lsn: SqlLsn { vlf: 42, blk: 320, slot: 1 },
+            last_lsn: SqlLsn { vlf: 42, blk: 344, slot: 1 },
+            checkpoint_lsn: SqlLsn { vlf: 42, blk: 320, slot: 1 },
+            database_backup_lsn: base_lsn,
+            files: vec![MtfFileEntry {
+                file_id: 1,
+                is_log: false,
+                filegroup_id: 1,
+                logical_name: "DiffDb".to_string(),
+                physical_name: "/var/opt/mssql/data/DiffDb.mdf".to_string(),
+                size_bytes: 8 * 1024 * 1024,
+                max_size_bytes: 0x0000_1FFF_FFFF_E000,
+                file_guid: Uuid::new_v4(),
+                backed_up_bytes: MDF_PAGE_SIZE as u64,
+            }],
+            mdf_pages_bytes: vec![0u8; MDF_PAGE_SIZE],
+            vlfs: vec![],
+            raw_mqci_override: None,
+            raw_mstl_override: None,
+        };
+
+        let bak = build_mtf_backup(&spec);
+        let parsed = parse_mtf_backup(&bak);
+        assert!(parsed.valid, "parse error: {:?}", parsed.error_detail);
+        let set = &parsed.sets[0];
+        assert_eq!(set.backup_type, 5, "differential backup must report BackupType = 5");
+        assert_eq!(set.database_name, "DiffDb");
+        assert_eq!(set.backup_name.as_deref(), Some("DiffDb-Nightly"));
+        assert_eq!(set.backup_description.as_deref(), Some("Differential snapshot"));
+        assert_eq!(set.database_backup_lsn, Some(42_000_000_028_800_001));
+        assert_eq!(set.checkpoint_lsn, Some(42_000_000_032_000_001));
+    }
+
+    #[test]
     #[ignore = "Milestone 1 live SQL Server verification helper (set BAK_SPIKE_DIR)"]
     fn m1_generate_clean_rust_bak_from_ref_a() {
         use crate::executor::script::procedural::mdf_checksum::verify_mdf_page_checksum;
@@ -813,6 +905,9 @@ mod tests {
             database_name: "M1PureRust".to_string(),
             server_name: "TSQLLITE".to_string(),
             user_name: "sa".to_string(),
+            backup_name: None,
+            backup_description: None,
+            is_differential: false,
             media_family_id: 0xCAFE_BABE,
             media_set_guid: Uuid::new_v4(),
             backup_set_guid: Uuid::new_v4(),

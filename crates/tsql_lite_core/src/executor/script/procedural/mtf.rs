@@ -43,6 +43,7 @@ pub struct MtfBackupSet {
 pub struct MtfSqlMetadata {
     pub backup_type: u8,
     pub flags: i32,
+    pub database_name: Option<String>,
     pub database_version: Option<i32>,
     pub first_lsn: Option<i128>,
     pub last_lsn: Option<i128>,
@@ -112,6 +113,13 @@ pub fn parse_mqci_metadata(data: &[u8]) -> Option<MtfSqlMetadata> {
                 meta.checkpoint_lsn = rec.get(52..62).and_then(decode_sql_lsn);
                 meta.database_backup_lsn = rec.get(62..72).and_then(decode_sql_lsn);
                 meta.database_version = read_u16(rec, 94).map(|v| v as i32);
+                meta.database_name = read_u16(rec, 0x68)
+                    .zip(read_u16(rec, 0x6A))
+                    .and_then(|(len, so)| {
+                        rec.get(so as usize..(so as usize).saturating_add(len as usize))
+                    })
+                    .map(read_utf16le_slice)
+                    .filter(|s| !s.is_empty());
             }
             b"SFGI" => {
                 // Filegroup ID at offset 12, UTF-16LE name descriptor (len: u16, off: u16) at offset 16.
@@ -536,6 +544,17 @@ pub fn parse_mtf_backup(bytes: &[u8]) -> MtfParseResult {
                     result.sets.push(set);
                 }
             }
+            b"SFMB" => {
+                if offset_to_first_event >= 52 && pos + offset_to_first_event > bytes.len() {
+                    any_error = Some(format!(
+                        "Truncated MTF SFMB block at offset {} (need {}, have {}).",
+                        pos,
+                        pos + offset_to_first_event,
+                        bytes.len()
+                    ));
+                    break;
+                }
+            }
             b"EOTM" => {
                 break;
             }
@@ -615,6 +634,9 @@ pub fn parse_mtf_backup(bytes: &[u8]) -> MtfParseResult {
                         if let Some(meta) = parse_mqci_metadata(&bytes[data_start..data_end]) {
                             set.backup_type = meta.backup_type;
                             set.flags = Some(meta.flags);
+                            if let Some(dbn) = meta.database_name {
+                                set.database_name = dbn;
+                            }
                             if meta.database_version.is_some() {
                                 set.database_version = meta.database_version;
                             }
@@ -720,6 +742,18 @@ pub fn parse_mtf_backup(bytes: &[u8]) -> MtfParseResult {
                 size_bytes: 8 * 1024 * 1024,
                 max_size_bytes: -1,
             });
+        }
+    }
+
+    #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+    if any_error.is_none() {
+        for set in &result.sets {
+            if !set.mqda_streams.is_empty() {
+                if let Err(err) = super::mdf::verify_mdf_page_checksums(&set.mqda_streams) {
+                    any_error = Some(err);
+                    break;
+                }
+            }
         }
     }
 

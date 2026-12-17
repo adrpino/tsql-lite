@@ -2,7 +2,7 @@
 
 ## Objective
 
-Enable `tsql-lite` to write genuine Microsoft SQL Server MTF 1.0 `.bak` files from `BACKUP DATABASE [db] TO DISK = N'out.bak'` (and `Engine::export_database_to_bak`) that **real Microsoft SQL Server 2022** accepts directly with zero external tools (`sqlcmd` / `sqlpackage`):
+Enable `tsql-lite` to write genuine Microsoft SQL Server 2022 MTF 1.0 `.bak` files from `BACKUP DATABASE [db] TO DISK = N'out.bak'` and `Engine::export_database_to_bak(&self, db_name: &str)` that **real Microsoft SQL Server 2022** accepts directly with zero external tools (`sqlcmd` / `sqlpackage`) and zero binary templates:
 
 ```sql
 RESTORE VERIFYONLY FROM DISK = N'/var/opt/mssql/backup/out.bak';
@@ -12,161 +12,126 @@ RESTORE DATABASE [Restored] FROM DISK = N'/var/opt/mssql/backup/out.bak'
     WITH MOVE N'db' TO N'/var/opt/mssql/data/Restored.mdf',
          MOVE N'db_log' TO N'/var/opt/mssql/data/Restored_log.ldf',
          REPLACE;
-DBCC CHECKDB ([Restored]) WITH NO_INFOMSGS;
+DBCC CHECKDB ([Restored]) WITH ALL_ERRORMSGS, NO_INFOMSGS;
+DBCC CHECKCATALOG ([Restored]);
 ```
 
 Constraints:
-- Pure Rust, zero external runtime dependencies.
-- MIT-clean: no embedded Microsoft-generated `.bak` / `.mdf` binary blobs in the repository.
-- Full round-trip parity: `tsql-lite -> .bak -> SQL Server 2022 -> .bak -> tsql-lite` passes row-for-row comparison and `DBCC CHECKDB`.
+- 100% pure Rust, zero external runtime tools.
+- Zero embedded Microsoft `.bak`/`.mdf` binary blobs — every 8KB MDF page, B-tree, IAM, LDF log block, and MTF stream is synthesized from declarative Rust structs.
+- Full bidirectional parity: `tsql-lite -> .bak -> SQL Server 2022 -> .bak (WITH COMPRESSION) -> tsql-lite`.
 
 ---
 
-## Pre-Step: Close Out PR #31
+## Current Branch & Progress Status
 
-1. Commit and push the existing review fixes on `feat/sqlserver-bacpac-export` (8 modified files; `tsql-lite-core`, `tsql-lite-wasm`, `clippy -D warnings`, and `wasm32-unknown-unknown` checks are all green).
-2. Merge PR #31 so the `.bak` reader (Phase 1) and `.sql` / `.bacpac` exporter (Phase 2) establish a clean baseline on `main`.
-3. Create branch `feat/sqlserver-bak-writer` from `main` for this plan.
-
----
-
-## Architecture Overview
-
-New clean-room writer modules under `crates/tsql_lite_core/src/executor/script/procedural/` (mirroring the existing `mtf.rs`, `mtf_compress.rs`, and `mdf.rs` readers):
-
-| Module | Responsibility |
-|---|---|
-| `mtf_writer.rs` | MTF 1.0 container serializer (`TAPE`, `SSET`, `MQCI` [`SCIN`/`SFGI`/`SFIN`], `VOLB`, `SPAD`, `MQDA`, `ESET`, `EOTM`) with 16-bit XOR header/stream checksums and FLB alignment. |
-| `mdf_checksum.rs` | SQL Server 8KB page header serializer and 32-bit `m_tornBits` page checksum (`CHECKSUM` algorithm: 16 x 512-byte sector rotated XOR). |
-| `mdf_alloc.rs` | 8KB page/extent allocator managing FileHeader (page 0), PFS (page 1), GAM (page 2), SGAM (page 3), DCM (page 6), BCM (page 7), Boot (page 9), and per-allocation-unit IAM pages (type 10). |
-| `mdf_encoder.rs` | Inverse of `mdf.rs`: encodes `PRIMARY_RECORD` (fixed columns, packed `BIT` bytes, NULL bitmap, variable-length offset array, `ROW_OVERFLOW` & `BLOB_INLINE_ROOT` pointers), `TEXT_MIX`/`TEXT_TREE` LOB pages, and B-tree leaf/internal pages. |
-| `mdf_catalog.rs` | Generates consistent SQL Server 2022 (`DatabaseVersion = 957`) system base tables (`sysbinobjs`, `sysschobjs`, `syscolpars`, `sysrscols`, `sysrowsets`, `sysallocunits`, `sysidxstats`, `sysiscols`, `sysobjvalues`, `syssingleobjrefs`, etc.) and minimal valid LDF log stream (`MQDA` log blocks + checkpoint/LSN continuity). |
-| `bak_writer.rs` | Top-level orchestrator converting a `DatabaseCatalogSnapshot` + `HashMap<u32, Vec<StoredRow>>` into a complete `.bak` byte stream, wired into `backup.rs` and `persistence/mod.rs`. |
+- **PR #31:** Merged to `main` (`c9a919d`).
+- **Active Branch:** `feat/sqlserver-bak-writer` (based on `origin/main` `c9a919d`, with commit `77fdf2e` for M1–M2b).
+- **Milestones 0, 1, 2, 2b, 3a, 3b, 3c:** **COMPLETE and verified live on Microsoft SQL Server 2022 (`DBCC CHECKDB` = 0 errors, `DBCC CHECKCATALOG` = 0 errors)!**
+- **Remaining:** **Milestone 4** (finish wiring `bak_writer.rs` into `backup.rs`, `engine.rs`, `persistence/mod.rs`, add live round-trip test in `sqlserver_differential.rs`, run full workspace test + clippy + wasm32 checks, clean up temporary test container, commit/push, and open PR).
 
 ---
 
-## Staged Milestones
+## Implemented Modules (`crates/tsql_lite_core/src/executor/script/procedural/`)
 
-Every milestone ends with an automated verification test against the live SQL Server 2022 container (`scripts/test-compat.sh`).
+All writer modules are gated `#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]` in `mod.rs`:
 
-### Milestone 0 — Live SQL Server `.bak` Anatomy Inspector (Spike)
-
-**Goal:** Capture exact byte-level invariants from real SQL Server 2022 backups before writing any serializer code.
-
-1. Generate 4 minimal reference backups on the local SQL Server 2022 container (`RECOVERY SIMPLE`, `WITH FORMAT, INIT, NO_COMPRESSION`):
-   - **Ref A:** Empty freshly created database (`CREATE DATABASE EmptyRef`).
-   - **Ref B:** Database with one minimal heap table and one row (`CREATE TABLE dbo.T (Id INT NOT NULL); INSERT INTO dbo.T VALUES (1);`).
-   - **Ref C:** Database with clustered PK, `IDENTITY`, nullable columns, `NVARCHAR`, `DECIMAL`, `BIT`s, `DATETIME2`, and a `>10KB NVARCHAR(MAX)` LOB column.
-   - **Ref D:** Database with custom schema, view, and stored procedure.
-2. Add a temporary/test-only anatomy dumper (reusing `mtf.rs` and `mdf.rs`) to record:
-   - Exact MTF DBLK + stream sequence, `MQCI` (`SCIN`/`SFGI`/`SFIN`) offsets and flags, `MSCI`/metadata streams, and `MQDA` ordering (MDF pages vs LDF blocks).
-   - Boot page (page 9) and FileHeader (page 0) fields checked by `RESTORE DATABASE` (`dbi_version = 957`, `dbi_checkptLSN`, `dbi_dbbackupLSN`, `BindingID`, `RecoveryForkID`, `MinLSN`).
-   - Byte-level diff between Ref A and Ref B: exact set of system base tables and index pages modified by `CREATE TABLE` + `INSERT`.
-   - Exact structure of the minimal LDF log stream included in a `SIMPLE`-recovery full backup (active VLF header, `LOP_BEGIN_CKPT`/`LOP_END_CKPT`, backup LSN range).
-
-**Exit gate:** Documented exact schema/offset map for MTF, Boot/FileHeader, LDF checkpoint log, and every system base table required for `DBCC CHECKDB` to pass.
-
----
-
-### Milestone 1 — Clean-Room MTF 1.0 + Page Checksum Writer
-
-**Goal:** Prove `mtf_writer.rs` and `mdf_checksum.rs` produce containers indistinguishable from SQL Server's own backup writer.
-
-1. Implement `mdf_checksum.rs`:
-   - Implement SQL Server's 32-bit page checksum (XOR across 16 sectors of 512 bytes with per-sector bit rotation; zeroing `m_tornBits` at offset `0x3C..0x40` during calculation).
-   - Unit test: verify computed checksum equals stored `m_tornBits` on 100% of pages in Ref A–D.
-2. Implement `mtf_writer.rs`:
-   - Serialize `TAPE`, `SSET`, `MQCI` (`SCIN`/`SFGI`/`SFIN`), `VOLB`, `SPAD`, `MQDA` streams, `ESET`, `EOTM`.
-   - Compute 16-bit XOR checksums for all DBLKs and stream headers and honor FLB alignment.
-   - Unit test: round-trip parse our generated MTF through `mtf::parse_mtf_backup`.
-3. Live SQL Server verification:
-   - Extract raw MDF pages + LDF stream from Ref A, re-wrap them from scratch with `mtf_writer.rs` (new database name, new GUIDs, recomputed page checksums), and run `RESTORE VERIFYONLY`, `RESTORE HEADERONLY`, `RESTORE FILELISTONLY`, `RESTORE DATABASE`, and `DBCC CHECKDB`.
-
-**Exit gate:** Re-wrapped Ref A restores cleanly on live SQL Server 2022 with 0 `DBCC CHECKDB` errors.
-
----
-
-### Milestone 2 — User Table & Row Injection (MDF Encoder + Allocator + System Catalog Mutation)
-
-**Goal:** Inject arbitrary `tsql-lite` tables and rows into a valid MDF page set and pass full SQL Server restore + `DBCC CHECKDB`.
-
-1. **`mdf_alloc.rs` (Page & Extent Allocator):**
-   - Allocate pages from free extents in the primary data file (`file_id = 1`).
-   - Maintain `GAM` (page 2), `SGAM` (page 3), `PFS` (page 1: allocated, IAM, mixed-extent, free-space bits), `DCM`/`BCM` (pages 6/7), and per-allocation-unit `IAM` pages (type 10, `IN_ROW_DATA`, `LOB_DATA`, `ROW_OVERFLOW_DATA`).
-2. **`mdf_encoder.rs` (Record, Page, and LOB Encoder):**
-   - Heap data pages (`page_type = 1`, `level = 0`, `index_id = 0`) and clustered B-tree leaf/internal pages (`index_id = 1`, `page_type = 1`/`2`).
-   - All scalar fixed types (`TINYINT`, `SMALLINT`, `INT`, `BIGINT`, packed `BIT` bytes, `REAL`, `FLOAT`, `DECIMAL`/`NUMERIC`, `MONEY`, `SMALLMONEY`, `DATE`, `TIME`, `SMALLDATETIME`, `DATETIME`, `DATETIME2`, `DATETIMEOFFSET`, `UNIQUEIDENTIFIER`, `CHAR`, `NCHAR`, `BINARY`).
-   - Variable-length columns (`VARCHAR`, `NVARCHAR`, `VARBINARY`): inline when row fits in 8060 bytes; automatic `ROW_OVERFLOW` (`0x02`) and `BLOB_INLINE_ROOT` (`0x04`) + `TEXT_MIX` (`page_type = 3`) / `TEXT_TREE` (`page_type = 4`) splitting for `MAX` LOBs.
-   - Maintain slot array (reverse order from page end), `m_slotCnt`, `m_freeData`, `m_freeCnt`, `m_prevPage`/`m_nextPage` doubly-linked leaf chains, and `m_tornBits` checksum.
-   - Unit test: encode -> decode round-trip through `mdf.rs` for all 37 column types + LOBs + multi-page tables.
-3. **Catalog Insertion (against Ref A's base system tables first):**
-   - Insert rows in clustered key order (handling B-tree page splits when needed) into:
-     - `sys.sysbinobjs` (custom schemas)
-     - `sys.sysschobjs` (tables `U`, PK constraints `PK`, views `V`, procedures `P`, functions `FN`/`IF`/`TF`)
-     - `sys.syscolpars` (column metadata, `xtype`, length, precision, scale, nullability, identity flag)
-     - `sys.sysrscols` (storage rowset column layout & `leaf_offset`s)
-     - `sys.sysrowsets` (table heap/clustered rowset IDs, `idmajor`, `idminor`, `rcrows`)
-     - `sys.sysallocunits` (`IN_ROW_DATA` / `LOB_DATA` / `ROW_OVERFLOW_DATA`, `pgfirst`, `pgroot`, `pgfirstiam`, `totalpages`, `usedpages`, `datapages`)
-     - `sys.sysidxstats` & `sys.sysiscols` (heap/PK index descriptors and key columns)
-     - `sys.sysobjvalues` (`valclass = 1` view/procedure/function T-SQL definitions)
-     - Any non-clustered indexes on system base tables discovered in Milestone 0 (e.g., `sysschobjs` name lookup index `nc1`/`nc2` so `OBJECT_ID` and `DBCC CHECKDB` stay consistent).
-
-**Exit gate:** Injecting the 37-column torture table + custom schema + rows + LOBs + view + procedure produces a `.bak` that restores on live SQL Server 2022, returns identical query results, and passes `DBCC CHECKDB WITH NO_INFOMSGS`.
-
----
-
-### Milestone 3 — Clean-Room Empty Database & LDF Generator (Zero Templates)
-
-**Goal:** Remove any reliance on a SQL Server-captured empty database so `tsql-lite` generates the entire `.bak` from scratch in pure Rust (MIT-clean).
-
-1. **System Base Table Bootstrap (`mdf_catalog.rs`):**
-   - Generate the fixed bootstrap system tables (`sysrowsets`, `sysallocunits`, `sysrscols`, `sysschobjs`, `syscolpars`, `sysidxstats`, `sysiscols`, `sysobjvalues`, `sysbinobjs`, `sysowners`, `sysdbfiles`, `sysbrickfiles`, `syspru`, `sysprufiles`, and any others identified in Milestone 0) programmatically from clean Rust definitions of SQL Server 2022 (`957`) metadata.
-   - Generate FileHeader (page 0), PFS (page 1), GAM (page 2), SGAM (page 3), DCM (page 6), BCM (page 7), Boot (page 9) with matching GUIDs (`BindingID`, `FamilyGUID`, `RecoveryForkID`), `DatabaseVersion = 957`, and `dbi_checkptLSN`.
-2. **Minimal Valid LDF Log Stream:**
-   - Generate a minimal 1-VLF log stream containing the VLF header, sector-aligned log block header (parity bits + checksum), and the exact `LOP_BEGIN_CKPT` / `LOP_END_CKPT` records required for `RESTORE DATABASE` crash-recovery redo/undo to reach a clean ONLINE state.
-   - Ensure `FirstLSN`, `LastLSN`, `CheckpointLSN`, and `DatabaseBackupLSN` match across `SCIN`, Boot page, FileHeader, and LDF log blocks.
-
-**Exit gate:** 100% clean-room generated `.bak` (zero binary fixtures) for both an empty DB and a populated DB restores on SQL Server 2022 and passes `DBCC CHECKDB WITH NO_INFOMSGS`.
-
----
-
-### Milestone 4 — Engine Integration, Compression & Native Compatibility
-
-**Goal:** Wire the SQL Server `.bak` writer cleanly into `tsql-lite` without breaking existing `tsql-lite` workflows.
-
-1. **Format Selection & Backward Compatibility:**
-   - Decide default behavior of `BACKUP DATABASE [db] TO DISK = N'out.bak'`:
-     - **Option A (Recommended):** Emit SQL Server MTF `.bak` by default for `.bak` paths (since `tsql-lite` already reads MTF `.bak` natively via `mdf.rs`!), keeping `TSQLLITE_BAK` reader support for legacy files.
-     - **Option B:** Gate via format option or extension until MTF writer supports all `tsql-lite` catalog objects (triggers, sequences, FKs, secondary indexes, CHECK/DEFAULT constraints).
-   - Add `Engine::export_database_to_bak(&self, db_name: &str) -> Result<Vec<u8>, DbError>`.
-2. **Optional `WITH COMPRESSION` (`MSSQLBAK` writer):**
-   - Add XPRESS Huffman encoder (or uncompressed `0x20` passthrough chunks inside `MSSQLBAK` container) if `WITH COMPRESSION` is requested.
-3. **Differential `.bak` Support (Optional Follow-up):**
-   - Emit `SCIN` with `0x0800` diff flag, `DatabaseBackupLSN` pointing to last FULL backup's `CheckpointLSN`, and changed pages + updated `DCM`.
-
-**Exit gate:**
-- Full round-trip test in `sqlserver_differential.rs`:
-  `tsql-lite` (`BACKUP DATABASE ... TO DISK = 'x.bak'`) -> live SQL Server 2022 (`RESTORE DATABASE` + `DBCC CHECKDB` + `SELECT`) -> live SQL Server 2022 (`BACKUP DATABASE ... WITH COMPRESSION`) -> `tsql-lite` (`RESTORE DATABASE` + `SELECT`).
-- All existing `backup_restore.rs` tests continue to pass.
-
----
-
-## Key Technical Risks & Mitigations
-
-| Risk | Impact | Mitigation |
+| Module | Status | Responsibility |
 |---|---|---|
-| Undocumented non-clustered indexes on `sys.*` base tables | `DBCC CHECKDB` fails with index/table mismatch (Msg 8951/8955) | Diff Ref A vs Ref B in Milestone 0 to enumerate *every* index page modified by `CREATE TABLE`, and populate all secondary indexes on system tables (or keep tables minimal and verify via `DBCC CHECKDB` after every change). |
-| LDF log block parity bits / recovery LSN validation | `RESTORE DATABASE` fails with Msg 3013 / Msg 3203 / Msg 9004 | Keep recovery model `SIMPLE` with zero open transactions so only a minimal checkpoint log block is required; validate byte-for-byte against Ref A's LDF block in Milestone 0 & 3. |
-| SQL Server version lock-in (`DatabaseVersion = 957`) | `.bak` generated for SQL Server 2022 won't restore on SQL Server 2019 (`904`), though it *will* upgrade forward on SQL Server 2025 | Target SQL Server 2022 (`957`) first (matches CI/local container); isolate version-specific constants in `mdf_catalog.rs`. |
-| Complex user objects (FKs, CHECK/DEFAULT, triggers, secondary indexes, binary XML) | Harder to synthesize in `sys.*` base tables on first pass | Sequence milestones: ship tables + PK + identity + all scalar/LOB types + schemas + views/procs first; add FKs/constraints/indexes iteratively, validating each with `DBCC CHECKDB`. |
-| `tsql-lite` internal backup features (triggers, sequences, synonyms, differential native snapshots) | Switching `.bak` default too early could regress `tsql-lite -> tsql-lite` features | Keep `TSQLLITE_BAK` reader forever; only switch default `.bak` writer once all `backup_restore.rs` scenarios pass through the MTF `.bak` path (or expose an explicit option during Milestone 2–3). |
+| `mdf_checksum.rs` | Done (committed `77fdf2e`) | 96-byte MDF page header serializer + SQL Server 32-bit `m_tornBits` page checksum (16 x 512B sector rotated-XOR, `rot = 15 - s`). Verified 100% against SQL Server 2022. |
+| `mtf_writer.rs` | Done (updated in working tree) | Pure-Rust MTF 1.0 `.bak` serializer (`TAPE` + `RAID`, `SFMB`, `SSET` with `backup_name`/`backup_description`, `VOLB`, `MSCI`/`MSLS` + `MQCI` [`SCIN`/`SFGI`/`SFIN`] supporting FULL & DIFF flags, `MSDA`/`MQDA`, `MSTL`/`MQTL`, `ESET` + `OTCP` + `TSMP`). |
+| `mdf_alloc.rs` | Done (updated in working tree: `next_extent_hint = 2`) | `MdfFileImage` extent/page allocator maintaining `PFS` (1), `GAM` (2), `SGAM` (3), and `IAM` (type 10) pages. |
+| `mdf_encoder.rs` | Done (committed `77fdf2e`) | Inverse of `mdf.rs`: `PRIMARY_RECORD` encoder for all scalar types (`TINYINT`..`BIGINT`, packed `BIT`s, `FLOAT`, `DECIMAL`/`NUMERIC`, `MONEY`/`SMALLMONEY`, `DATE`, `TIME(7)`, `SMALLDATETIME`, `DATETIME`, `DATETIME2(7)`, `DATETIMEOFFSET(7)` UTC+offset, `UNIQUEIDENTIFIER`, `CHAR`/`NCHAR`/`BINARY`/`VARCHAR`/`NVARCHAR`/`VARBINARY`) + `MdfLobWriter` (`TEXT_MIX` type 3 fragments + `BLOB_INLINE_ROOT` `0x04` level-0 & level-1 complex pointers). |
+| `mdf_catalog.rs` | Done (updated in working tree) | Injects custom schemas (`sys.sysclsobjs` `idx=1,2` + `sys.syssingleobjrefs` `idx=1,2`), user heap tables + `LOB_DATA` (`type = 2`) alloc units (`sysschobjs` `idx=1..4`, `syscolpars` `idx=1,2`, `sysidxstats` `idx=1,2`, `sysrowsets` `idx=0`, `sysallocunits` `idx=0,2`, `sysrscols` `idx=0`), and views/procedures (`sysschobjs` + `sysobjvalues` `valclass = 1` + `syscolpars`) with sorted B-tree leaf insertion and page compaction. |
+| `mdf_log.rs` | Done (uncommitted in working tree) | Pure-Rust 3-block (12 KiB inside 64 KiB `MQTL`) clean-checkpoint LDF transaction log (`LOP_BEGIN_CKPT` `0x96`, `LOP_XACT_CKPT` `0x98`, `LOP_END_CKPT` `0x99`) with sector parity bytes and 8-sector rotated-XOR 32-bit checksum (`rot = 7 - s`). |
+| `mdf_btree.rs` | Done (uncommitted in working tree) | Pure-Rust B-tree leaf + level-1 internal root + IAM builder returning `BTreeAllocResult`. |
+| `mdf_bootstrap_data.rs` | Done (uncommitted in working tree) | Declarative Rust catalog definitions (`SysObjDef`, `SysColParDef`, `SysIdxStatDef`, `SysIsColDef`, `SysRsColDef`, `SysRowsetDef`, `SysAllocUnitDef`, `SysOwnerDef`, `SysScalarTypeDef`, `SysClsObjDef`, `SysSingleObjRefDef`, `SysObjValueDef` — zero raw page dumps, zero negative-ID `model` stubs, zero XML/stats/privs blobs). |
+| `mdf_bootstrap.rs` | Done (uncommitted in working tree) | `build_empty_sqlserver_2022_mdf(&BootstrapMdfSpec)` — synthesizes Pages `0` (`FileHeader`), `1` (`PFS`), `2` (`GAM`), `3` (`SGAM`), `6` (`DCM` with `0x07` at offset 194), `7` (`BCM`), `9` (`Boot` with `dbi_firstSysIndexes` and PVS rowset IDs at `0x66C`/`0x674`), dynamic `sysfiles1`/`sysdbfiles`/`sysphfg`/`sysprufiles`, and all system B-trees via 3-pass allocation (`other tables -> sysrowsets -> pre-allocated sysallocunits -> Boot`). |
+| `bak_writer.rs` | Done (needs `BakExportOptions` in M4) | `export_database_to_sqlserver_bak` orchestrating `mdf_log` + `mdf_bootstrap` + `mdf_catalog` + `mtf_writer`. Verified live on SQL Server 2022 (`m3c_zero_seed.bak`: `RESTORE VERIFYONLY` valid, 482 pages restored `ONLINE` in 14ms, custom schema `app.Products` + Unicode/emoji + >10KB off-row `TEXT_MIX` LOB queried, live `INSERT` + `CREATE TABLE` succeeded, `DBCC CHECKDB` = 0 errors, `DBCC CHECKCATALOG` = 0 errors). |
+| `mtf.rs` | Updated in working tree | Added `SCIN` `database_name` extraction (`0x68..0x6C`) and truncated trailing `SFMB` detection (`pos + offset_to_first_event > bytes.len()`). |
 
 ---
 
-## Verification Checklist (Per Milestone)
+## Remaining Work — Milestone 4 (Exact Step-by-Step Plan)
 
-- [ ] **M0:** Reference `.bak` anatomy dumped; page checksums & `CREATE TABLE` catalog diff documented.
-- [ ] **M1:** Re-wrapped MTF `.bak` passes `RESTORE VERIFYONLY`, `HEADERONLY`, `FILELISTONLY`, `RESTORE DATABASE`, and `DBCC CHECKDB` on SQL Server 2022.
-- [ ] **M2:** Injected 37-column table + LOBs + custom schema + view/proc restores on SQL Server 2022 and passes `DBCC CHECKDB`.
-- [ ] **M3:** 100% clean-room generated `.bak` (zero binary templates) restores on SQL Server 2022 and passes `DBCC CHECKDB`.
-- [ ] **M4:** End-to-end `tsql-lite -> .bak -> SQL Server 2022 -> .bak -> tsql-lite` differential test passes alongside full `cargo test` + `clippy` + `wasm32` check.
+### Step 4.1 — Add `BakExportOptions` to `bak_writer.rs`
+1. Add `pub struct BakExportOptions`:
+   - `backup_name: Option<String>`
+   - `backup_description: Option<String>`
+   - `is_differential: bool`
+   - `vlf_seq: u32` (default `42`)
+   - `base_blk: u32` (default `288`, incremented per backup LSN so successive FULL backups have distinct `CheckpointLSN`s)
+   - `database_backup_lsn: SqlLsn` (`SqlLsn::ZERO` for FULL; base FULL's `CheckpointLSN` for DIFFERENTIAL)
+   - `user_name: String` (default `"sa"`)
+   - `logical_data_name: Option<String>`, `physical_data_name: Option<String>`, `logical_log_name: Option<String>`, `physical_log_name: Option<String>`
+2. Implement `export_database_to_sqlserver_bak_with_options(snapshot, table_rows, timestamp, opts)` and keep `export_database_to_sqlserver_bak` calling it with defaults.
+3. Pass `opts.backup_name`, `opts.backup_description`, `opts.is_differential`, `opts.database_backup_lsn` into `MtfBackupSpec`.
+4. Ensure `clean_room_sqlserver_bak_roundtrips_through_tsql_lite_mtf_and_mdf_readers` compiles with the new `MtfBackupSpec` fields (`backup_name`, `backup_description`, `is_differential`).
+
+### Step 4.2 — Expose Public Rust API (`engine.rs` + `persistence/mod.rs`)
+1. In `crates/tsql_lite_core/src/executor/database/persistence/mod.rs`:
+   - Add `#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))] pub fn export_database_to_bak(&self, db_name: &str) -> Result<Vec<u8>, DbError>` (extracts snapshot + scans table rows + calls `bak_writer::export_database_to_sqlserver_bak`).
+2. In `crates/tsql_lite_core/src/executor/database/engine.rs`:
+   - Add `#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))] pub fn export_database_to_bak(&self, db_name: &str) -> Result<Vec<u8>, DbError>` forwarding to `self.db.export_database_to_bak(db_name)`.
+
+### Step 4.3 — Wire `BACKUP DATABASE [db] TO DISK = N'*.bak'` in `backup.rs`
+1. In `backup.rs::execute_backup_database`:
+   - Keep `.sql` -> `tsql_export` and `.bacpac` -> `bacpac` paths unchanged.
+   - For `.bak` paths:
+     - Call `self.catalog.record_database_backup(&db_name, stmt.differential, stmt.copy_only)?` to enforce `Msg 3035` (DIFF without prior FULL) and obtain monotonically increasing `(first_lsn, last_lsn, checkpoint_lsn, database_backup_lsn)` sequence counters.
+     - Map catalog LSN sequence `n` deterministically to valid SQL Server `SqlLsn { vlf: 42, blk: 288 + (n as u32) * 32, slot: 1 }` (and `SqlLsn::ZERO` when `n == 0`) so:
+       - Every FULL backup gets a distinct valid SQL Server `CheckpointLSN`.
+       - `WITH COPY_ONLY` does not advance the differential base LSN.
+       - `WITH DIFFERENTIAL` sets `is_differential = true` and `database_backup_lsn` matching the base FULL's `CheckpointLSN` (`Msg 3136` triggers on mismatch!).
+     - Call `bak_writer::export_database_to_sqlserver_bak_with_options(...)` and write bytes to `disk_path`.
+   - In `backup.rs::headeronly_result` for `ParsedBackup::Mtf`:
+     - Populate `r[38] = Value::Bit(true)` (`HasBackupChecksums`, since every MDF page carries a 32-bit `m_tornBits` checksum and every MTF block/stream carries a 16-bit XOR checksum).
+   - Keep reading legacy `TSQLLITE_BAK` files in `read_and_validate_backup` for backward compatibility.
+2. Verify all 13 existing tests in `crates/tsql_lite_core/tests/backup_restore.rs` pass (check `RESTORE HEADERONLY`, `FILELISTONLY`, `VERIFYONLY WITH CHECKSUM`, `MOVE`, `NORECOVERY -> DIFFERENTIAL -> RECOVERY`, `COPY_ONLY`, `Msg 3035/3013/3117/3136/3154`, and `truncated.bak` -> `*** INCOMPLETE ***`).
+   - Note: In `backup.rs::execute_restore_database` for MTF `btype == 5` (DIFF), verify `lsn_i128_to_u64` compares `opts.restoring_checkpoint_lsn` with `header.database_backup_lsn` cleanly (already works because `42_000_000_028_800_001` fits in `u64`!).
+   - Note: For `test_full_backup_inspect_and_restore_new_database`, verify `RESTORE FILELISTONLY` returns `Type = Char("D")`/`Char("L")` and `LogicalName = "AppSrc"`/`"AppSrc_log"`, and that `sales.Orders` + `sales.BigOrders` view restore cleanly!
+
+### Step 4.4 — End-to-End Live SQL Server 2022 Differential Test (`sqlserver_differential.rs`)
+Add `live_sqlserver_cleanroom_bak_roundtrip` (`#[ignore]`, runs via `./scripts/test-compat.sh`):
+1. In `tsql-lite`: `CREATE DATABASE [CleanBakSrc]`, custom schema `app`, multi-table schema with all scalar types + 10 `BIT`s + `DECIMAL(38,10)` + `DATETIMEOFFSET` + `>10KB` `VARCHAR(MAX)`/`NVARCHAR(MAX)`/`VARBINARY(MAX)` LOBs + view + procedure.
+2. Run `BACKUP DATABASE [CleanBakSrc] TO DISK = N'<shared>/clean_from_tsqllite.bak' WITH FORMAT, INIT;` directly in `tsql-lite`.
+3. On **live SQL Server 2022**:
+   - `RESTORE VERIFYONLY` -> valid
+   - `RESTORE HEADERONLY` -> `DatabaseName = 'CleanBakSrc'`, `DatabaseVersion = 957`
+   - `RESTORE FILELISTONLY` -> `CleanBakSrc` (D), `CleanBakSrc_log` (L)
+   - `RESTORE DATABASE [CleanBakOnSS]` -> `ONLINE`
+   - `DBCC CHECKDB ([CleanBakOnSS]) WITH ALL_ERRORMSGS, NO_INFOMSGS` -> 0 errors
+   - `DBCC CHECKCATALOG ([CleanBakOnSS])` -> 0 errors
+   - `SELECT` all 32+ columns & LOB lengths + `EXEC` proc -> exact match
+   - `INSERT` a live row on SQL Server 2022
+   - `BACKUP DATABASE [CleanBakOnSS] TO DISK = N'<shared>/clean_back_from_ss.bak' WITH FORMAT, INIT, COMPRESSION;`
+4. Back in **`tsql-lite`**:
+   - `RESTORE DATABASE [CleanBakRoundtrip] FROM DISK = N'<shared>/clean_back_from_ss.bak' WITH RECOVERY;`
+   - `SELECT` every row (including the row inserted on SQL Server 2022!) and assert exact equality!
+
+### Step 4.5 — Full Verification, Cleanup & PR
+1. Run:
+   - `cargo test -p tsql-lite-core --lib`
+   - `cargo test -p tsql-lite-core --test backup_restore`
+   - Full core suite (skipping the 4 documented timing/perf flakes in `AGENTS.md`)
+   - `cargo test -p tsql-lite-wasm`
+   - `cargo clippy -p tsql-lite-core -p tsql-lite-wasm --tests -- -D warnings`
+   - `cargo check -p tsql-lite-wasm --target wasm32-unknown-unknown`
+   - Live SQL Server 2022 run of `live_sqlserver_cleanroom_bak_roundtrip`
+2. Remove temporary dev container `tsql_lite_bak_writer_dev` and `/var/folders/.../T/opencode/bak_spike`.
+3. Commit and push `feat/sqlserver-bak-writer`, then open the PR targeting `main`.
+
+---
+
+## Verified Key SQL Server 2022 Invariants (Do Not Break)
+- **MDF 8KB Page Checksum (`mdf_checksum.rs`):** 16 x 512B sectors XORed and rotated left by `15 - sector`, skipping `m_tornBits` at `0x3C..0x40`.
+- **LDF 4KB Log Block Checksum (`mdf_log.rs`):** 8 x 512B sectors XORed and rotated left by `7 - sector`, skipping `0x18..0x1C`; `free_off = 0x48 + rec.len() + 2` with 2B slot `[0x48, 0x00]` immediately before `free_off`; parity `0x40` on sectors `1..7`, `0x48` on sector `7`, `0x06` at byte `4095`.
+- **Extent 0 & 1 Layout:** Never leave the first page of an allocated extent zero-filled (`next_extent_hint` starts at `2`; Page 8 in extent 1 is allocated as an IAM page).
+- **Page 6 (`DCM`):** Must have non-zero `m_lsn <= checkpoint_lsn` and `DCM[194] = 0x07` (extents 0..2).
+- **Page 9 (`Boot`):** `dbi_firstSysIndexes` at rec offset `0x204` points to `sys.sysallocunits` (`obj=7`) `pg_first`; PVS rowset IDs at `0x66C` (`0x0100_0000_004C_0000`) and `0x674` (`0x0100_0000_004D_0000`).
+- **System B-tree Root Levels:** `idx=1` clustered system roots (`obj=34, 41, 54, 55`) use `m_level = 0`, `page_type = 2`; `idx=0` (`obj=3, 5, 7`) and `idx=2` (`obj=41, 55`) roots use `m_level = 1`, `page_type = 2`.
+- **`sys.sysobjvalues` (`obj=60`):** Must retain the 6 `valclass 7/10` rows (232 bytes) so post-restore `CREATE TABLE` works; its unused `LOB_DATA` alloc unit (`type = 2`) must have `(0, 0, 0, 0, 0, 0)`.
+- **Non-clustered Sort Keys:**
+  - `obj=64 idx=2` (`sysclsobjs`): `(name_lower, class, id)`
+  - `obj=74 idx=1` (`syssingleobjrefs`): `(depid, class, depsubid)`
+  - `obj=34 idx=2/3/4` (`sysschobjs`): `(nsclass, nsid, name_lower)`, `(name_lower, nsid, nsclass, id)`, `(pid, pclass, id)`

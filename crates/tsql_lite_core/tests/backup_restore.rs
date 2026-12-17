@@ -1386,3 +1386,80 @@ fn test_pr31_bug5_tsql_export_large_float_and_long_multiline_nvarchar_max() {
     assert_eq!(res.rows[0][0], Value::Float(1e40_f64.to_bits()));
     assert_eq!(res.rows[0][1], Value::Int(6001));
 }
+
+#[test]
+fn test_engine_export_database_to_bak_native_mtf_format() {
+    let dir = temp_dir("native_mtf_bak");
+    let bak = dir.join("native_export.bak");
+    let bak_sql = sql_str(&bak);
+
+    let mut engine = Engine::new();
+    exec(
+        &mut engine,
+        "CREATE DATABASE NativeBakSrc;
+         USE NativeBakSrc;
+         CREATE SCHEMA app;
+         CREATE TABLE app.Items (
+             Id INT NOT NULL,
+             Title NVARCHAR(100) NOT NULL,
+             LongText NVARCHAR(MAX) NULL,
+             Amount DECIMAL(18, 4) NOT NULL,
+             Active BIT NOT NULL
+         );
+         INSERT INTO app.Items (Id, Title, LongText, Amount, Active)
+         VALUES (1, N'Widget café', REPLICATE(N'X', 10500), 12345.6789, 1),
+                (2, N'NullLob', NULL, -42.5000, 0);",
+    );
+    exec(
+        &mut engine,
+        "CREATE PROCEDURE app.GetItemCount AS BEGIN SELECT COUNT(*) AS Cnt FROM app.Items; END;",
+    );
+
+    let bytes = engine
+        .export_database_to_bak("NativeBakSrc")
+        .expect("export_database_to_bak");
+    assert!(bytes.len() >= 1024 * 1024, "expected full MTF+MDF+LDF image");
+    assert_eq!(&bytes[0..4], b"TAPE", "must emit genuine MTF 1.0 TAPE magic");
+    fs::write(&bak, &bytes).expect("write exported bak");
+
+    // Inspect via RESTORE HEADERONLY + VERIFYONLY + FILELISTONLY
+    let hdr = query(
+        &mut engine,
+        &format!("USE master; RESTORE HEADERONLY FROM DISK = N'{bak_sql}';"),
+    );
+    assert_eq!(hdr.rows.len(), 1);
+    assert_eq!(
+        hdr.rows[0][col_index(&hdr, "DatabaseName")],
+        Value::NVarChar("NativeBakSrc".to_string())
+    );
+    assert_eq!(
+        hdr.rows[0][col_index(&hdr, "DatabaseVersion")],
+        Value::Int(957)
+    );
+    exec(
+        &mut engine,
+        &format!("RESTORE VERIFYONLY FROM DISK = N'{bak_sql}' WITH CHECKSUM;"),
+    );
+
+    // Restore into a fresh database and verify rows, LOB length, and stored procedure
+    exec(
+        &mut engine,
+        &format!("RESTORE DATABASE [NativeBakDst] FROM DISK = N'{bak_sql}' WITH RECOVERY;"),
+    );
+    let rows = query(
+        &mut engine,
+        "USE NativeBakDst; SELECT Id, Title, LEN(LongText), Active FROM app.Items ORDER BY Id;",
+    );
+    assert_eq!(rows.rows.len(), 2);
+    assert_eq!(rows.rows[0][1], Value::NVarChar("Widget café".to_string()));
+    assert_eq!(rows.rows[0][2], Value::Int(10500));
+    assert_eq!(rows.rows[0][3], Value::Bit(true));
+    assert_eq!(rows.rows[1][2], Value::Null);
+    assert_eq!(rows.rows[1][3], Value::Bit(false));
+
+    let proc_res = query(&mut engine, "USE NativeBakDst; EXEC app.GetItemCount;");
+    assert_eq!(proc_res.rows.len(), 1);
+    assert_eq!(proc_res.rows[0][0], Value::BigInt(2));
+
+    let _ = fs::remove_dir_all(&dir);
+}

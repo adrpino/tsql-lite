@@ -10,7 +10,10 @@ use crate::catalog::{ColumnDef, TableDef};
 use crate::storage::StoredRow;
 
 use super::mdf::{MDF_HEADER_SIZE, MDF_PAGE_SIZE};
-use super::mdf_alloc::MdfFileImage;
+use super::mdf_alloc::{
+    pfs_fullness_code, MdfFileImage, EXTENT_BITMAP_OFFSET, PFS_ALLOCATED_UNIFORM,
+};
+use super::mdf_btree::encode_internal_child_record;
 use super::mdf_checksum::apply_mdf_page_checksum;
 use super::mdf_encoder::{
     compute_table_column_layouts, encode_primary_record_with_lobs, write_heap_data_pages,
@@ -374,7 +377,340 @@ where
         .position(|(_, r)| key_fn(r) > new_key)
         .unwrap_or(recs.len());
 
-    insert_record_at_slot(&mut image.pages[target_pid], insert_slot, new_rec)
+    if insert_record_at_slot(&mut image.pages[target_pid], insert_slot, new_rec).is_ok() {
+        return Ok(());
+    }
+
+    split_btree_leaf_and_insert(
+        image,
+        obj_id,
+        idx_id,
+        page_type,
+        target_pid,
+        insert_slot,
+        new_rec,
+    )
+}
+
+/// Build the SQL Server internal B-tree root separator record for a system catalog index.
+fn build_system_root_record(
+    obj_id: u32,
+    idx_id: u16,
+    is_first: bool,
+    leaf_rec: &[u8],
+    child_pid: u32,
+) -> Result<(Vec<u8>, u8, u16), String> {
+    let fixed = |key_off: usize, key_len: usize, level: u8| -> (Vec<u8>, u8, u16) {
+        let key = if is_first {
+            vec![0u8; key_len]
+        } else {
+            leaf_rec[key_off..key_off + key_len].to_vec()
+        };
+        (
+            encode_internal_child_record(&key, child_pid),
+            level,
+            (1 + key_len + 6) as u16,
+        )
+    };
+
+    match (obj_id, idx_id) {
+        (SYS_RSCOLS_OBJ, _) => {
+            let mut key = [0u8; 12];
+            if !is_first {
+                key[0..8].copy_from_slice(&leaf_rec[4..12]);
+                key[8..12].copy_from_slice(&leaf_rec[16..20]);
+            }
+            Ok((encode_internal_child_record(&key, child_pid), 1, 19))
+        }
+        (SYS_ROWSETS_OBJ, _) => Ok(fixed(4, 8, 1)),
+        (SYS_ALLOCUNITS_OBJ, _) => Ok(fixed(4, 8, 1)),
+        (SYS_SCHOBJS_OBJ, 1) => Ok(fixed(4, 4, 0)),
+        (SYS_COLPARS_OBJ, 1) => Ok(fixed(4, 10, 0)),
+        (SYS_COLPARS_OBJ, 2) => {
+            let name_end = (u16::from_le_bytes([leaf_rec[16], leaf_rec[17]]) & 0x7FFF) as usize;
+            let name = &leaf_rec[18..name_end];
+            let mut out = Vec::with_capacity(20 + name.len());
+            out.push(0x36);
+            out.extend_from_slice(&leaf_rec[1..7]); // id (4B) + number (2B)
+            out.extend_from_slice(&child_pid.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&[0x03, 0x00, 0x00, 0x01, 0x00]);
+            let end = (out.len() + 2 + name.len()) as u16;
+            out.extend_from_slice(&end.to_le_bytes());
+            out.extend_from_slice(name);
+            Ok((out, 1, 13))
+        }
+        (SYS_IDXSTATS_OBJ, 1) => Ok(fixed(4, 8, 0)),
+        (SYS_OBJVALUES_OBJ, 1) => Ok(fixed(4, 13, 1)),
+        (SYS_BINOBJS_OBJ, 1) => Ok(fixed(4, 5, 1)),
+        (SYS_SINGLEOBJREFS_OBJ, 1) => Ok(fixed(4, 9, 1)),
+        (SYS_SINGLEOBJREFS_OBJ, 2) => Ok(fixed(1, 13, 1)),
+        _ => Err(format!(
+            "B-tree leaf split not supported for system index obj={obj_id} idx={idx_id}"
+        )),
+    }
+}
+
+/// Allocate a free uniform page belonging to `(obj_id, idx_id)`'s IAM page (reusing an
+/// unused page in an already-owned extent if possible, otherwise allocating a new extent
+/// and registering it in the IAM page). Returns `(new_pid, added_reserved_pages)`.
+fn alloc_page_in_index_iam(
+    image: &mut MdfFileImage,
+    obj_id: u32,
+    idx_id: u16,
+) -> Result<(u32, i64), String> {
+    let iam_pid = image
+        .pages
+        .iter()
+        .enumerate()
+        .find_map(|(pid, pg)| {
+            if pg[0] == 1 && pg[1] == 10 {
+                let o = u32::from_le_bytes([pg[24], pg[25], pg[26], pg[27]]);
+                let i = u16::from_le_bytes([pg[6], pg[7]]);
+                if o == obj_id && i == idx_id {
+                    return Some(pid);
+                }
+            }
+            None
+        })
+        .ok_or_else(|| format!("No IAM page found for system index obj={obj_id} idx={idx_id}"))?;
+
+    // First look for an unused zero page inside an extent already owned by this IAM
+    let max_ext = image.pages.len() / 8;
+    for ext in 2..max_ext {
+        let byte_off = EXTENT_BITMAP_OFFSET + ext / 8;
+        let bit = ext % 8;
+        if (image.pages[iam_pid][byte_off] & (1u8 << bit)) != 0 {
+            for (p, pg) in image
+                .pages
+                .iter()
+                .enumerate()
+                .take((ext + 1) * 8)
+                .skip(ext * 8)
+            {
+                if pg[0] == 0 {
+                    return Ok((p as u32, 0));
+                }
+            }
+        }
+    }
+
+    // Otherwise allocate a brand-new uniform extent and register it in this IAM
+    let new_ext = image.alloc_uniform_extent()?;
+    let byte_off = EXTENT_BITMAP_OFFSET + (new_ext as usize) / 8;
+    let bit = (new_ext as usize) % 8;
+    image.pages[iam_pid][byte_off] |= 1u8 << bit;
+    apply_mdf_page_checksum(&mut image.pages[iam_pid]);
+    Ok((new_ext * 8, 8))
+}
+
+/// Update `pgroot` (optional) and `pcused`/`pcdata`/`pcreserved` for `(obj_id, idx_id)` in `sys.sysallocunits`.
+fn update_sysallocunit_stats(
+    image: &mut MdfFileImage,
+    obj_id: u32,
+    idx_id: u16,
+    new_root_pid: Option<u32>,
+    delta_used: i64,
+    delta_data: i64,
+    delta_reserved: i64,
+) {
+    let target_auid: u64 = ((idx_id as u64) << 48) | ((obj_id as u64) << 16);
+    let au_leaves = find_leaf_chain(image, SYS_ALLOCUNITS_OBJ, 0, 1);
+    for pid in au_leaves {
+        let pg = &mut image.pages[pid];
+        let slot_cnt = u16::from_le_bytes([pg[22], pg[23]]) as usize;
+        let mut modified = false;
+        for s in 0..slot_cnt {
+            let sp = MDF_PAGE_SIZE - 2 * (s + 1);
+            let off = u16::from_le_bytes([pg[sp], pg[sp + 1]]) as usize;
+            if off + 67 > MDF_PAGE_SIZE {
+                continue;
+            }
+            let auid = u64::from_le_bytes(pg[off + 4..off + 12].try_into().unwrap());
+            if auid == target_auid {
+                if let Some(rp) = new_root_pid {
+                    pg[off + 31..off + 35].copy_from_slice(&rp.to_le_bytes());
+                    pg[off + 35..off + 37].copy_from_slice(&1u16.to_le_bytes());
+                }
+                let pcused = i64::from_le_bytes(pg[off + 43..off + 51].try_into().unwrap())
+                    + delta_used;
+                let pcdata = i64::from_le_bytes(pg[off + 51..off + 59].try_into().unwrap())
+                    + delta_data;
+                let pcres = i64::from_le_bytes(pg[off + 59..off + 67].try_into().unwrap())
+                    + delta_reserved;
+                pg[off + 43..off + 51].copy_from_slice(&pcused.to_le_bytes());
+                pg[off + 51..off + 59].copy_from_slice(&pcdata.to_le_bytes());
+                pg[off + 59..off + 67].copy_from_slice(&pcres.to_le_bytes());
+                modified = true;
+                break;
+            }
+        }
+        if modified {
+            apply_mdf_page_checksum(pg);
+            break;
+        }
+    }
+}
+
+/// Rewrite a leaf page in-place with `records`, preserving header metadata while updating
+/// `prev_page`/`next_page`, slot array, `free_cnt`, `free_data`, checksum, and PFS fullness.
+fn rewrite_leaf_page(
+    image: &mut MdfFileImage,
+    pid: usize,
+    template_hdr: &[u8; MDF_HEADER_SIZE],
+    prev: (u32, u16),
+    next: (u32, u16),
+    records: &[Vec<u8>],
+) {
+    let mut pg = [0u8; MDF_PAGE_SIZE];
+    pg[..MDF_HEADER_SIZE].copy_from_slice(template_hdr);
+    pg[8..12].copy_from_slice(&prev.0.to_le_bytes());
+    pg[12..14].copy_from_slice(&prev.1.to_le_bytes());
+    pg[16..20].copy_from_slice(&next.0.to_le_bytes());
+    pg[20..22].copy_from_slice(&next.1.to_le_bytes());
+    pg[32..36].copy_from_slice(&(pid as u32).to_le_bytes());
+    pg[36..38].copy_from_slice(&1u16.to_le_bytes());
+
+    let mut cur = MDF_HEADER_SIZE;
+    for (i, rec) in records.iter().enumerate() {
+        pg[cur..cur + rec.len()].copy_from_slice(rec);
+        let sp = MDF_PAGE_SIZE - 2 * (i + 1);
+        pg[sp..sp + 2].copy_from_slice(&(cur as u16).to_le_bytes());
+        cur += rec.len();
+    }
+    let slot_bytes = records.len() * 2;
+    let free_cnt = (MDF_PAGE_SIZE - cur - slot_bytes) as u16;
+    pg[22..24].copy_from_slice(&(records.len() as u16).to_le_bytes());
+    pg[28..30].copy_from_slice(&free_cnt.to_le_bytes());
+    pg[30..32].copy_from_slice(&(cur as u16).to_le_bytes());
+    apply_mdf_page_checksum(&mut pg);
+    image.pages[pid] = pg;
+    let used = (cur - MDF_HEADER_SIZE) + slot_bytes;
+    image.set_pfs_byte(pid, PFS_ALLOCATED_UNIFORM | pfs_fullness_code(used));
+}
+
+/// Split a full B-tree leaf page `left_pid` into `(left_pid, right_pid)`, insert `new_rec`,
+/// update sibling links + root separator + IAM + `sys.sysallocunits`.
+fn split_btree_leaf_and_insert(
+    image: &mut MdfFileImage,
+    obj_id: u32,
+    idx_id: u16,
+    page_type: u8,
+    left_pid: usize,
+    insert_slot: usize,
+    new_rec: &[u8],
+) -> Result<(), String> {
+    let template_hdr: [u8; MDF_HEADER_SIZE] = image.pages[left_pid][..MDF_HEADER_SIZE]
+        .try_into()
+        .unwrap();
+    let old_prev_pid = u32::from_le_bytes(template_hdr[8..12].try_into().unwrap());
+    let old_prev_fid = u16::from_le_bytes(template_hdr[12..14].try_into().unwrap());
+    let old_next_pid = u32::from_le_bytes(template_hdr[16..20].try_into().unwrap());
+    let old_next_fid = u16::from_le_bytes(template_hdr[20..22].try_into().unwrap());
+
+    let mut all_recs: Vec<Vec<u8>> = read_page_records(&image.pages[left_pid])
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect();
+    all_recs.insert(insert_slot.min(all_recs.len()), new_rec.to_vec());
+    let mid = all_recs.len() / 2;
+    let right_recs = all_recs.split_off(mid);
+    let left_recs = all_recs;
+
+    let (right_pid, mut delta_res) = alloc_page_in_index_iam(image, obj_id, idx_id)?;
+    let mut delta_used: i64 = 1;
+    let delta_data: i64 = if page_type == 1 { 1 } else { 0 };
+
+    // Rewrite left & right leaf pages + fix old_next.prev_page_id
+    rewrite_leaf_page(
+        image,
+        left_pid,
+        &template_hdr,
+        (old_prev_pid, old_prev_fid),
+        (right_pid, 1),
+        &left_recs,
+    );
+    rewrite_leaf_page(
+        image,
+        right_pid as usize,
+        &template_hdr,
+        (left_pid as u32, 1),
+        (old_next_pid, old_next_fid),
+        &right_recs,
+    );
+    if old_next_pid != 0 {
+        let np = &mut image.pages[old_next_pid as usize];
+        np[8..12].copy_from_slice(&right_pid.to_le_bytes());
+        np[12..14].copy_from_slice(&1u16.to_le_bytes());
+        apply_mdf_page_checksum(np);
+    }
+
+    // Locate existing index root page (if multi-leaf) or promote a new root page
+    let existing_root = image.pages.iter().enumerate().find_map(|(pid, pg)| {
+        if pg[0] == 1 && pg[1] == 2 {
+            let o = u32::from_le_bytes([pg[24], pg[25], pg[26], pg[27]]);
+            let i = u16::from_le_bytes([pg[6], pg[7]]);
+            if o == obj_id && i == idx_id && (page_type == 1 || pg[3] >= 1) {
+                return Some(pid);
+            }
+        }
+        None
+    });
+
+    let (sep_rec, root_level, root_pminlen) =
+        build_system_root_record(obj_id, idx_id, false, &right_recs[0], right_pid)?;
+
+    let mut promoted_root: Option<u32> = None;
+    if let Some(root_pid) = existing_root {
+        let root_recs = read_page_records(&image.pages[root_pid]);
+        // Find slot whose child_pid (bytes at [pminlen-6..pminlen-2] or end-6..end-2) == left_pid
+        let pminlen = u16::from_le_bytes([
+            image.pages[root_pid][14],
+            image.pages[root_pid][15],
+        ]) as usize;
+        let child_off = pminlen.saturating_sub(6);
+        let after_left = root_recs
+            .iter()
+            .position(|(_, r)| {
+                r.len() >= child_off + 4
+                    && u32::from_le_bytes(r[child_off..child_off + 4].try_into().unwrap())
+                        == left_pid as u32
+            })
+            .map(|pos| pos + 1)
+            .unwrap_or(root_recs.len());
+        insert_record_at_slot(&mut image.pages[root_pid], after_left, &sep_rec)?;
+    } else {
+        // Single leaf just split into 2 leaves: allocate a brand-new level-1 root page
+        let (root_pid, add_res) = alloc_page_in_index_iam(image, obj_id, idx_id)?;
+        delta_res += add_res;
+        delta_used += 1;
+        let (first_rec, _, _) =
+            build_system_root_record(obj_id, idx_id, true, &left_recs[0], left_pid as u32)?;
+        let mut root_hdr = template_hdr;
+        root_hdr[1] = 2; // INDEX_PAGE
+        root_hdr[3] = root_level;
+        root_hdr[14..16].copy_from_slice(&root_pminlen.to_le_bytes());
+        rewrite_leaf_page(
+            image,
+            root_pid as usize,
+            &root_hdr,
+            (0, 0),
+            (0, 0),
+            &[first_rec, sep_rec],
+        );
+        promoted_root = Some(root_pid);
+    }
+
+    update_sysallocunit_stats(
+        image,
+        obj_id,
+        idx_id,
+        promoted_root,
+        delta_used,
+        delta_data,
+        delta_res,
+    );
+    Ok(())
 }
 
 /// Extract UTF-16LE varcol[0] string from a non-clustered index record (`0x26`/`0x36`).
@@ -1026,8 +1362,8 @@ pub fn inject_user_heap_table_in_schema(
         let rsc = encode_sysrscol(rowset_id, lay, col.nullable, (i + 1) as u32);
         insert_into_btree_leaf(image, SYS_RSCOLS_OBJ, 0, 1, &rsc, |r| {
             let rs = i64::from_le_bytes(r[4..12].try_into().unwrap());
-            let cid = i32::from_le_bytes(r[12..16].try_into().unwrap());
-            (rs, cid)
+            let hbcolid = i32::from_le_bytes(r[16..20].try_into().unwrap());
+            (rs, hbcolid)
         })?;
     }
 
@@ -1260,6 +1596,9 @@ mod tests {
             database_name: "M2Injected".to_string(),
             server_name: "TSQLLITE".to_string(),
             user_name: "sa".to_string(),
+            backup_name: None,
+            backup_description: None,
+            is_differential: false,
             media_family_id: 0xDEAD_BEEF,
             media_set_guid: Uuid::new_v4(),
             backup_set_guid: Uuid::new_v4(),
@@ -1558,6 +1897,9 @@ mod tests {
             database_name: "M2bFull".to_string(),
             server_name: "TSQLLITE".to_string(),
             user_name: "sa".to_string(),
+            backup_name: None,
+            backup_description: None,
+            is_differential: false,
             media_family_id: 0xFACE_B00C,
             media_set_guid: Uuid::new_v4(),
             backup_set_guid: Uuid::new_v4(),
@@ -1643,5 +1985,144 @@ mod tests {
 
         let out = build_mtf_backup(&spec);
         std::fs::write(format!("{dir}/m2b_full.bak"), &out).expect("write m2b_full.bak");
+    }
+
+    #[test]
+    fn btree_leaf_split_handles_many_tables_and_columns_with_valid_checksums_and_roundtrip() {
+        use crate::catalog::{ColumnDef, TableDef};
+        use crate::executor::script::procedural::mdf::{
+            collect_mdf_pages_map, extract_database_from_page_map,
+        };
+        use crate::executor::script::procedural::mdf_bootstrap::{
+            build_empty_sqlserver_2022_mdf, BootstrapMdfSpec,
+        };
+        use crate::executor::script::procedural::mdf_checksum::verify_mdf_page_checksum;
+        use crate::executor::script::procedural::mtf_writer::SqlLsn;
+        use crate::types::{DataType, Value};
+        use chrono::NaiveDate;
+        use uuid::Uuid;
+
+        let spec = BootstrapMdfSpec {
+            database_name: "SplitTestDb".to_string(),
+            logical_data_name: "SplitTestDb".to_string(),
+            physical_data_name: "/var/opt/mssql/data/SplitTestDb.mdf".to_string(),
+            logical_log_name: "SplitTestDb_log".to_string(),
+            physical_log_name: "/var/opt/mssql/data/SplitTestDb_log.ldf".to_string(),
+            binding_id: Uuid::new_v4(),
+            family_guid: Uuid::new_v4(),
+            recovery_fork_id: Uuid::new_v4(),
+            data_file_guid: Uuid::new_v4(),
+            log_file_guid: Uuid::new_v4(),
+            creation_time: NaiveDate::from_ymd_opt(2026, 4, 16)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap(),
+            checkpoint_lsn: SqlLsn {
+                vlf: 42,
+                blk: 288,
+                slot: 1,
+            },
+            max_file_pages: 2048,
+        };
+        let mut img = build_empty_sqlserver_2022_mdf(&spec).expect("bootstrap");
+        let mut ids = CatalogIdAllocator::from_image(&img);
+
+        let initial_colpar_leaves = find_leaf_chain(&img, SYS_COLPARS_OBJ, 1, 1).len();
+
+        // Inject 12 tables x 30 columns = 360 columns to force multiple B-tree leaf splits
+        for t in 0..12u32 {
+            let cols: Vec<ColumnDef> = (0..30)
+                .map(|c| {
+                    col(
+                        (c + 1) as u32,
+                        &format!("Col_{t}_{c:02}_LongNameForSplit"),
+                        if c % 2 == 0 {
+                            DataType::Int
+                        } else {
+                            DataType::NVarChar { max_len: 50 }
+                        },
+                        c > 0,
+                    )
+                })
+                .collect();
+            let tbl = TableDef {
+                id: t + 1,
+                schema_id: 1,
+                schema_name: "dbo".to_string(),
+                name: format!("WideTable_{t:02}"),
+                columns: cols,
+                check_constraints: vec![],
+                foreign_keys: vec![],
+                unique_constraints: vec![],
+            };
+            let row = StoredRow {
+                deleted: false,
+                values: (0..30)
+                    .map(|c| {
+                        if c % 2 == 0 {
+                            Value::Int((t * 100 + c) as i32)
+                        } else {
+                            Value::NVarChar(format!("v{t}_{c}"))
+                        }
+                    })
+                    .collect(),
+            };
+            inject_user_heap_table_in_schema(&mut img, &mut ids, 1, &tbl, &[row])
+                .expect("inject wide table");
+        }
+
+        // Verify leaf splits actually occurred and leaf chains remain doubly-linked + checksummed
+        let final_colpar_leaves = find_leaf_chain(&img, SYS_COLPARS_OBJ, 1, 1);
+        assert!(
+            final_colpar_leaves.len() > initial_colpar_leaves,
+            "expected syscolpars to split leaves ({initial_colpar_leaves} -> {})",
+            final_colpar_leaves.len()
+        );
+        for (pid, pg) in img.pages.iter().enumerate() {
+            if pg.iter().all(|&b| b == 0) {
+                continue;
+            }
+            assert!(verify_mdf_page_checksum(pg), "page {pid} checksum mismatch after split");
+        }
+
+        // Round-trip through MDF reader and verify all 12 tables x 30 columns and rows survive
+        let raw_pages = img.to_contiguous_bytes();
+        let page_map = collect_mdf_pages_map(&[raw_pages]);
+        let extracted = extract_database_from_page_map(&page_map).expect("extract split mdf");
+        assert_eq!(extracted.catalog.tables.len(), 12);
+        for tbl in &extracted.catalog.tables {
+            assert_eq!(tbl.columns.len(), 30);
+            assert_eq!(extracted.table_rows.get(&tbl.id).map(|v| v.len()), Some(1));
+        }
+    }
+
+    #[test]
+    fn build_system_root_record_matches_expected_keys_and_rejects_unknown_index() {
+        // obj=3 (sysrscols) must extract (rsid @ 4..12, hbcolid @ 16..20), NOT rscolid @ 12..16
+        let mut rsc = vec![0u8; 54];
+        rsc[4..12].copy_from_slice(&0xABCD_0000_0001u64.to_le_bytes());
+        rsc[12..16].copy_from_slice(&99i32.to_le_bytes());
+        rsc[16..20].copy_from_slice(&7i32.to_le_bytes());
+        let (rec, lvl, pmin) = build_system_root_record(SYS_RSCOLS_OBJ, 0, false, &rsc, 42).unwrap();
+        assert_eq!(lvl, 1);
+        assert_eq!(pmin, 19);
+        assert_eq!(u64::from_le_bytes(rec[1..9].try_into().unwrap()), 0xABCD_0000_0001);
+        assert_eq!(i32::from_le_bytes(rec[9..13].try_into().unwrap()), 7);
+        assert_eq!(u32::from_le_bytes(rec[13..17].try_into().unwrap()), 42);
+
+        // obj=41 idx=1 (syscolpars clustered) extracts 10-byte key at 4..14, level 0, pmin 17
+        let mut cp = vec![0u8; 40];
+        cp[4..8].copy_from_slice(&1234i32.to_le_bytes());
+        cp[8..10].copy_from_slice(&0i16.to_le_bytes());
+        cp[10..14].copy_from_slice(&5i32.to_le_bytes());
+        let (rec2, lvl2, pmin2) =
+            build_system_root_record(SYS_COLPARS_OBJ, 1, false, &cp, 88).unwrap();
+        assert_eq!(lvl2, 0);
+        assert_eq!(pmin2, 17);
+        assert_eq!(&rec2[1..11], &cp[4..14]);
+        assert_eq!(u32::from_le_bytes(rec2[11..15].try_into().unwrap()), 88);
+
+        // Unknown system index returns descriptive Err
+        assert!(build_system_root_record(9999, 1, false, &cp, 1).is_err());
     }
 }

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+pub mod logging;
 pub mod playground;
 pub mod pool;
 pub mod server;

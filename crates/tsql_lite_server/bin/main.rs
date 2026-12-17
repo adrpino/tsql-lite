@@ -262,59 +262,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn init_logger() {
-    use std::io::Write;
-    use std::sync::mpsc;
-    use std::thread;
-
-    struct AsyncPipeWriter {
-        sender: mpsc::Sender<Vec<u8>>,
-    }
-
-    impl Write for AsyncPipeWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.sender.send(buf.to_vec()).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "logger worker stopped")
-            })?;
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    thread::spawn(move || {
-        let stderr = std::io::stderr();
-        let mut handle = stderr.lock();
-        while let Ok(buf) = rx.recv() {
-            if handle.write_all(&buf).is_err() {
-                break;
-            }
-            if handle.flush().is_err() {
-                break;
-            }
-        }
-    });
-
-    let mut builder =
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug"));
-    builder.target(env_logger::Target::Pipe(Box::new(AsyncPipeWriter {
-        sender: tx,
-    })));
-    builder.format(|buf, record| {
-        let ts = buf.timestamp_millis();
-        writeln!(
-            buf,
-            "[{} {:<5} {}] {}",
-            ts,
-            record.level(),
-            record.target(),
-            record.args()
-        )?;
-        writeln!(buf)
-    });
-    builder.init();
+    tsql_lite_server::logging::init_async_stderr_logger(log::LevelFilter::Debug);
 }
 
 fn print_help() {

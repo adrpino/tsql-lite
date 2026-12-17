@@ -64,9 +64,7 @@ pub fn encode_mtf_datetime(dt: NaiveDateTime) -> [u8; 5] {
     ]
 }
 
-fn encode_utf16le(s: &str) -> Vec<u8> {
-    s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
-}
+use super::mdf_encoder::encode_utf16le;
 
 fn align_up(pos: usize, align: usize) -> usize {
     if align <= 1 {

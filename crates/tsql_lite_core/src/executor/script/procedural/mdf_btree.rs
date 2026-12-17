@@ -25,6 +25,75 @@ pub struct BTreeAllocResult {
     pub row_count: i64,
 }
 
+/// SQL Server `sys.sysallocunits` (`obj=7, idx=0`) fixed record byte offsets.
+pub(crate) const SYSALLOCUNITS_FIXED_LEN: usize = 69;
+pub(crate) const SYSALLOCUNITS_PGFIRST_OFF: usize = 27;
+pub(crate) const SYSALLOCUNITS_PGROOT_OFF: usize = 33;
+pub(crate) const SYSALLOCUNITS_PGFIRSTIAM_OFF: usize = 39;
+pub(crate) const SYSALLOCUNITS_PCUSED_OFF: usize = 45;
+pub(crate) const SYSALLOCUNITS_PCDATA_OFF: usize = 53;
+pub(crate) const SYSALLOCUNITS_PCRESERVED_OFF: usize = 61;
+
+/// Encode a `sys.sysallocunits` clustered (`obj=7, idx=0`) primary record.
+pub(crate) fn encode_sysallocunit_record(
+    auid: u64,
+    au_type: u8,
+    owner_id: u64,
+    status: u32,
+    fgid: u16,
+    alloc: Option<BTreeAllocResult>,
+) -> Vec<u8> {
+    let mut rec = vec![0u8; SYSALLOCUNITS_FIXED_LEN];
+    rec[0] = 0x10;
+    rec[2..4].copy_from_slice(&(SYSALLOCUNITS_FIXED_LEN as u16).to_le_bytes());
+    rec[4..12].copy_from_slice(&auid.to_le_bytes());
+    rec[12] = au_type;
+    rec[13..21].copy_from_slice(&owner_id.to_le_bytes());
+    rec[21..25].copy_from_slice(&status.to_le_bytes());
+    rec[25..27].copy_from_slice(&fgid.to_le_bytes());
+    if let Some(a) = alloc {
+        if a.pg_first != 0 {
+            rec[SYSALLOCUNITS_PGFIRST_OFF..SYSALLOCUNITS_PGFIRST_OFF + 4]
+                .copy_from_slice(&a.pg_first.to_le_bytes());
+            rec[SYSALLOCUNITS_PGFIRST_OFF + 4..SYSALLOCUNITS_PGFIRST_OFF + 6]
+                .copy_from_slice(&1u16.to_le_bytes());
+        }
+        if a.pg_root != 0 {
+            rec[SYSALLOCUNITS_PGROOT_OFF..SYSALLOCUNITS_PGROOT_OFF + 4]
+                .copy_from_slice(&a.pg_root.to_le_bytes());
+            rec[SYSALLOCUNITS_PGROOT_OFF + 4..SYSALLOCUNITS_PGROOT_OFF + 6]
+                .copy_from_slice(&1u16.to_le_bytes());
+        }
+        if a.pg_first_iam != 0 {
+            rec[SYSALLOCUNITS_PGFIRSTIAM_OFF..SYSALLOCUNITS_PGFIRSTIAM_OFF + 4]
+                .copy_from_slice(&a.pg_first_iam.to_le_bytes());
+            rec[SYSALLOCUNITS_PGFIRSTIAM_OFF + 4..SYSALLOCUNITS_PGFIRSTIAM_OFF + 6]
+                .copy_from_slice(&1u16.to_le_bytes());
+        }
+        rec[SYSALLOCUNITS_PCUSED_OFF..SYSALLOCUNITS_PCUSED_OFF + 8]
+            .copy_from_slice(&a.pc_used.to_le_bytes());
+        rec[SYSALLOCUNITS_PCDATA_OFF..SYSALLOCUNITS_PCDATA_OFF + 8]
+            .copy_from_slice(&a.pc_data.to_le_bytes());
+        rec[SYSALLOCUNITS_PCRESERVED_OFF..SYSALLOCUNITS_PCRESERVED_OFF + 8]
+            .copy_from_slice(&a.pc_reserved.to_le_bytes());
+    }
+    rec.extend_from_slice(&11u16.to_le_bytes());
+    rec.extend_from_slice(&[0x00, 0x00]);
+    rec
+}
+
+/// Encode a `sys.sysallocunits` non-clustered (`obj=7, idx=2`) leaf record.
+pub(crate) fn encode_sysallocunit_nc_record(owner_id: u64, au_type: u8, auid: u64) -> Vec<u8> {
+    let mut rec = Vec::with_capacity(21);
+    rec.push(0x16);
+    rec.extend_from_slice(&owner_id.to_le_bytes());
+    rec.push(au_type);
+    rec.extend_from_slice(&auid.to_le_bytes());
+    rec.extend_from_slice(&3u16.to_le_bytes());
+    rec.push(0x00);
+    rec
+}
+
 /// Build an internal (non-leaf) B-tree index record pointing to child page `(child_pid, file_id=1)`.
 /// Format: `[status_a = 0x06] + [key_bytes] + [child_pid: u32 LE] + [file_id = 1: u16 LE]`.
 pub fn encode_internal_child_record(key_bytes: &[u8], child_pid: u32) -> Vec<u8> {
@@ -34,6 +103,32 @@ pub fn encode_internal_child_record(key_bytes: &[u8], child_pid: u32) -> Vec<u8>
     rec.extend_from_slice(&child_pid.to_le_bytes());
     rec.extend_from_slice(&1u16.to_le_bytes());
     rec
+}
+
+/// Build a `sys.sysrscols` (`obj=3, idx=0`) internal separator record using `(rsid @ 4..12, hbcolid @ 16..20)`.
+pub(crate) fn encode_rscol_root_record(is_slot0: bool, leaf_rec: &[u8], child_pid: u32) -> Vec<u8> {
+    let mut key = [0u8; 12];
+    if !is_slot0 {
+        key[0..8].copy_from_slice(&leaf_rec[4..12]);
+        key[8..12].copy_from_slice(&leaf_rec[16..20]);
+    }
+    encode_internal_child_record(&key, child_pid)
+}
+
+/// Build a `sys.syscolpars` non-clustered (`obj=41, idx=2`) internal separator record.
+pub(crate) fn encode_colpar_nc_root_record(leaf_rec: &[u8], child_pid: u32) -> Vec<u8> {
+    let name_end = (u16::from_le_bytes([leaf_rec[16], leaf_rec[17]]) & 0x7FFF) as usize;
+    let name = &leaf_rec[18..name_end];
+    let mut out = Vec::with_capacity(20 + name.len());
+    out.push(0x36);
+    out.extend_from_slice(&leaf_rec[1..7]); // id (4B) + number (2B)
+    out.extend_from_slice(&child_pid.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&[0x03, 0x00, 0x00, 0x01, 0x00]);
+    let end = (out.len() + 2 + name.len()) as u16;
+    out.extend_from_slice(&end.to_le_bytes());
+    out.extend_from_slice(name);
+    out
 }
 
 /// Write a complete B-tree (leaf pages + optional level-1 root page + IAM page) for
@@ -293,5 +388,63 @@ mod tests {
         assert_eq!(&rec[1..5], &key);
         assert_eq!(u32::from_le_bytes(rec[5..9].try_into().unwrap()), 0x42);
         assert_eq!(u16::from_le_bytes(rec[9..11].try_into().unwrap()), 1); // file_id = 1
+    }
+
+    #[test]
+    fn shared_sysallocunit_and_nc_encoders_match_offset_constants() {
+        let alloc = BTreeAllocResult {
+            pg_first: 100,
+            pg_root: 104,
+            pg_first_iam: 96,
+            pc_used: 7,
+            pc_data: 5,
+            pc_reserved: 9,
+            row_count: 12,
+        };
+        let rec = encode_sysallocunit_record(0x1122, 1, 0x3344, 0, 1, Some(alloc));
+        assert_eq!(rec.len(), SYSALLOCUNITS_FIXED_LEN + 4);
+        assert_eq!(
+            u32::from_le_bytes(rec[SYSALLOCUNITS_PGFIRST_OFF..SYSALLOCUNITS_PGFIRST_OFF + 4].try_into().unwrap()),
+            100
+        );
+        assert_eq!(
+            u16::from_le_bytes(rec[SYSALLOCUNITS_PGFIRST_OFF + 4..SYSALLOCUNITS_PGFIRST_OFF + 6].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(rec[SYSALLOCUNITS_PGROOT_OFF..SYSALLOCUNITS_PGROOT_OFF + 4].try_into().unwrap()),
+            104
+        );
+        assert_eq!(
+            u16::from_le_bytes(rec[SYSALLOCUNITS_PGROOT_OFF + 4..SYSALLOCUNITS_PGROOT_OFF + 6].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(rec[SYSALLOCUNITS_PGFIRSTIAM_OFF..SYSALLOCUNITS_PGFIRSTIAM_OFF + 4].try_into().unwrap()),
+            96
+        );
+        assert_eq!(
+            u16::from_le_bytes(rec[SYSALLOCUNITS_PGFIRSTIAM_OFF + 4..SYSALLOCUNITS_PGFIRSTIAM_OFF + 6].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            i64::from_le_bytes(rec[SYSALLOCUNITS_PCUSED_OFF..SYSALLOCUNITS_PCUSED_OFF + 8].try_into().unwrap()),
+            7
+        );
+        assert_eq!(
+            i64::from_le_bytes(rec[SYSALLOCUNITS_PCDATA_OFF..SYSALLOCUNITS_PCDATA_OFF + 8].try_into().unwrap()),
+            5
+        );
+        assert_eq!(
+            i64::from_le_bytes(rec[SYSALLOCUNITS_PCRESERVED_OFF..SYSALLOCUNITS_PCRESERVED_OFF + 8].try_into().unwrap()),
+            9
+        );
+
+        let nc = encode_sysallocunit_nc_record(0x3344, 1, 0x1122);
+        assert_eq!(nc.len(), 21);
+        assert_eq!(nc[0], 0x16);
+        assert_eq!(u64::from_le_bytes(nc[1..9].try_into().unwrap()), 0x3344);
+        assert_eq!(nc[9], 1);
+        assert_eq!(u64::from_le_bytes(nc[10..18].try_into().unwrap()), 0x1122);
     }
 }

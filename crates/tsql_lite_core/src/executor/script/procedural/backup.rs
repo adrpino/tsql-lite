@@ -1427,12 +1427,16 @@ impl<'a> ScriptExecutor<'a> {
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 const BACKUP_SLOTS_PER_VLF: u64 = 114;
 
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+fn catalog_lsn_seq(lsn: u64) -> u64 {
+    lsn.saturating_sub(37_000_000_000_000_000) / 2
+}
+
 /// Pure mapping from internal catalog backup LSN counter to a deterministic SQL Server
 /// 32-bit log block number (`base_blk`) within a VLF (`288..=3904`).
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 fn catalog_lsn_to_sql_blk(lsn: u64) -> u32 {
-    let seq = lsn.saturating_sub(37_000_000_000_000_000) / 2;
-    let slot_in_vlf = (seq % BACKUP_SLOTS_PER_VLF) as u32;
+    let slot_in_vlf = (catalog_lsn_seq(lsn) % BACKUP_SLOTS_PER_VLF) as u32;
     288u32 + slot_in_vlf * 32
 }
 
@@ -1443,8 +1447,7 @@ fn catalog_lsn_to_sql_lsn(lsn: u64) -> super::mtf_writer::SqlLsn {
     if lsn == 0 {
         super::mtf_writer::SqlLsn::ZERO
     } else {
-        let seq = lsn.saturating_sub(37_000_000_000_000_000) / 2;
-        let vlf_offset = (seq / BACKUP_SLOTS_PER_VLF) as u32;
+        let vlf_offset = (catalog_lsn_seq(lsn) / BACKUP_SLOTS_PER_VLF) as u32;
         super::mtf_writer::SqlLsn {
             vlf: 42u32.saturating_add(vlf_offset),
             blk: catalog_lsn_to_sql_blk(lsn),

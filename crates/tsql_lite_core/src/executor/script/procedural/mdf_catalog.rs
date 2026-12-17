@@ -13,11 +13,16 @@ use super::mdf::{MDF_HEADER_SIZE, MDF_PAGE_SIZE};
 use super::mdf_alloc::{
     pfs_fullness_code, MdfFileImage, EXTENT_BITMAP_OFFSET, PFS_ALLOCATED_UNIFORM,
 };
-use super::mdf_btree::encode_internal_child_record;
+use super::mdf_btree::{
+    encode_colpar_nc_root_record, encode_internal_child_record, encode_rscol_root_record,
+    encode_sysallocunit_nc_record, encode_sysallocunit_record, BTreeAllocResult,
+    SYSALLOCUNITS_FIXED_LEN, SYSALLOCUNITS_PCDATA_OFF, SYSALLOCUNITS_PCRESERVED_OFF,
+    SYSALLOCUNITS_PCUSED_OFF, SYSALLOCUNITS_PGROOT_OFF,
+};
 use super::mdf_checksum::apply_mdf_page_checksum;
 use super::mdf_encoder::{
-    compute_table_column_layouts, encode_primary_record_with_lobs, write_heap_data_pages,
-    MdfColumnLayout, MdfLobWriter,
+    compute_table_column_layouts, encode_primary_record_with_lobs, encode_utf16le,
+    write_heap_data_pages, MdfColumnLayout, MdfLobWriter,
 };
 
 const SYS_RSCOLS_OBJ: u32 = 3;
@@ -133,10 +138,6 @@ impl CatalogIdAllocator {
         let auid = (1u64 << 56) | ((au_obj as u64) << 16);
         (auid, au_obj, 256u16)
     }
-}
-
-fn encode_utf16le(s: &str) -> Vec<u8> {
-    s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
 }
 
 fn decode_utf16le(bytes: &[u8]) -> String {
@@ -414,33 +415,13 @@ fn build_system_root_record(
     };
 
     match (obj_id, idx_id) {
-        (SYS_RSCOLS_OBJ, _) => {
-            let mut key = [0u8; 12];
-            if !is_first {
-                key[0..8].copy_from_slice(&leaf_rec[4..12]);
-                key[8..12].copy_from_slice(&leaf_rec[16..20]);
-            }
-            Ok((encode_internal_child_record(&key, child_pid), 1, 19))
-        }
+        (SYS_RSCOLS_OBJ, _) => Ok((encode_rscol_root_record(is_first, leaf_rec, child_pid), 1, 19)),
         (SYS_ROWSETS_OBJ, _) => Ok(fixed(4, 8, 1)),
         (SYS_ALLOCUNITS_OBJ, 0) => Ok(fixed(4, 8, 1)),
         (SYS_ALLOCUNITS_OBJ, 2) => Ok(fixed(1, 17, 1)),
         (SYS_SCHOBJS_OBJ, 1) => Ok(fixed(4, 4, 0)),
         (SYS_COLPARS_OBJ, 1) => Ok(fixed(4, 10, 0)),
-        (SYS_COLPARS_OBJ, 2) => {
-            let name_end = (u16::from_le_bytes([leaf_rec[16], leaf_rec[17]]) & 0x7FFF) as usize;
-            let name = &leaf_rec[18..name_end];
-            let mut out = Vec::with_capacity(20 + name.len());
-            out.push(0x36);
-            out.extend_from_slice(&leaf_rec[1..7]); // id (4B) + number (2B)
-            out.extend_from_slice(&child_pid.to_le_bytes());
-            out.extend_from_slice(&1u16.to_le_bytes());
-            out.extend_from_slice(&[0x03, 0x00, 0x00, 0x01, 0x00]);
-            let end = (out.len() + 2 + name.len()) as u16;
-            out.extend_from_slice(&end.to_le_bytes());
-            out.extend_from_slice(name);
-            Ok((out, 1, 13))
-        }
+        (SYS_COLPARS_OBJ, 2) => Ok((encode_colpar_nc_root_record(leaf_rec, child_pid), 1, 13)),
         (SYS_IDXSTATS_OBJ, 1) => Ok(fixed(4, 8, 0)),
         (SYS_OBJVALUES_OBJ, 1) => Ok(fixed(4, 13, 1)),
         (SYS_BINOBJS_OBJ, 1) => Ok(fixed(4, 5, 1)),
@@ -524,24 +505,38 @@ fn update_sysallocunit_stats(
         for s in 0..slot_cnt {
             let sp = MDF_PAGE_SIZE - 2 * (s + 1);
             let off = u16::from_le_bytes([pg[sp], pg[sp + 1]]) as usize;
-            if off + 69 > MDF_PAGE_SIZE {
+            if off + SYSALLOCUNITS_FIXED_LEN > MDF_PAGE_SIZE {
                 continue;
             }
             let auid = u64::from_le_bytes(pg[off + 4..off + 12].try_into().unwrap());
             if auid == target_auid {
                 if let Some(rp) = new_root_pid {
-                    pg[off + 33..off + 37].copy_from_slice(&rp.to_le_bytes());
-                    pg[off + 37..off + 39].copy_from_slice(&1u16.to_le_bytes());
+                    pg[off + SYSALLOCUNITS_PGROOT_OFF..off + SYSALLOCUNITS_PGROOT_OFF + 4]
+                        .copy_from_slice(&rp.to_le_bytes());
+                    pg[off + SYSALLOCUNITS_PGROOT_OFF + 4..off + SYSALLOCUNITS_PGROOT_OFF + 6]
+                        .copy_from_slice(&1u16.to_le_bytes());
                 }
-                let pcused = i64::from_le_bytes(pg[off + 45..off + 53].try_into().unwrap())
-                    + delta_used;
-                let pcdata = i64::from_le_bytes(pg[off + 53..off + 61].try_into().unwrap())
-                    + delta_data;
-                let pcres = i64::from_le_bytes(pg[off + 61..off + 69].try_into().unwrap())
-                    + delta_reserved;
-                pg[off + 45..off + 53].copy_from_slice(&pcused.to_le_bytes());
-                pg[off + 53..off + 61].copy_from_slice(&pcdata.to_le_bytes());
-                pg[off + 61..off + 69].copy_from_slice(&pcres.to_le_bytes());
+                let pcused = i64::from_le_bytes(
+                    pg[off + SYSALLOCUNITS_PCUSED_OFF..off + SYSALLOCUNITS_PCUSED_OFF + 8]
+                        .try_into()
+                        .unwrap(),
+                ) + delta_used;
+                let pcdata = i64::from_le_bytes(
+                    pg[off + SYSALLOCUNITS_PCDATA_OFF..off + SYSALLOCUNITS_PCDATA_OFF + 8]
+                        .try_into()
+                        .unwrap(),
+                ) + delta_data;
+                let pcres = i64::from_le_bytes(
+                    pg[off + SYSALLOCUNITS_PCRESERVED_OFF..off + SYSALLOCUNITS_PCRESERVED_OFF + 8]
+                        .try_into()
+                        .unwrap(),
+                ) + delta_reserved;
+                pg[off + SYSALLOCUNITS_PCUSED_OFF..off + SYSALLOCUNITS_PCUSED_OFF + 8]
+                    .copy_from_slice(&pcused.to_le_bytes());
+                pg[off + SYSALLOCUNITS_PCDATA_OFF..off + SYSALLOCUNITS_PCDATA_OFF + 8]
+                    .copy_from_slice(&pcdata.to_le_bytes());
+                pg[off + SYSALLOCUNITS_PCRESERVED_OFF..off + SYSALLOCUNITS_PCRESERVED_OFF + 8]
+                    .copy_from_slice(&pcres.to_le_bytes());
                 modified = true;
                 break;
             }
@@ -934,49 +929,26 @@ fn encode_sysallocunit(
     pcdata: i64,
     pcreserved: i64,
 ) -> Vec<u8> {
-    let fixed_len = 69usize; // fixed_end = 0x45
-    let mut rec = vec![0u8; fixed_len];
-    rec[0] = 0x10;
-    rec[2..4].copy_from_slice(&(fixed_len as u16).to_le_bytes());
-    rec[4..12].copy_from_slice(&auid.to_le_bytes());
-    rec[12] = au_type; // 1 = IN_ROW_DATA, 2 = LOB_DATA
-    rec[13..21].copy_from_slice(&owner_rowset_id.to_le_bytes());
-    rec[21..25].copy_from_slice(&0u32.to_le_bytes()); // status
-    rec[25..27].copy_from_slice(&1u16.to_le_bytes()); // fgid = 1 (PRIMARY)
-    // pgfirst (6B: 4B page_id + 2B file_id)
-    if first_pid != 0 {
-        rec[27..31].copy_from_slice(&first_pid.to_le_bytes());
-        rec[31..33].copy_from_slice(&1u16.to_le_bytes());
-    }
-    // pgroot (6B: 0 for heap, first_lob_pid for LOB_DATA)
-    if root_pid != 0 {
-        rec[33..37].copy_from_slice(&root_pid.to_le_bytes());
-        rec[37..39].copy_from_slice(&1u16.to_le_bytes());
-    }
-    // pgfirstiam (6B: 4B page_id + 2B file_id)
-    if first_iam_pid != 0 {
-        rec[39..43].copy_from_slice(&first_iam_pid.to_le_bytes());
-        rec[43..45].copy_from_slice(&1u16.to_le_bytes());
-    }
-    rec[45..53].copy_from_slice(&pcused.to_le_bytes());
-    rec[53..61].copy_from_slice(&pcdata.to_le_bytes());
-    rec[61..69].copy_from_slice(&pcreserved.to_le_bytes());
-
-    // Null bitmap: 11 cols -> 2 bytes of 0
-    rec.extend_from_slice(&11u16.to_le_bytes());
-    rec.extend_from_slice(&[0x00, 0x00]);
-    rec
+    encode_sysallocunit_record(
+        auid,
+        au_type,
+        owner_rowset_id,
+        0,
+        1,
+        Some(BTreeAllocResult {
+            pg_first: first_pid,
+            pg_root: root_pid,
+            pg_first_iam: first_iam_pid,
+            pc_used: pcused,
+            pc_data: pcdata,
+            pc_reserved: pcreserved,
+            row_count: 0,
+        }),
+    )
 }
 
 fn encode_sysallocunit_nc(owner_rowset_id: u64, au_type: u8, auid: u64) -> Vec<u8> {
-    let mut rec = Vec::with_capacity(21);
-    rec.push(0x16);
-    rec.extend_from_slice(&owner_rowset_id.to_le_bytes());
-    rec.push(au_type);
-    rec.extend_from_slice(&auid.to_le_bytes());
-    rec.extend_from_slice(&3u16.to_le_bytes());
-    rec.push(0x00);
-    rec
+    encode_sysallocunit_nc_record(owner_rowset_id, au_type, auid)
 }
 
 fn encode_sysbinobj_schema(schema_id: i32, name: &str) -> Vec<u8> {
@@ -1159,23 +1131,14 @@ pub fn inject_module(
     inject_module_with_type(image, ids, nsid, obj_type, name, definition_sql, view_columns)
 }
 
-/// Inject a user module (`V `, `P `, `FN`, `IF`, `TF`) into `sys.sysschobjs`, `sys.sysobjvalues`,
-/// and (for views) `sys.syscolpars`.
-#[allow(dead_code)]
-pub fn inject_module_with_type(
+fn insert_sysschobj_indexes(
     image: &mut MdfFileImage,
-    ids: &mut CatalogIdAllocator,
+    sch_rec: &[u8],
     nsid: i32,
-    obj_type: &[u8; 2],
+    obj_id: i32,
     name: &str,
-    definition_sql: &str,
-    view_columns: &[ColumnDef],
-) -> Result<i32, String> {
-    let is_view = obj_type == b"V ";
-    let obj_id = ids.alloc_object_id();
-
-    let sch_rec = encode_sysschobj_module(obj_id, nsid, obj_type, name);
-    insert_into_btree_leaf(image, SYS_SCHOBJS_OBJ, 1, 1, &sch_rec, |r| {
+) -> Result<(), String> {
+    insert_into_btree_leaf(image, SYS_SCHOBJS_OBJ, 1, 1, sch_rec, |r| {
         i32::from_le_bytes(r[4..8].try_into().unwrap())
     })?;
 
@@ -1202,7 +1165,50 @@ pub fn inject_module_with_type(
         let pclass = r[5];
         let id = i32::from_le_bytes(r[6..10].try_into().unwrap());
         (pid, pclass, id)
+    })
+}
+
+fn insert_syscolpar_indexes(
+    image: &mut MdfFileImage,
+    obj_id: i32,
+    col: &ColumnDef,
+    is_identity: bool,
+    lay: &MdfColumnLayout,
+) -> Result<(), String> {
+    let cp = encode_syscolpar(obj_id, &col.name, col.nullable, is_identity, lay);
+    insert_into_btree_leaf(image, SYS_COLPARS_OBJ, 1, 1, &cp, |r| {
+        let tid = i32::from_le_bytes(r[4..8].try_into().unwrap());
+        let num = i16::from_le_bytes(r[8..10].try_into().unwrap());
+        let cid = i32::from_le_bytes(r[10..14].try_into().unwrap());
+        (tid, num, cid)
     })?;
+
+    let cp_nc = encode_syscolpar_nc(obj_id, lay.colid, &col.name);
+    insert_into_btree_leaf(image, SYS_COLPARS_OBJ, 2, 2, &cp_nc, |r| {
+        let tid = i32::from_le_bytes(r[1..5].try_into().unwrap());
+        let num = i16::from_le_bytes(r[5..7].try_into().unwrap());
+        let nm = extract_nc_varcol0_lower(r, 14);
+        (tid, num, nm)
+    })
+}
+
+/// Inject a user module (`V `, `P `, `FN`, `IF`, `TF`) into `sys.sysschobjs`, `sys.sysobjvalues`,
+/// and (for views) `sys.syscolpars`.
+#[allow(dead_code)]
+pub fn inject_module_with_type(
+    image: &mut MdfFileImage,
+    ids: &mut CatalogIdAllocator,
+    nsid: i32,
+    obj_type: &[u8; 2],
+    name: &str,
+    definition_sql: &str,
+    view_columns: &[ColumnDef],
+) -> Result<i32, String> {
+    let is_view = obj_type == b"V ";
+    let obj_id = ids.alloc_object_id();
+
+    let sch_rec = encode_sysschobj_module(obj_id, nsid, obj_type, name);
+    insert_sysschobj_indexes(image, &sch_rec, nsid, obj_id, name)?;
 
     let subobjid = if is_view { 0 } else { 1 };
     let ov_rec = encode_sysobjvalue_sql(obj_id, subobjid, definition_sql);
@@ -1217,21 +1223,7 @@ pub fn inject_module_with_type(
     if is_view && !view_columns.is_empty() {
         let (layouts, _) = compute_table_column_layouts(view_columns);
         for (col, lay) in view_columns.iter().zip(&layouts) {
-            let cp = encode_syscolpar(obj_id, &col.name, col.nullable, false, lay);
-            insert_into_btree_leaf(image, SYS_COLPARS_OBJ, 1, 1, &cp, |r| {
-                let tid = i32::from_le_bytes(r[4..8].try_into().unwrap());
-                let num = i16::from_le_bytes(r[8..10].try_into().unwrap());
-                let cid = i32::from_le_bytes(r[10..14].try_into().unwrap());
-                (tid, num, cid)
-            })?;
-
-            let cp_nc = encode_syscolpar_nc(obj_id, lay.colid, &col.name);
-            insert_into_btree_leaf(image, SYS_COLPARS_OBJ, 2, 2, &cp_nc, |r| {
-                let tid = i32::from_le_bytes(r[1..5].try_into().unwrap());
-                let num = i16::from_le_bytes(r[5..7].try_into().unwrap());
-                let nm = extract_nc_varcol0_lower(r, 14);
-                (tid, num, nm)
-            })?;
+            insert_syscolpar_indexes(image, obj_id, col, false, lay)?;
         }
     }
 
@@ -1329,52 +1321,11 @@ pub fn inject_user_heap_table_in_schema(
 
     // 2. Insert into sys.sysschobjs (clustered + 3 non-clustered indexes)
     let sch_rec = encode_sysschobj_table(obj_id, nsid, table.columns.len() as u32, &table.name);
-    insert_into_btree_leaf(image, SYS_SCHOBJS_OBJ, 1, 1, &sch_rec, |r| {
-        i32::from_le_bytes(r[4..8].try_into().unwrap())
-    })?;
-
-    let nc1 = encode_sysschobj_nc1(nsid, obj_id, &table.name);
-    insert_into_btree_leaf(image, SYS_SCHOBJS_OBJ, 2, 2, &nc1, |r| {
-        let nsclass = r[1];
-        let n = i32::from_le_bytes(r[2..6].try_into().unwrap());
-        let name = extract_nc_varcol0_lower(r, 10);
-        (nsclass, n, name)
-    })?;
-
-    let nc2 = encode_sysschobj_nc2(nsid, obj_id, &table.name);
-    insert_into_btree_leaf(image, SYS_SCHOBJS_OBJ, 3, 2, &nc2, |r| {
-        let n = i32::from_le_bytes(r[1..5].try_into().unwrap());
-        let nsclass = r[5];
-        let id = i32::from_le_bytes(r[6..10].try_into().unwrap());
-        let name = extract_nc_varcol0_lower(r, 10);
-        (name, n, nsclass, id)
-    })?;
-
-    let nc3 = encode_sysschobj_nc3(obj_id);
-    insert_into_btree_leaf(image, SYS_SCHOBJS_OBJ, 4, 2, &nc3, |r| {
-        let pid = i32::from_le_bytes(r[1..5].try_into().unwrap());
-        let pclass = r[5];
-        let id = i32::from_le_bytes(r[6..10].try_into().unwrap());
-        (pid, pclass, id)
-    })?;
+    insert_sysschobj_indexes(image, &sch_rec, nsid, obj_id, &table.name)?;
 
     // 3. Insert columns into sys.syscolpars (clustered + non-clustered) and sys.sysrscols
     for (i, (col, lay)) in table.columns.iter().zip(&layouts).enumerate() {
-        let cp = encode_syscolpar(obj_id, &col.name, col.nullable, col.identity.is_some(), lay);
-        insert_into_btree_leaf(image, SYS_COLPARS_OBJ, 1, 1, &cp, |r| {
-            let tid = i32::from_le_bytes(r[4..8].try_into().unwrap());
-            let num = i16::from_le_bytes(r[8..10].try_into().unwrap());
-            let cid = i32::from_le_bytes(r[10..14].try_into().unwrap());
-            (tid, num, cid)
-        })?;
-
-        let cp_nc = encode_syscolpar_nc(obj_id, lay.colid, &col.name);
-        insert_into_btree_leaf(image, SYS_COLPARS_OBJ, 2, 2, &cp_nc, |r| {
-            let tid = i32::from_le_bytes(r[1..5].try_into().unwrap());
-            let num = i16::from_le_bytes(r[5..7].try_into().unwrap());
-            let name = extract_nc_varcol0_lower(r, 14);
-            (tid, num, name)
-        })?;
+        insert_syscolpar_indexes(image, obj_id, col, col.identity.is_some(), lay)?;
 
         let rsc = encode_sysrscol(rowset_id, lay, col.nullable, (i + 1) as u32);
         insert_into_btree_leaf(image, SYS_RSCOLS_OBJ, 0, 1, &rsc, |r| {

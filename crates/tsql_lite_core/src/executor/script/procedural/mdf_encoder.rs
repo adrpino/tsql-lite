@@ -186,7 +186,7 @@ pub fn compute_table_column_layouts(columns: &[ColumnDef]) -> (Vec<MdfColumnLayo
     (layouts, fixed_cursor as u16)
 }
 
-fn encode_utf16le(s: &str) -> Vec<u8> {
+pub(crate) fn encode_utf16le(s: &str) -> Vec<u8> {
     s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
 }
 

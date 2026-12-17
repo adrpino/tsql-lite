@@ -26,10 +26,14 @@ use super::mdf_bootstrap_data::{
     SYS_IDXSTATS, SYS_ISCOLS, SYS_OBJVALUES_CORE, SYS_OWNERS, SYS_RSCOLS, SYS_ROWSETS,
     SYS_SCALARTYPES, SYS_SCHOBJS, SYS_SINGLEOBJREFS,
 };
-use super::mdf_btree::{encode_internal_child_record, BTreeAllocResult};
+use super::mdf_btree::{
+    encode_colpar_nc_root_record, encode_internal_child_record, encode_rscol_root_record,
+    encode_sysallocunit_nc_record, encode_sysallocunit_record, BTreeAllocResult,
+};
 use super::mdf_checksum::{
     apply_mdf_page_checksum, write_mdf_page_header, MdfPageHeaderSpec, MDF_FLAG_CHECKSUM,
 };
+use super::mdf_encoder::encode_utf16le;
 use super::mtf_writer::SqlLsn;
 
 const SQL_2022_DB_VERSION: u16 = 957;
@@ -54,10 +58,6 @@ pub struct BootstrapMdfSpec {
     pub creation_time: NaiveDateTime,
     pub checkpoint_lsn: SqlLsn,
     pub max_file_pages: usize,
-}
-
-fn encode_utf16le(s: &str) -> Vec<u8> {
-    s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
 }
 
 fn encode_sql_datetime_8b(dt: NaiveDateTime) -> [u8; 8] {
@@ -875,44 +875,6 @@ fn enc_sysobjvalue(v: &SysObjValueDef) -> Vec<u8> {
     rec
 }
 
-fn enc_sysallocunit_row(
-    auid: u64,
-    au_type: u8,
-    owner_id: u64,
-    status: u32,
-    fgid: u16,
-    alloc: Option<BTreeAllocResult>,
-) -> Vec<u8> {
-    let mut rec = vec![0u8; 69];
-    rec[0] = 0x10;
-    rec[2..4].copy_from_slice(&69u16.to_le_bytes());
-    rec[4..12].copy_from_slice(&auid.to_le_bytes());
-    rec[12] = au_type;
-    rec[13..21].copy_from_slice(&owner_id.to_le_bytes());
-    rec[21..25].copy_from_slice(&status.to_le_bytes());
-    rec[25..27].copy_from_slice(&fgid.to_le_bytes());
-    if let Some(a) = alloc {
-        if a.pg_first != 0 {
-            rec[27..31].copy_from_slice(&a.pg_first.to_le_bytes());
-            rec[31..33].copy_from_slice(&1u16.to_le_bytes());
-        }
-        if a.pg_root != 0 {
-            rec[33..37].copy_from_slice(&a.pg_root.to_le_bytes());
-            rec[37..39].copy_from_slice(&1u16.to_le_bytes());
-        }
-        if a.pg_first_iam != 0 {
-            rec[39..43].copy_from_slice(&a.pg_first_iam.to_le_bytes());
-            rec[43..45].copy_from_slice(&1u16.to_le_bytes());
-        }
-        rec[45..53].copy_from_slice(&a.pc_used.to_le_bytes());
-        rec[53..61].copy_from_slice(&a.pc_data.to_le_bytes());
-        rec[61..69].copy_from_slice(&a.pc_reserved.to_le_bytes());
-    }
-    rec.extend_from_slice(&11u16.to_le_bytes());
-    rec.extend_from_slice(&[0x00, 0x00]);
-    rec
-}
-
 /// Write a system B-tree with custom root-record builder and custom root level (`0` for
 /// SQL Server system clustered `idx=1` root pages, `1` for `idx=0`/`idx=2` roots).
 #[allow(clippy::too_many_arguments)]
@@ -1098,30 +1060,11 @@ fn fixed_root_builder(
 }
 
 fn rscol_root_builder(i: usize, rec: &[u8], cpid: u32) -> Vec<u8> {
-    if i == 0 {
-        encode_internal_child_record(&[0u8; 12], cpid)
-    } else {
-        // sys.sysrscols clustered key is (rsid @ 4..12, hbcolid @ 16..20)
-        let mut key = [0u8; 12];
-        key[0..8].copy_from_slice(&rec[4..12]);
-        key[8..12].copy_from_slice(&rec[16..20]);
-        encode_internal_child_record(&key, cpid)
-    }
+    encode_rscol_root_record(i == 0, rec, cpid)
 }
 
 fn colpar_nc_root_builder(_i: usize, rec: &[u8], cpid: u32) -> Vec<u8> {
-    let name_end = (u16::from_le_bytes([rec[16], rec[17]]) & 0x7FFF) as usize;
-    let name = &rec[18..name_end];
-    let mut out = Vec::with_capacity(20 + name.len());
-    out.push(0x36);
-    out.extend_from_slice(&rec[1..7]); // id (4B) + number (2B)
-    out.extend_from_slice(&cpid.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&[0x03, 0x00, 0x00, 0x01, 0x00]);
-    let end = (out.len() + 2 + name.len()) as u16;
-    out.extend_from_slice(&end.to_le_bytes());
-    out.extend_from_slice(name);
-    out
+    encode_colpar_nc_root_record(rec, cpid)
 }
 
 /// Build a complete, `DBCC CHECKDB`-clean empty SQL Server 2022 (`DatabaseVersion = 957`)
@@ -1605,7 +1548,7 @@ pub fn build_empty_sqlserver_2022_mdf(spec: &BootstrapMdfSpec) -> Result<MdfFile
     let mut au0_rows: Vec<(u64, Vec<u8>)> = Vec::with_capacity(SYS_ALLOCUNITS.len());
     let mut au2_rows: Vec<((u64, u8, u64), Vec<u8>)> = Vec::with_capacity(SYS_ALLOCUNITS.len());
     for au in SYS_ALLOCUNITS {
-        let rec = enc_sysallocunit_row(
+        let rec = encode_sysallocunit_record(
             au.auid,
             au.au_type,
             au.owner_id,
@@ -1615,13 +1558,7 @@ pub fn build_empty_sqlserver_2022_mdf(spec: &BootstrapMdfSpec) -> Result<MdfFile
         );
         au0_rows.push((au.auid, rec));
 
-        let mut nc = Vec::with_capacity(21);
-        nc.push(0x16);
-        nc.extend_from_slice(&au.owner_id.to_le_bytes());
-        nc.push(au.au_type);
-        nc.extend_from_slice(&au.auid.to_le_bytes());
-        nc.extend_from_slice(&3u16.to_le_bytes());
-        nc.push(0x00);
+        let nc = encode_sysallocunit_nc_record(au.owner_id, au.au_type, au.auid);
         au2_rows.push(((au.owner_id, au.au_type, au.auid), nc));
     }
     au0_rows.sort_by_key(|(k, _)| *k);

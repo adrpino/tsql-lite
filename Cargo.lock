@@ -1387,7 +1387,7 @@ dependencies = [
 
 [[package]]
 name = "tsql-lite-core"
-version = "0.3.29"
+version = "0.3.30"
 dependencies = [
  "aes-gcm",
  "chrono",
@@ -1397,7 +1397,6 @@ dependencies = [
  "md-5",
  "parking_lot",
  "redb",
- "regex",
  "serde",
  "serde_json",
  "sha1",
@@ -1412,14 +1411,13 @@ dependencies = [
 
 [[package]]
 name = "tsql-lite-server"
-version = "0.3.29"
+version = "0.3.30"
 dependencies = [
  "chrono",
  "env_logger",
  "log",
  "parking_lot",
  "rcgen",
- "regex",
  "rustls 0.23.46",
  "serde",
  "serde_json",
@@ -1432,7 +1430,7 @@ dependencies = [
 
 [[package]]
 name = "tsql-lite-server-test-support"
-version = "0.3.29"
+version = "0.3.30"
 dependencies = [
  "env_logger",
  "log",
@@ -1445,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "tsql-lite-wasm"
-version = "0.3.29"
+version = "0.3.30"
 dependencies = [
  "console_error_panic_hook",
  "serde_json",

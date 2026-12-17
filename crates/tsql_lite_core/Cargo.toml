@@ -17,7 +17,6 @@ persistence = ["checkpoint", "dep:redb"]
 [dependencies]
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", features = ["unbounded_depth"] }
-regex = "1.12.3"
 redb = { version = "2.1", optional = true }
 uuid = { version = "1", features = ["v4"] }
 parking_lot = "0.12"

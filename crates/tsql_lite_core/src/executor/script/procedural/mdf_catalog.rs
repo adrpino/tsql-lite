@@ -423,7 +423,8 @@ fn build_system_root_record(
             Ok((encode_internal_child_record(&key, child_pid), 1, 19))
         }
         (SYS_ROWSETS_OBJ, _) => Ok(fixed(4, 8, 1)),
-        (SYS_ALLOCUNITS_OBJ, _) => Ok(fixed(4, 8, 1)),
+        (SYS_ALLOCUNITS_OBJ, 0) => Ok(fixed(4, 8, 1)),
+        (SYS_ALLOCUNITS_OBJ, 2) => Ok(fixed(1, 17, 1)),
         (SYS_SCHOBJS_OBJ, 1) => Ok(fixed(4, 4, 0)),
         (SYS_COLPARS_OBJ, 1) => Ok(fixed(4, 10, 0)),
         (SYS_COLPARS_OBJ, 2) => {
@@ -523,24 +524,24 @@ fn update_sysallocunit_stats(
         for s in 0..slot_cnt {
             let sp = MDF_PAGE_SIZE - 2 * (s + 1);
             let off = u16::from_le_bytes([pg[sp], pg[sp + 1]]) as usize;
-            if off + 67 > MDF_PAGE_SIZE {
+            if off + 69 > MDF_PAGE_SIZE {
                 continue;
             }
             let auid = u64::from_le_bytes(pg[off + 4..off + 12].try_into().unwrap());
             if auid == target_auid {
                 if let Some(rp) = new_root_pid {
-                    pg[off + 31..off + 35].copy_from_slice(&rp.to_le_bytes());
-                    pg[off + 35..off + 37].copy_from_slice(&1u16.to_le_bytes());
+                    pg[off + 33..off + 37].copy_from_slice(&rp.to_le_bytes());
+                    pg[off + 37..off + 39].copy_from_slice(&1u16.to_le_bytes());
                 }
-                let pcused = i64::from_le_bytes(pg[off + 43..off + 51].try_into().unwrap())
+                let pcused = i64::from_le_bytes(pg[off + 45..off + 53].try_into().unwrap())
                     + delta_used;
-                let pcdata = i64::from_le_bytes(pg[off + 51..off + 59].try_into().unwrap())
+                let pcdata = i64::from_le_bytes(pg[off + 53..off + 61].try_into().unwrap())
                     + delta_data;
-                let pcres = i64::from_le_bytes(pg[off + 59..off + 67].try_into().unwrap())
+                let pcres = i64::from_le_bytes(pg[off + 61..off + 69].try_into().unwrap())
                     + delta_reserved;
-                pg[off + 43..off + 51].copy_from_slice(&pcused.to_le_bytes());
-                pg[off + 51..off + 59].copy_from_slice(&pcdata.to_le_bytes());
-                pg[off + 59..off + 67].copy_from_slice(&pcres.to_le_bytes());
+                pg[off + 45..off + 53].copy_from_slice(&pcused.to_le_bytes());
+                pg[off + 53..off + 61].copy_from_slice(&pcdata.to_le_bytes());
+                pg[off + 61..off + 69].copy_from_slice(&pcres.to_le_bytes());
                 modified = true;
                 break;
             }
@@ -1154,8 +1155,24 @@ pub fn inject_module(
     definition_sql: &str,
     view_columns: &[ColumnDef],
 ) -> Result<i32, String> {
-    let obj_id = ids.alloc_object_id();
     let obj_type = if is_view { b"V " } else { b"P " };
+    inject_module_with_type(image, ids, nsid, obj_type, name, definition_sql, view_columns)
+}
+
+/// Inject a user module (`V `, `P `, `FN`, `IF`, `TF`) into `sys.sysschobjs`, `sys.sysobjvalues`,
+/// and (for views) `sys.syscolpars`.
+#[allow(dead_code)]
+pub fn inject_module_with_type(
+    image: &mut MdfFileImage,
+    ids: &mut CatalogIdAllocator,
+    nsid: i32,
+    obj_type: &[u8; 2],
+    name: &str,
+    definition_sql: &str,
+    view_columns: &[ColumnDef],
+) -> Result<i32, String> {
+    let is_view = obj_type == b"V ";
+    let obj_id = ids.alloc_object_id();
 
     let sch_rec = encode_sysschobj_module(obj_id, nsid, obj_type, name);
     insert_into_btree_leaf(image, SYS_SCHOBJS_OBJ, 1, 1, &sch_rec, |r| {
@@ -2124,5 +2141,128 @@ mod tests {
 
         // Unknown system index returns descriptive Err
         assert!(build_system_root_record(9999, 1, false, &cp, 1).is_err());
+    }
+
+    #[test]
+    fn repro_update_sysallocunit_stats_corrupts_pgfirstiam_and_counts_on_leaf_split() {
+        use crate::catalog::{ColumnDef, TableDef};
+        use crate::executor::script::procedural::mdf_bootstrap::{
+            build_empty_sqlserver_2022_mdf, BootstrapMdfSpec,
+        };
+        use crate::executor::script::procedural::mtf_writer::SqlLsn;
+        use crate::types::DataType;
+        use chrono::NaiveDate;
+        use uuid::Uuid;
+
+        let spec = BootstrapMdfSpec {
+            database_name: "AllocUnitSplitBug".to_string(),
+            logical_data_name: "AllocUnitSplitBug".to_string(),
+            physical_data_name: "/var/opt/mssql/data/AllocUnitSplitBug.mdf".to_string(),
+            logical_log_name: "AllocUnitSplitBug_log".to_string(),
+            physical_log_name: "/var/opt/mssql/data/AllocUnitSplitBug_log.ldf".to_string(),
+            binding_id: Uuid::new_v4(),
+            family_guid: Uuid::new_v4(),
+            recovery_fork_id: Uuid::new_v4(),
+            data_file_guid: Uuid::new_v4(),
+            log_file_guid: Uuid::new_v4(),
+            creation_time: NaiveDate::from_ymd_opt(2026, 4, 16)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap(),
+            checkpoint_lsn: SqlLsn {
+                vlf: 42,
+                blk: 288,
+                slot: 1,
+            },
+            max_file_pages: 2048,
+        };
+        let mut img = build_empty_sqlserver_2022_mdf(&spec).expect("bootstrap");
+        let mut ids = CatalogIdAllocator::from_image(&img);
+
+        let read_au_row = |image: &MdfFileImage, obj_id: u32, idx_id: u16| -> (u16, u16, u16, i64, i64, i64) {
+            let target_auid: u64 = ((idx_id as u64) << 48) | ((obj_id as u64) << 16);
+            for pid in find_leaf_chain(image, SYS_ALLOCUNITS_OBJ, 0, 1) {
+                let pg = &image.pages[pid];
+                let slot_cnt = u16::from_le_bytes([pg[22], pg[23]]) as usize;
+                for s in 0..slot_cnt {
+                    let sp = MDF_PAGE_SIZE - 2 * (s + 1);
+                    let off = u16::from_le_bytes([pg[sp], pg[sp + 1]]) as usize;
+                    let auid = u64::from_le_bytes(pg[off + 4..off + 12].try_into().unwrap());
+                    if auid == target_auid {
+                        // True SQL Server sys.sysallocunits fixed layout:
+                        // pgfirst: 27..33 (pid 27..31, fid 31..33)
+                        // pgroot: 33..39 (pid 33..37, fid 37..39)
+                        // pgfirstiam: 39..45 (pid 39..43, fid 43..45)
+                        // pcused: 45..53, pcdata: 53..61, pcreserved: 61..69
+                        let pgfirst_fid = u16::from_le_bytes(pg[off + 31..off + 33].try_into().unwrap());
+                        let pgroot_fid = u16::from_le_bytes(pg[off + 37..off + 39].try_into().unwrap());
+                        let pgiam_fid = u16::from_le_bytes(pg[off + 43..off + 45].try_into().unwrap());
+                        let pcused = i64::from_le_bytes(pg[off + 45..off + 53].try_into().unwrap());
+                        let pcdata = i64::from_le_bytes(pg[off + 53..off + 61].try_into().unwrap());
+                        let pcres = i64::from_le_bytes(pg[off + 61..off + 69].try_into().unwrap());
+                        return (pgfirst_fid, pgroot_fid, pgiam_fid, pcused, pcdata, pcres);
+                    }
+                }
+            }
+            panic!("sysallocunits row not found for obj={obj_id} idx={idx_id}");
+        };
+
+        let (f_before, r_before, iam_before, used_before, data_before, _) =
+            read_au_row(&img, SYS_COLPARS_OBJ, 1);
+        assert_eq!((f_before, r_before, iam_before), (1, 1, 1));
+
+        // Force syscolpars (obj=41, idx=1) leaf split
+        for t in 0..8u32 {
+            let cols: Vec<ColumnDef> = (0..30)
+                .map(|c| col((c + 1) as u32, &format!("Col_{t}_{c:02}_Split"), DataType::Int, true))
+                .collect();
+            let tbl = TableDef {
+                id: t + 1,
+                schema_id: 1,
+                schema_name: "dbo".to_string(),
+                name: format!("SplitTbl_{t:02}"),
+                columns: cols,
+                check_constraints: vec![],
+                foreign_keys: vec![],
+                unique_constraints: vec![],
+            };
+            inject_user_heap_table_in_schema(&mut img, &mut ids, 1, &tbl, &[])
+                .expect("inject table");
+        }
+
+        let (f_after, r_after, iam_after, used_after, data_after, _) =
+            read_au_row(&img, SYS_COLPARS_OBJ, 1);
+        assert_eq!(f_after, 1, "pgfirst file_id must stay 1");
+        assert_eq!(r_after, 1, "pgroot file_id must stay 1");
+        assert_eq!(
+            iam_after, 1,
+            "pgfirstiam file_id (bytes 43..45) was corrupted by off-by-2 update_sysallocunit_stats"
+        );
+        assert!(
+            used_after > used_before && used_after < used_before + 100,
+            "pcused corrupted: before={used_before}, after={used_after}"
+        );
+        assert!(
+            data_after > data_before && data_after < data_before + 100,
+            "pcdata corrupted: before={data_before}, after={data_after}"
+        );
+    }
+
+    #[test]
+    fn repro_build_system_root_record_corrupts_sysallocunits_nc_index() {
+        let owner_rowset_id: u64 = 0x0100_0000_0005_0000;
+        let au_type: u8 = 1;
+        let auid: u64 = 0x0001_0000_00E0_0000;
+        let nc_rec = encode_sysallocunit_nc(owner_rowset_id, au_type, auid);
+
+        // Non-clustered index idx=2 key is (owner_rowset_id @ 1..9, au_type @ 9, auid @ 10..18)
+        let (sep_rec, _lvl, _pmin) =
+            build_system_root_record(SYS_ALLOCUNITS_OBJ, 2, false, &nc_rec, 99)
+                .expect("build separator");
+        assert_eq!(
+            &sep_rec[1..9],
+            &owner_rowset_id.to_le_bytes(),
+            "sysallocunits idx=2 separator must start with owner_rowset_id (rec[1..9]), not rec[4..12]"
+        );
     }
 }

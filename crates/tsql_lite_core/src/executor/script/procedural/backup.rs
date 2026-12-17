@@ -770,7 +770,7 @@ impl<'a> ScriptExecutor<'a> {
                     .record_database_backup(&db_name, stmt.differential, stmt.copy_only)?;
 
             let files = self.catalog.get_database_files(&db_name);
-            let base_blk = catalog_lsn_to_sql_blk(checkpoint_lsn);
+            let ckpt_sql_lsn = catalog_lsn_to_sql_lsn(checkpoint_lsn);
             let db_backup_sql_lsn = catalog_lsn_to_sql_lsn(database_backup_lsn);
             let data_file = files.iter().find(|f| f.file_type.eq_ignore_ascii_case("D"));
             let log_file = files.iter().find(|f| f.file_type.eq_ignore_ascii_case("L"));
@@ -778,8 +778,8 @@ impl<'a> ScriptExecutor<'a> {
                 backup_name,
                 backup_description,
                 is_differential: stmt.differential,
-                vlf_seq: 42,
-                base_blk,
+                vlf_seq: ckpt_sql_lsn.vlf,
+                base_blk: ckpt_sql_lsn.blk,
                 database_backup_lsn: db_backup_sql_lsn,
                 user_name: ctx
                     .metadata
@@ -1422,22 +1422,31 @@ impl<'a> ScriptExecutor<'a> {
     }
 }
 
+/// Maximum number of 32-sector backup slots that fit inside VLF 0 (`0x001F_0000` bytes = 3968
+/// sectors) starting at block 288 without `active_end_offset` overflowing VLF 0 (`0x1F_2000`).
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+const BACKUP_SLOTS_PER_VLF: u64 = 114;
+
 /// Pure mapping from internal catalog backup LSN counter to a deterministic SQL Server
-/// 32-bit log block number (`base_blk`) starting at block 288 in VLF 42.
+/// 32-bit log block number (`base_blk`) within a VLF (`288..=3904`).
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 fn catalog_lsn_to_sql_blk(lsn: u64) -> u32 {
     let seq = lsn.saturating_sub(37_000_000_000_000_000) / 2;
-    288u32.saturating_add((seq as u32).saturating_mul(32))
+    let slot_in_vlf = (seq % BACKUP_SLOTS_PER_VLF) as u32;
+    288u32 + slot_in_vlf * 32
 }
 
-/// Pure mapping from internal catalog backup LSN counter to a SQL Server 10-byte `SqlLsn`.
+/// Pure mapping from internal catalog backup LSN counter to a monotonic SQL Server 10-byte
+/// `SqlLsn`, advancing `vlf` whenever `base_blk` wraps within VLF 0's sector budget.
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 fn catalog_lsn_to_sql_lsn(lsn: u64) -> super::mtf_writer::SqlLsn {
     if lsn == 0 {
         super::mtf_writer::SqlLsn::ZERO
     } else {
+        let seq = lsn.saturating_sub(37_000_000_000_000_000) / 2;
+        let vlf_offset = (seq / BACKUP_SLOTS_PER_VLF) as u32;
         super::mtf_writer::SqlLsn {
-            vlf: 42,
+            vlf: 42u32.saturating_add(vlf_offset),
             blk: catalog_lsn_to_sql_blk(lsn),
             slot: 1,
         }
@@ -1473,6 +1482,29 @@ mod lsn_mapping_tests {
                 blk: b2,
                 slot: 1
             }
+        );
+    }
+
+    #[test]
+    fn repro_catalog_lsn_to_sql_blk_overflows_vlf0_after_114_backups() {
+        use crate::executor::script::procedural::mdf_log::build_clean_checkpoint_log;
+        use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+
+        let ts = NaiveDateTime::new(
+            NaiveDate::from_ymd_opt(2026, 4, 16).unwrap(),
+            NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+        );
+        // 120th backup in a session
+        let ckpt_lsn_120 = 37_000_000_000_000_001u64 + 120 * 2;
+        let base_blk = catalog_lsn_to_sql_blk(ckpt_lsn_120);
+        let vlf0_offset = 0x2000u64;
+        let vlf0_size = 0x001F_0000u64;
+        let pure_log = build_clean_checkpoint_log(42, base_blk, vlf0_offset, ts);
+        assert!(
+            pure_log.active_end_offset <= vlf0_offset + vlf0_size,
+            "active_end_offset (0x{:X}) overflows VLF 0 end (0x{:X}) at backup #120 (base_blk={base_blk})",
+            pure_log.active_end_offset,
+            vlf0_offset + vlf0_size
         );
     }
 }

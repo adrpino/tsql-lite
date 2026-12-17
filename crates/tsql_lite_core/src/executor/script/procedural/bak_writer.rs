@@ -20,7 +20,8 @@ use crate::storage::StoredRow;
 use super::mdf::MDF_PAGE_SIZE;
 use super::mdf_bootstrap::{build_empty_sqlserver_2022_mdf, BootstrapMdfSpec};
 use super::mdf_catalog::{
-    inject_custom_schema, inject_module, inject_user_heap_table_in_schema, CatalogIdAllocator,
+    inject_custom_schema, inject_module, inject_module_with_type,
+    inject_user_heap_table_in_schema, CatalogIdAllocator,
 };
 use super::mdf_log::build_clean_checkpoint_log;
 use super::mtf_writer::{build_mtf_backup, MtfBackupSpec, MtfFileEntry, MtfVlfEntry, SqlLsn};
@@ -107,12 +108,39 @@ pub fn export_database_to_sqlserver_bak_with_options(
         .clone()
         .unwrap_or_else(|| format!("/var/opt/mssql/data/{}.ldf", logical_log));
 
-    // Estimate required file size (minimum 8 MiB = 1024 pages, scaling up for large tables)
+    // Estimate required file size (minimum 8 MiB = 1024 pages, scaling up for large rows/LOBs)
     let approx_row_bytes: usize = table_rows
         .values()
-        .map(|rows| rows.iter().filter(|r| !r.deleted).count() * 256)
+        .map(|rows| {
+            rows.iter()
+                .filter(|r| !r.deleted)
+                .map(|r| {
+                    let val_bytes: usize = r
+                        .values
+                        .iter()
+                        .map(|v| match v {
+                            crate::types::Value::NVarChar(s) | crate::types::Value::NChar(s) => {
+                                s.encode_utf16().count() * 2
+                            }
+                            crate::types::Value::VarChar(s) | crate::types::Value::Char(s) => {
+                                s.len()
+                            }
+                            crate::types::Value::VarBinary(b) | crate::types::Value::Binary(b) => {
+                                b.len()
+                            }
+                            crate::types::Value::Vector(v) => v.len() * 12,
+                            _ => 16,
+                        })
+                        .sum();
+                    val_bytes.max(64) + 32
+                })
+                .sum::<usize>()
+        })
         .sum();
-    let needed_pages = (640 + approx_row_bytes / 4096).next_multiple_of(128).max(1024);
+    // Account for ~15% page/LOB framing + uniform extent rounding overhead
+    let needed_pages = (640 + (approx_row_bytes / 6000) + table_rows.len() * 16)
+        .next_multiple_of(128)
+        .max(1024);
     let max_file_pages = needed_pages.min(8000); // stays within single PFS interval (8088 pages = ~62 MiB)
     let file_size_bytes = (max_file_pages as u64) * (MDF_PAGE_SIZE as u64);
 
@@ -232,7 +260,13 @@ pub fn export_database_to_sqlserver_bak_with_options(
         }
         let schema = logical_schema_name(&r.schema);
         let nsid = *schema_ids.get(&schema.to_ascii_lowercase()).unwrap_or(&1);
-        inject_module(&mut image, &mut ids, nsid, false, &r.name, def, &[])?;
+        let obj_type: &[u8; 2] = match r.kind.sql_type_code() {
+            "FN" => b"FN",
+            "IF" => b"IF",
+            "TF" => b"TF",
+            _ => b"P ",
+        };
+        inject_module_with_type(&mut image, &mut ids, nsid, obj_type, &r.name, def, &[])?;
     }
 
     // 6. Wrap MDF + pure-Rust LDF into MTF 1.0 `.bak`
@@ -609,5 +643,141 @@ mod tests {
         assert_eq!(out_rows.len(), 1);
         assert_eq!(out_rows[0].values[0], Value::Int(7));
         assert_eq!(out_rows[0].values[1], Value::NVarChar("ok".to_string()));
+    }
+
+    #[test]
+    fn repro_large_lob_table_exceeds_underestimated_max_file_pages() {
+        // 200 rows x 50KB NVARCHAR(MAX) = ~10 MiB LOB data (well below the 62 MiB / 8000-page cap),
+        // but approx_row_bytes estimates 200 * 256 = 51KB and caps max_file_pages at 1024 (8 MiB).
+        let tbl = TableDef {
+            id: 1,
+            schema_id: 1,
+            schema_name: "dbo".to_string(),
+            name: "BigLobs".to_string(),
+            columns: vec![
+                col(1, "Id", DataType::Int, false),
+                col(2, "Body", DataType::NVarChar { max_len: u16::MAX }, true),
+            ],
+            check_constraints: vec![],
+            foreign_keys: vec![],
+            unique_constraints: vec![],
+        };
+        let snapshot = DatabaseCatalogSnapshot {
+            source_database: "LobScaleDb".to_string(),
+            source_is_user_db: true,
+            compatibility_level: 160,
+            recovery_model: "SIMPLE".to_string(),
+            read_committed_snapshot: false,
+            allow_snapshot_isolation: false,
+            schemas: vec!["dbo".to_string()],
+            tables: vec![tbl],
+            indexes: vec![],
+            views: vec![],
+            routines: vec![],
+            triggers: vec![],
+            sequences: vec![],
+            synonyms: vec![],
+        };
+        let payload = "X".repeat(25_000); // 50KB UTF-16LE per row
+        let mut rows = HashMap::new();
+        rows.insert(
+            1,
+            (0..200i32)
+                .map(|i| StoredRow {
+                    deleted: false,
+                    values: vec![Value::Int(i), Value::NVarChar(payload.clone())],
+                })
+                .collect(),
+        );
+        let ts = NaiveDateTime::new(
+            NaiveDate::from_ymd_opt(2026, 4, 16).unwrap(),
+            NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+        );
+        let res = export_database_to_sqlserver_bak(&snapshot, &rows, ts);
+        assert!(
+            res.is_ok(),
+            "10 MiB LOB export failed due to underestimated max_file_pages: {:?}",
+            res.err()
+        );
+    }
+
+    #[test]
+    fn repro_scalar_function_exported_as_stored_procedure_type_p() {
+        use crate::ast::{Expr, FunctionBody};
+        use crate::catalog::{RoutineDef, RoutineKind};
+        use crate::executor::script::procedural::mdf::collect_mdf_pages_map;
+
+        let func = RoutineDef {
+            object_id: 100,
+            schema: "dbo".to_string(),
+            name: "AddOne".to_string(),
+            params: vec![],
+            kind: RoutineKind::Function {
+                returns: None,
+                body: Box::new(FunctionBody::ScalarReturn(Expr::Integer(1))),
+            },
+            definition_sql: "CREATE FUNCTION dbo.AddOne() RETURNS INT AS BEGIN RETURN 1 END"
+                .to_string(),
+            is_schema_bound: false,
+        };
+        let snapshot = DatabaseCatalogSnapshot {
+            source_database: "FuncDb".to_string(),
+            source_is_user_db: true,
+            compatibility_level: 160,
+            recovery_model: "SIMPLE".to_string(),
+            read_committed_snapshot: false,
+            allow_snapshot_isolation: false,
+            schemas: vec!["dbo".to_string()],
+            tables: vec![],
+            indexes: vec![],
+            views: vec![],
+            routines: vec![func],
+            triggers: vec![],
+            sequences: vec![],
+            synonyms: vec![],
+        };
+        let ts = NaiveDateTime::new(
+            NaiveDate::from_ymd_opt(2026, 4, 16).unwrap(),
+            NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+        );
+        let bak = export_database_to_sqlserver_bak(&snapshot, &HashMap::new(), ts).unwrap();
+        let parsed = parse_mtf_backup(&bak);
+        let page_map = collect_mdf_pages_map(&parsed.sets[0].mqda_streams);
+
+        // Find AddOne in sys.sysschobjs (obj=34, page_type=1, idx=1)
+        let needle: Vec<u8> = "AddOne"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let mut found_type: Option<[u8; 2]> = None;
+        for pg in page_map.values() {
+            if pg[0] == 1
+                && pg[1] == 1
+                && u32::from_le_bytes(pg[24..28].try_into().unwrap()) == 34
+            {
+                let slots = u16::from_le_bytes([pg[22], pg[23]]) as usize;
+                for s in 0..slots {
+                    let sp = 8192 - 2 * (s + 1);
+                    let off = u16::from_le_bytes([pg[sp], pg[sp + 1]]) as usize;
+                    // In sys.sysschobjs, fixed_end = 48, var_cnt = 1 at 52..54, var_end0 at 54..56, name at 56..var_end0
+                    if off + 56 > 8192 {
+                        continue;
+                    }
+                    let var_end0 =
+                        (u16::from_le_bytes([pg[off + 54], pg[off + 55]]) & 0x7FFF) as usize;
+                    if off + var_end0 <= 8192 && var_end0 >= 56 && &pg[off + 56..off + var_end0] == needle.as_slice() {
+                        // In sys.sysschobjs fixed layout, `type` (CHAR(2)) is at offset 17..19
+                        found_type = Some([pg[off + 17], pg[off + 18]]);
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            found_type,
+            Some(*b"FN"),
+            "scalar function AddOne was exported with wrong sys.sysschobjs type: {:?}",
+            found_type.map(|t| String::from_utf8_lossy(&t).into_owned())
+        );
     }
 }

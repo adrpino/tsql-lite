@@ -268,9 +268,8 @@ fn encode_sql_datetimeoffset(raw: &str, scale: u8) -> Option<Vec<u8>> {
         (stripped.trim(), 0)
     } else if let Some(stripped) = s.strip_suffix('z') {
         (stripped.trim(), 0)
-    } else {
-        // Find trailing +HH:MM or -HH:MM
-        let sign_pos = s.rfind(['+', '-'])?;
+    } else if let Some(sign_pos) = s.rfind(['+', '-']).filter(|&pos| pos >= 10) {
+        // Trailing +HH:MM or -HH:MM after the YYYY-MM-DD date prefix
         let tz = &s[sign_pos..];
         if tz.len() < 6 {
             return None;
@@ -279,6 +278,8 @@ fn encode_sql_datetimeoffset(raw: &str, scale: u8) -> Option<Vec<u8>> {
         let hh: i16 = tz[1..3].parse().ok()?;
         let mm: i16 = tz[4..6].parse().ok()?;
         (s[..sign_pos].trim(), sign * (hh * 60 + mm))
+    } else {
+        (s, 0)
     };
 
     let normalized = dt_part.replace('T', " ");
@@ -479,7 +480,7 @@ pub fn encode_primary_record_with_lobs(
     let bitmap_len = num_cols.div_ceil(8);
     let mut fixed = vec![0u8; fixed_end as usize];
     let mut null_bitmap = vec![0u8; bitmap_len];
-    let mut var_payloads: Vec<(Vec<u8>, bool)> = Vec::new(); // (bytes, is_complex_ptr)
+    let mut var_payloads: Vec<(Vec<u8>, bool, bool)> = Vec::new(); // (bytes, is_complex_ptr, is_max)
 
     for (i, lay) in layouts.iter().enumerate() {
         let val = values.get(i).unwrap_or(&Value::Null);
@@ -487,7 +488,7 @@ pub fn encode_primary_record_with_lobs(
         if is_null {
             null_bitmap[i / 8] |= 1u8 << (i % 8);
             if lay.is_var {
-                var_payloads.push((Vec::new(), false));
+                var_payloads.push((Vec::new(), false, lay.is_max));
             }
             continue;
         }
@@ -579,23 +580,49 @@ pub fn encode_primary_record_with_lobs(
                 (231, Value::NVarChar(s) | Value::NChar(s) | Value::VarChar(s) | Value::Char(s)) => {
                     encode_utf16le(s)
                 }
+                (231, other) => encode_utf16le(&other.to_string_value()),
                 (165, Value::VarBinary(b) | Value::Binary(b)) => b.clone(),
                 _ => Vec::new(),
             };
             if lay.is_max && bytes.len() > 2000 {
                 if let Some((ref mut img, ref mut lob_w)) = lob_ctx {
                     let ptr = lob_w.write_lob_value(img, &bytes)?;
-                    var_payloads.push((ptr, true));
+                    var_payloads.push((ptr, true, true));
                 } else {
-                    var_payloads.push((bytes, false));
+                    var_payloads.push((bytes, false, true));
                 }
             } else {
-                var_payloads.push((bytes, false));
+                var_payloads.push((bytes, false, lay.is_max));
             }
         }
     }
 
-    let has_var_cols = !var_payloads.is_empty() && var_payloads.iter().any(|(v, _)| !v.is_empty());
+    // If multiple MAX columns each <= 2000B still push the total row over 8060 bytes,
+    // iteratively spill the largest inline MAX column(s) to TEXT_MIX LOB pages.
+    const MDF_MAX_INLINE_ROW_BYTES: usize = 8060;
+    if let Some((ref mut img, ref mut lob_w)) = lob_ctx {
+        loop {
+            let var_bytes: usize = var_payloads.iter().map(|(v, _, _)| v.len()).sum();
+            let est_len = fixed.len() + 2 + null_bitmap.len() + 2 + var_payloads.len() * 2 + var_bytes;
+            if est_len <= MDF_MAX_INLINE_ROW_BYTES {
+                break;
+            }
+            let largest_idx = var_payloads
+                .iter()
+                .enumerate()
+                .filter(|(_, (v, is_complex, is_max))| *is_max && !*is_complex && v.len() > 24)
+                .max_by_key(|(_, (v, _, _))| v.len())
+                .map(|(idx, _)| idx);
+            let Some(idx) = largest_idx else {
+                break;
+            };
+            let payload = std::mem::take(&mut var_payloads[idx].0);
+            let ptr = lob_w.write_lob_value(img, &payload)?;
+            var_payloads[idx] = (ptr, true, true);
+        }
+    }
+
+    let has_var_cols = !var_payloads.is_empty() && var_payloads.iter().any(|(v, _, _)| !v.is_empty());
     let mut status_a = 0x10u8; // has null bitmap
     if has_var_cols {
         status_a |= 0x20;
@@ -609,17 +636,17 @@ pub fn encode_primary_record_with_lobs(
     rec.extend_from_slice(&null_bitmap);
 
     if has_var_cols {
-        while var_payloads.last().is_some_and(|(v, _)| v.is_empty()) {
+        while var_payloads.last().is_some_and(|(v, _, _)| v.is_empty()) {
             var_payloads.pop();
         }
         rec.extend_from_slice(&(var_payloads.len() as u16).to_le_bytes());
         let mut end = rec.len() + var_payloads.len() * 2;
-        for (vp, is_complex) in &var_payloads {
+        for (vp, is_complex, _) in &var_payloads {
             end += vp.len();
             let raw_off = (end as u16) | if *is_complex { 0x8000 } else { 0 };
             rec.extend_from_slice(&raw_off.to_le_bytes());
         }
-        for (vp, _) in &var_payloads {
+        for (vp, _, _) in &var_payloads {
             rec.extend_from_slice(vp);
         }
     }
@@ -698,7 +725,15 @@ pub fn write_heap_data_pages(
         img.set_pfs_byte(pid as usize, PFS_ALLOCATED_UNIFORM | pfs_fullness_code(used));
     };
 
+    const MAX_REC_BYTES: usize = MDF_PAGE_SIZE - MDF_HEADER_SIZE - 2;
     for rec in records {
+        if rec.len() > MAX_REC_BYTES {
+            return Err(format!(
+                "Encoded row ({} bytes) exceeds maximum 8KB MDF page capacity ({} bytes)",
+                rec.len(),
+                MAX_REC_BYTES
+            ));
+        }
         let need = rec.len() + 2; // record bytes + 2B slot entry
         let avail = MDF_PAGE_SIZE - cursor - slots.len() * 2;
         if need > avail && !slots.is_empty() {
@@ -825,5 +860,63 @@ mod tests {
         }
         assert_eq!(resolve_complex_var_column(&ptr_l0, &pmap).as_deref(), Some(payload_l0.as_slice()));
         assert_eq!(resolve_complex_var_column(&ptr_l1, &pmap).as_deref(), Some(payload_l1.as_slice()));
+    }
+
+    #[test]
+    fn repro_write_heap_data_pages_panics_on_record_over_8kb() {
+        use crate::executor::script::procedural::mdf_alloc::EXTENT_BITMAP_OFFSET;
+        // 5 NVARCHAR(MAX) columns each with 950 chars = 1900 bytes UTF-16LE (<= 2000B threshold,
+        // so none spill to LOB), producing a ~9550-byte inline record that overflows an 8KB page.
+        let cols: Vec<ColumnDef> = (1..=5)
+            .map(|i| col(i, &format!("C{i}"), DataType::NVarChar { max_len: u16::MAX }, true))
+            .collect();
+        let (layouts, fixed_end) = compute_table_column_layouts(&cols);
+
+        let mut raw = vec![0u8; 16 * MDF_PAGE_SIZE];
+        for ext in 2..128usize {
+            raw[2 * MDF_PAGE_SIZE + EXTENT_BITMAP_OFFSET + ext / 8] |= 1u8 << (ext % 8);
+        }
+        let mut img = MdfFileImage::from_contiguous_bytes(&raw, 1024).expect("img");
+        let mut lob_w = MdfLobWriter::new(224, 256);
+
+        let vals = vec![Value::NVarChar("A".repeat(950)); 5];
+        let rec = encode_primary_record_with_lobs(
+            &layouts,
+            fixed_end,
+            &vals,
+            Some((&mut img, &mut lob_w)),
+        )
+        .expect("encode row");
+
+        // Should either spill to LOB to fit on an 8KB page or return Err, never panic
+        let res = write_heap_data_pages(&mut img, 224, 0, fixed_end, &[rec]);
+        assert!(res.is_ok(), "expected row with MAX columns to spill and fit: {res:?}");
+    }
+
+    #[test]
+    fn repro_datetimeoffset_without_offset_silently_becomes_null() {
+        // DateTimeOffset without explicit +/-HH:MM offset matches '-' in YYYY-MM-DD and returns None
+        assert!(
+            encode_sql_datetimeoffset("2026-04-16 12:00:00", 7).is_some(),
+            "ISO timestamp without offset should not silently become NULL"
+        );
+    }
+
+    #[test]
+    fn repro_vector_value_silently_erased_to_empty_bytes() {
+        // DataType::Vector silently encodes to empty string instead of preserving data or erroring
+        let cols = vec![col(1, "Emb", DataType::Vector { dimensions: 3 }, false)];
+        let (layouts, fixed_end) = compute_table_column_layouts(&cols);
+        let rec = encode_primary_record(
+            &layouts,
+            fixed_end,
+            &[Value::Vector(vec![1.0f32.to_bits(), 2.0f32.to_bits(), 3.0f32.to_bits()])],
+        );
+        // Header (4) + null_cnt (2) + null_bm (1) + var_cnt (2) + var_off (2) = 11 bytes if empty
+        assert!(
+            rec.len() > 11,
+            "Value::Vector was silently erased to empty bytes (rec.len() == {})",
+            rec.len()
+        );
     }
 }

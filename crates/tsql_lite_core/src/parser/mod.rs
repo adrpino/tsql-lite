@@ -352,7 +352,7 @@ fn split_top_level_semicolon_statements(sql: &str) -> Vec<&str> {
             }
             let word = &sql[word_start..i];
             if word.eq_ignore_ascii_case("BEGIN") {
-                // Do not treat `BEGIN TRAN` / `BEGIN TRANSACTION` as a block opener
+                // Do not treat `BEGIN TRAN` / `BEGIN TRANSACTION` / `BEGIN DISTRIBUTED ...` as a block opener
                 let rest = sql[i..].trim_start();
                 let next_word = rest
                     .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -360,9 +360,12 @@ fn split_top_level_semicolon_statements(sql: &str) -> Vec<&str> {
                     .unwrap_or("");
                 if !next_word.eq_ignore_ascii_case("TRAN")
                     && !next_word.eq_ignore_ascii_case("TRANSACTION")
+                    && !next_word.eq_ignore_ascii_case("DISTRIBUTED")
                 {
                     begin_depth += 1;
                 }
+            } else if word.eq_ignore_ascii_case("CASE") {
+                begin_depth += 1;
             } else if word.eq_ignore_ascii_case("END") {
                 begin_depth = begin_depth.saturating_sub(1);
             }
@@ -433,5 +436,16 @@ mod split_tests {
         assert!(parts[1].ends_with("END"));
         assert_eq!(parts[2], "BEGIN TRANSACTION");
         assert_eq!(parts[3], "CREATE VIEW dbo.V AS SELECT 1 AS X");
+    }
+
+    #[test]
+    fn repro_split_top_level_semicolon_breaks_on_case_end() {
+        let sql = "CREATE PROCEDURE dbo.P AS BEGIN SELECT CASE WHEN 1=1 THEN 1 END; SELECT 2; END;";
+        let parts = split_top_level_semicolon_statements(sql);
+        assert_eq!(
+            parts.len(),
+            1,
+            "CASE ... END must not close BEGIN ... END block; got {parts:?}"
+        );
     }
 }

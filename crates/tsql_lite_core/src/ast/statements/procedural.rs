@@ -292,6 +292,8 @@ pub struct RestoreDatabaseStmt {
     pub replace: bool,
     pub recovery: bool,
     pub checksum: bool,
+    #[cfg_attr(feature = "checkpoint", serde(default))]
+    pub file_number: Option<Expr>,
     pub moves: Vec<RestoreMoveClause>,
 }
 
@@ -309,6 +311,8 @@ pub struct RestoreInspectStmt {
     pub kind: RestoreInspectKind,
     pub disk_path: Expr,
     pub checksum: bool,
+    #[cfg_attr(feature = "checkpoint", serde(default))]
+    pub file_number: Option<Expr>,
 }
 
 #[derive(Debug, Clone)]

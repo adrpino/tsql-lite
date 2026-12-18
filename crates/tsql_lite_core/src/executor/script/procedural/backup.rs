@@ -365,7 +365,71 @@ fn headeronly_schema() -> (Vec<String>, Vec<DataType>, Vec<bool>) {
 }
 
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
-fn headeronly_result(parsed: ParsedBackup) -> QueryResult {
+fn eval_file_number(
+    exec: &ScriptExecutor<'_>,
+    expr: Option<&crate::ast::Expr>,
+    ctx: &mut ExecutionContext<'_>,
+    cmd: &str,
+) -> Result<Option<usize>, DbError> {
+    let Some(e) = expr else {
+        return Ok(None);
+    };
+    let val = eval_expr(e, &[], ctx, exec.catalog, exec.storage, exec.clock)?;
+    let n = val.to_integer_i64().ok_or_else(|| {
+        msg_3013(cmd, "FILE option must be a positive integer.")
+    })?;
+    if n < 1 {
+        return Err(DbError::Custom {
+            class: 16,
+            number: 3250,
+            message: format!(
+                "The value '{}' is not within range for the FILE parameter.",
+                n
+            ),
+        });
+    }
+    Ok(Some(n as usize))
+}
+
+/// Pure function: resolve 1-based `FILE = N` backup-set index into `sets`.
+/// Matches explicit `set.position == target` first, falling back to `target - 1`.
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+fn select_mtf_set_index(
+    sets: &[super::mtf::MtfBackupSet],
+    file_number: Option<usize>,
+) -> Result<usize, DbError> {
+    let target = file_number.unwrap_or(1);
+    if target == 0 || sets.is_empty() {
+        return Err(DbError::Custom {
+            class: 16,
+            number: 3250,
+            message: format!(
+                "Cannot find backup set at position {} on the media (media contains {} backup set(s)).",
+                target,
+                sets.len()
+            ),
+        });
+    }
+    if let Some(idx) = sets.iter().position(|s| s.position as usize == target) {
+        return Ok(idx);
+    }
+    if target <= sets.len() {
+        Ok(target - 1)
+    } else {
+        Err(DbError::Custom {
+            class: 16,
+            number: 3250,
+            message: format!(
+                "Cannot find backup set at position {} on the media (media contains {} backup set(s)).",
+                target,
+                sets.len()
+            ),
+        })
+    }
+}
+
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+fn headeronly_result(parsed: ParsedBackup, file_number: Option<usize>) -> Result<QueryResult, DbError> {
     let (columns, column_types, column_nullabilities) = headeronly_schema();
     let rows = match parsed {
         ParsedBackup::Incomplete => {
@@ -379,8 +443,14 @@ fn headeronly_result(parsed: ParsedBackup) -> QueryResult {
             vec![r]
         }
         ParsedBackup::Mtf(mtf) => {
-            let mut out = Vec::with_capacity(mtf.sets.len());
-            for set in mtf.sets {
+            let selected_sets: Vec<super::mtf::MtfBackupSet> = if let Some(n) = file_number {
+                let idx = select_mtf_set_index(&mtf.sets, Some(n))?;
+                vec![mtf.sets[idx].clone()]
+            } else {
+                mtf.sets
+            };
+            let mut out = Vec::with_capacity(selected_sets.len());
+            for set in selected_sets {
                 let mut r = vec![Value::Null; columns.len()];
                 let type_desc = match set.backup_type {
                     5 => "Database Differential",
@@ -437,6 +507,18 @@ fn headeronly_result(parsed: ParsedBackup) -> QueryResult {
             out
         }
         ParsedBackup::Bacpac { meta, .. } => {
+            if let Some(n) = file_number {
+                if n != 1 {
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 3250,
+                        message: format!(
+                            "Cannot find backup set at position {} on the media (media contains 1 backup set(s)).",
+                            n
+                        ),
+                    });
+                }
+            }
             let mut r = vec![Value::Null; columns.len()];
             r[0] = Value::NVarChar(format!("{}-BACPAC", meta.database_name));
             r[1] = Value::NVarChar(format!(
@@ -456,6 +538,18 @@ fn headeronly_result(parsed: ParsedBackup) -> QueryResult {
             vec![r]
         }
         ParsedBackup::Complete { header, .. } => {
+            if let Some(n) = file_number {
+                if n != 1 {
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 3250,
+                        message: format!(
+                            "Cannot find backup set at position {} on the media (media contains 1 backup set(s)).",
+                            n
+                        ),
+                    });
+                }
+            }
             let type_desc = match header.backup_type {
                 5 => "Database Differential",
                 _ => "Database",
@@ -541,14 +635,14 @@ fn headeronly_result(parsed: ParsedBackup) -> QueryResult {
             ]]
         }
     };
-    QueryResult {
+    Ok(QueryResult {
         columns,
         column_types,
         column_nullabilities,
         rows,
         return_status: None,
         is_procedure: false,
-    }
+    })
 }
 
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
@@ -847,16 +941,29 @@ impl<'a> ScriptExecutor<'a> {
                 RestoreInspectKind::FilelistOnly => "RESTORE FILELISTONLY",
                 RestoreInspectKind::VerifyOnly => "RESTORE VERIFYONLY",
             };
+            let file_number = eval_file_number(self, stmt.file_number.as_ref(), ctx, cmd)?;
 
             let parsed = read_and_validate_backup(&disk_path, cmd)?;
             match stmt.kind {
                 RestoreInspectKind::HeaderOnly => {
-                    let res = headeronly_result(parsed);
+                    let res = headeronly_result(parsed, file_number)?;
                     ctx.set_last_rowcount(res.rows.len());
                     Ok(Some(res))
                 }
                 RestoreInspectKind::FilelistOnly => match parsed {
                     ParsedBackup::Complete { header, .. } => {
+                        if let Some(n) = file_number {
+                            if n != 1 {
+                                return Err(DbError::Custom {
+                                    class: 16,
+                                    number: 3250,
+                                    message: format!(
+                                        "Cannot find backup set at position {} on the media (media contains 1 backup set(s)).",
+                                        n
+                                    ),
+                                });
+                            }
+                        }
                         let res = filelistonly_result_from_files(
                             &header.files,
                             header.backup_type,
@@ -875,23 +982,30 @@ impl<'a> ScriptExecutor<'a> {
                                 }),
                             ));
                         }
-                        let (files, btype, base_lsn, bsize) = mtf
-                            .sets
-                            .first()
-                            .map(|s| {
-                                (
-                                    s.files.as_slice(),
-                                    s.backup_type,
-                                    s.database_backup_lsn.unwrap_or(0) as u64,
-                                    s.backup_size,
-                                )
-                            })
-                            .unwrap_or((&[], 1, 0, 0));
-                        let res = filelistonly_result_from_files(files, btype, base_lsn, bsize);
+                        let set_idx = select_mtf_set_index(&mtf.sets, file_number)?;
+                        let set = &mtf.sets[set_idx];
+                        let res = filelistonly_result_from_files(
+                            set.files.as_slice(),
+                            set.backup_type,
+                            set.database_backup_lsn.unwrap_or(0) as u64,
+                            set.backup_size,
+                        );
                         ctx.set_last_rowcount(res.rows.len());
                         Ok(Some(res))
                     }
                     ParsedBackup::Bacpac { meta, .. } => {
+                        if let Some(n) = file_number {
+                            if n != 1 {
+                                return Err(DbError::Custom {
+                                    class: 16,
+                                    number: 3250,
+                                    message: format!(
+                                        "Cannot find backup set at position {} on the media (media contains 1 backup set(s)).",
+                                        n
+                                    ),
+                                });
+                            }
+                        }
                         let res = filelistonly_result_from_files(
                             &[],
                             1,
@@ -911,6 +1025,18 @@ impl<'a> ScriptExecutor<'a> {
                         header,
                         payload_bytes,
                     } => {
+                        if let Some(n) = file_number {
+                            if n != 1 {
+                                return Err(DbError::Custom {
+                                    class: 16,
+                                    number: 3250,
+                                    message: format!(
+                                        "Cannot find backup set at position {} on the media (media contains 1 backup set(s)).",
+                                        n
+                                    ),
+                                });
+                            }
+                        }
                         // Fully decompress & deserialize to verify stream integrity
                         let _ = decode_payload(&header, &payload_bytes, cmd)?;
                         ctx.set_last_rowcount(0);
@@ -925,10 +1051,23 @@ impl<'a> ScriptExecutor<'a> {
                                 }),
                             ));
                         }
+                        let _ = select_mtf_set_index(&mtf.sets, file_number)?;
                         ctx.set_last_rowcount(0);
                         Ok(None)
                     }
                     ParsedBackup::Bacpac { meta, .. } => {
+                        if let Some(n) = file_number {
+                            if n != 1 {
+                                return Err(DbError::Custom {
+                                    class: 16,
+                                    number: 3250,
+                                    message: format!(
+                                        "Cannot find backup set at position {} on the media (media contains 1 backup set(s)).",
+                                        n
+                                    ),
+                                });
+                            }
+                        }
                         if !meta.model_sha256_valid {
                             return Err(msg_3013(
                                 cmd,
@@ -1018,6 +1157,12 @@ impl<'a> ScriptExecutor<'a> {
                 return Ok(None);
             };
             let disk_path = eval_string_expr(self, disk_expr, ctx, "RESTORE DISK path")?;
+            let file_number = eval_file_number(
+                self,
+                stmt.file_number.as_ref(),
+                ctx,
+                "RESTORE DATABASE",
+            )?;
 
             let mut move_map: Vec<(String, String)> = Vec::with_capacity(stmt.moves.len());
             for mv in &stmt.moves {
@@ -1034,10 +1179,22 @@ impl<'a> ScriptExecutor<'a> {
                     header,
                     payload_bytes,
                 } => {
+                    if let Some(n) = file_number {
+                        if n != 1 {
+                            return Err(DbError::Custom {
+                                class: 16,
+                                number: 3250,
+                                message: format!(
+                                    "Cannot find backup set at position {} on the media (media contains 1 backup set(s)).",
+                                    n
+                                ),
+                            });
+                        }
+                    }
                     let payload = decode_payload(&header, &payload_bytes, "RESTORE DATABASE")?;
                     (*header, payload)
                 }
-                ParsedBackup::Mtf(mtf) => {
+                ParsedBackup::Mtf(mut mtf) => {
                     if !mtf.valid {
                         return Err(msg_3013(
                             "RESTORE DATABASE",
@@ -1046,9 +1203,11 @@ impl<'a> ScriptExecutor<'a> {
                             }),
                         ));
                     }
-                    let set = mtf.sets.into_iter().next().ok_or_else(|| {
-                        msg_3013("RESTORE DATABASE", "MTF backup contains no backup sets.")
-                    })?;
+                    if mtf.sets.is_empty() {
+                        return Err(msg_3013("RESTORE DATABASE", "MTF backup contains no backup sets."));
+                    }
+                    let set_idx = select_mtf_set_index(&mtf.sets, file_number)?;
+                    let set = mtf.sets.swap_remove(set_idx);
                     let btype = if set.backup_type == 5 { 5 } else { 1 };
                     let catalog_key = self.catalog as *const dyn crate::catalog::Catalog as *const () as usize;
                     let target_key = (catalog_key, target_db.to_ascii_lowercase());
@@ -1120,6 +1279,18 @@ impl<'a> ScriptExecutor<'a> {
                     )
                 }
                 ParsedBackup::Bacpac { meta, raw_bytes } => {
+                    if let Some(n) = file_number {
+                        if n != 1 {
+                            return Err(DbError::Custom {
+                                class: 16,
+                                number: 3250,
+                                message: format!(
+                                    "Cannot find backup set at position {} on the media (media contains 1 backup set(s)).",
+                                    n
+                                ),
+                            });
+                        }
+                    }
                     let extracted = super::bacpac::parse_bacpac(&raw_bytes).map_err(|e| {
                         msg_3013(
                             "RESTORE DATABASE",
@@ -1509,5 +1680,54 @@ mod lsn_mapping_tests {
             pure_log.active_end_offset,
             vlf0_offset + vlf0_size
         );
+    }
+
+    #[test]
+    fn select_mtf_set_index_selects_by_position_and_errors_out_of_range() {
+        use super::select_mtf_set_index;
+        use crate::executor::script::procedural::mtf::MtfBackupSet;
+        use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+
+        let make_set = |pos: i16| MtfBackupSet {
+            position: pos,
+            backup_name: Some(format!("Set-{pos}")),
+            backup_description: None,
+            user_name: "sa".to_string(),
+            server_name: "SRV".to_string(),
+            database_name: "Db".to_string(),
+            software_name: "SQL".to_string(),
+            software_major: 16,
+            software_minor: 0,
+            compressed: false,
+            backup_start_date: NaiveDateTime::new(
+                NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+                NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
+            ),
+            backup_finish_date: NaiveDateTime::new(
+                NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+                NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
+            ),
+            backup_size: 1024,
+            backup_type: 1,
+            database_version: Some(957),
+            first_lsn: None,
+            last_lsn: None,
+            checkpoint_lsn: None,
+            database_backup_lsn: None,
+            flags: None,
+            mqda_offset: None,
+            mqda_length: 0,
+            mqda_streams: vec![],
+            files: vec![],
+            complete: true,
+        };
+
+        let sets = vec![make_set(1), make_set(2)];
+        assert_eq!(select_mtf_set_index(&sets, None).unwrap(), 0);
+        assert_eq!(select_mtf_set_index(&sets, Some(1)).unwrap(), 0);
+        assert_eq!(select_mtf_set_index(&sets, Some(2)).unwrap(), 1);
+        assert!(select_mtf_set_index(&sets, Some(0)).is_err());
+        assert!(select_mtf_set_index(&sets, Some(3)).is_err());
+        assert!(select_mtf_set_index(&[], Some(1)).is_err());
     }
 }

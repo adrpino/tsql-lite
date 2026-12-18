@@ -148,6 +148,7 @@ fn parse_restore_inspect(
     parser.expect_keyword(Keyword::From)?;
     let disk_path = parse_disk_expr(parser)?;
     let mut checksum = false;
+    let mut file_number = None;
 
     if parser.at_keyword(Keyword::With) {
         let _ = parser.next();
@@ -163,7 +164,11 @@ fn parse_restore_inspect(
                 | "LOADHISTORY"
                 | "CONTINUE_AFTER_ERROR"
                 | "STOP_ON_ERROR" => {}
-                "FILE" | "BUFFERCOUNT" | "MAXTRANSFERSIZE" => {
+                "FILE" => {
+                    consume_eq(parser)?;
+                    file_number = Some(parse_expr(parser)?);
+                }
+                "BUFFERCOUNT" | "MAXTRANSFERSIZE" => {
                     consume_eq(parser)?;
                     let _ = parse_expr(parser)?;
                 }
@@ -189,6 +194,7 @@ fn parse_restore_inspect(
         kind,
         disk_path,
         checksum,
+        file_number,
     }))
 }
 
@@ -204,6 +210,7 @@ fn parse_restore_database(parser: &mut Parser) -> Result<Statement, ParseError> 
     let mut replace = false;
     let mut recovery = true;
     let mut checksum = false;
+    let mut file_number = None;
     let mut moves = Vec::new();
 
     if parser.at_keyword(Keyword::With) {
@@ -237,7 +244,11 @@ fn parse_restore_database(parser: &mut Parser) -> Result<Statement, ParseError> 
                         let _ = parse_expr(parser)?;
                     }
                 }
-                "FILE" | "STANDBY" | "STOPAT" | "BUFFERCOUNT" | "MAXTRANSFERSIZE" => {
+                "FILE" => {
+                    consume_eq(parser)?;
+                    file_number = Some(parse_expr(parser)?);
+                }
+                "STANDBY" | "STOPAT" | "BUFFERCOUNT" | "MAXTRANSFERSIZE" => {
                     consume_eq(parser)?;
                     let _ = parse_expr(parser)?;
                 }
@@ -261,6 +272,7 @@ fn parse_restore_database(parser: &mut Parser) -> Result<Statement, ParseError> 
             replace,
             recovery,
             checksum,
+            file_number,
             moves,
         },
     ))

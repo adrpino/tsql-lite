@@ -8,20 +8,20 @@
 //! 3. Synthesize a clean-checkpoint LDF transaction log stream via [`super::mdf_log`]
 //! 4. Package MDF + LDF + `MQCI` metadata into an MTF 1.0 `.bak` archive via [`super::mtf_writer`]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDateTime;
 use uuid::Uuid;
 
 use crate::catalog::metadata_registry::DatabaseCatalogSnapshot;
-use crate::catalog::TableDef;
+use crate::catalog::{IndexDef, TableDef};
 use crate::storage::StoredRow;
 
 use super::mdf::MDF_PAGE_SIZE;
 use super::mdf_bootstrap::{build_empty_sqlserver_2022_mdf, BootstrapMdfSpec};
 use super::mdf_catalog::{
-    inject_custom_schema, inject_module, inject_module_with_type,
-    inject_user_heap_table_in_schema, CatalogIdAllocator,
+    inject_custom_schema, inject_foreign_key, inject_module, inject_module_with_type,
+    inject_user_table_with_indexes, CatalogIdAllocator, InjectedTableInfo,
 };
 use super::mdf_log::build_clean_checkpoint_log;
 use super::mtf_writer::{build_mtf_backup, MtfBackupSpec, MtfFileEntry, MtfVlfEntry, SqlLsn};
@@ -129,6 +129,17 @@ pub fn export_database_to_sqlserver_bak_with_options(
                                 b.len()
                             }
                             crate::types::Value::Vector(v) => v.len() * 12,
+                            crate::types::Value::SqlVariant(inner) => match inner.as_ref() {
+                                crate::types::Value::NVarChar(s) | crate::types::Value::NChar(s) => {
+                                    s.encode_utf16().count() * 2 + 16
+                                }
+                                crate::types::Value::VarChar(s) | crate::types::Value::Char(s) => {
+                                    s.len() + 16
+                                }
+                                crate::types::Value::VarBinary(b)
+                                | crate::types::Value::Binary(b) => b.len() + 16,
+                                _ => 32,
+                            },
                             _ => 16,
                         })
                         .sum();
@@ -137,11 +148,12 @@ pub fn export_database_to_sqlserver_bak_with_options(
                 .sum::<usize>()
         })
         .sum();
-    // Account for ~15% page/LOB framing + uniform extent rounding overhead
-    let needed_pages = (640 + (approx_row_bytes / 6000) + table_rows.len() * 16)
+    // Account for ~15% page/LOB framing + uniform extent rounding overhead;
+    // supports up to 1 full GAM interval (~4 GiB = 511,232 pages) via multi-PFS pages every 8,088 pages.
+    let needed_pages = (640 + (approx_row_bytes / 6000) + table_rows.len() * 16 + snapshot.indexes.len() * 16)
         .next_multiple_of(128)
         .max(1024);
-    let max_file_pages = needed_pages.min(8000); // stays within single PFS interval (8088 pages = ~62 MiB)
+    let max_file_pages = needed_pages.min(super::mdf_alloc::MAX_SINGLE_GAM_PAGES);
     let file_size_bytes = (max_file_pages as u64) * (MDF_PAGE_SIZE as u64);
 
     let binding_id = Uuid::new_v4();
@@ -203,7 +215,7 @@ pub fn export_database_to_sqlserver_bak_with_options(
         schema_ids.insert(s.to_ascii_lowercase(), sid);
     }
 
-    // 4. Inject user tables & rows (sorted deterministically by schema, name)
+    // 4. Inject user tables, rows, PK/UQ/DEFAULT/CHECK constraints & secondary indexes
     let mut tables: Vec<&TableDef> = snapshot.tables.iter().collect();
     tables.sort_by(|a, b| {
         a.schema_name
@@ -212,13 +224,22 @@ pub fn export_database_to_sqlserver_bak_with_options(
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
 
-    for tbl in tables {
+    let mut used_schema_obj_names: HashSet<(i32, String)> = HashSet::new();
+    let mut injected_tables: HashMap<(String, String), InjectedTableInfo> = HashMap::new();
+
+    for tbl in &tables {
         let schema = logical_schema_name(&tbl.schema_name);
         let nsid = *schema_ids.get(&schema.to_ascii_lowercase()).unwrap_or(&1);
         let rows = table_rows.get(&tbl.id).map(|v| v.as_slice()).unwrap_or(&[]);
+        let tbl_indexes: Vec<&IndexDef> = snapshot
+            .indexes
+            .iter()
+            .filter(|idx| idx.table_id == tbl.id)
+            .collect();
+
         // Filter out computed columns (virtual in tsql-lite) when encoding MDF physical records
-        if tbl.columns.iter().any(|c| c.computed_expr.is_some()) {
-            let mut physical_tbl = tbl.clone();
+        let info = if tbl.columns.iter().any(|c| c.computed_expr.is_some()) {
+            let mut physical_tbl = (*tbl).clone();
             let keep_idx: Vec<usize> = tbl
                 .columns
                 .iter()
@@ -237,9 +258,61 @@ pub fn export_database_to_sqlserver_bak_with_options(
                         .collect(),
                 })
                 .collect();
-            inject_user_heap_table_in_schema(&mut image, &mut ids, nsid, &physical_tbl, &filtered_rows)?;
+            inject_user_table_with_indexes(
+                &mut image,
+                &mut ids,
+                nsid,
+                &physical_tbl,
+                &filtered_rows,
+                &tbl_indexes,
+                &mut used_schema_obj_names,
+            )?
         } else {
-            inject_user_heap_table_in_schema(&mut image, &mut ids, nsid, tbl, rows)?;
+            inject_user_table_with_indexes(
+                &mut image,
+                &mut ids,
+                nsid,
+                tbl,
+                rows,
+                &tbl_indexes,
+                &mut used_schema_obj_names,
+            )?
+        };
+        injected_tables.insert(
+            (schema.to_ascii_lowercase(), tbl.name.to_ascii_lowercase()),
+            info,
+        );
+    }
+
+    // 4b. Second pass: inject FOREIGN KEY constraints once all tables & PK/UQ indexes exist
+    for tbl in &tables {
+        if tbl.foreign_keys.is_empty() {
+            continue;
+        }
+        let schema = logical_schema_name(&tbl.schema_name).to_ascii_lowercase();
+        let Some(child_info) = injected_tables.get(&(schema, tbl.name.to_ascii_lowercase())).cloned()
+        else {
+            continue;
+        };
+        for fk in &tbl.foreign_keys {
+            let ref_schema = fk
+                .referenced_table
+                .schema
+                .as_deref()
+                .map(logical_schema_name)
+                .unwrap_or("dbo")
+                .to_ascii_lowercase();
+            let ref_name = fk.referenced_table.name.to_ascii_lowercase();
+            if let Some(parent_info) = injected_tables.get(&(ref_schema, ref_name)).cloned() {
+                inject_foreign_key(
+                    &mut image,
+                    &mut ids,
+                    &child_info,
+                    &parent_info,
+                    fk,
+                    &mut used_schema_obj_names,
+                )?;
+            }
         }
     }
 
@@ -269,7 +342,9 @@ pub fn export_database_to_sqlserver_bak_with_options(
         inject_module_with_type(&mut image, &mut ids, nsid, obj_type, &r.name, def, &[])?;
     }
 
-    // 6. Wrap MDF + pure-Rust LDF into MTF 1.0 `.bak`
+    // 6. Ensure all secondary PFS pages (8088, 16176, ...) within max_file_pages are initialized
+    // and wrap MDF + pure-Rust LDF into MTF 1.0 `.bak`
+    image.ensure_all_pfs_pages()?;
     let mdf_bytes = image.to_contiguous_bytes();
     let log_backed_up = pure_log.active_end_offset - pure_log.active_start_offset;
 

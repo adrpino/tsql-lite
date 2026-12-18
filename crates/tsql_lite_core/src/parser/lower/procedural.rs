@@ -381,6 +381,7 @@ pub fn lower_procedural(
             replace,
             recovery,
             checksum,
+            file_number,
             moves,
         } => Ok(executor_ast::Statement::Procedural(
             executor_ast::statements::ProceduralStatement::RestoreDatabase(Box::new(
@@ -394,6 +395,7 @@ pub fn lower_procedural(
                     replace,
                     recovery,
                     checksum,
+                    file_number: file_number.map(lower_expr).transpose()?,
                     moves: moves
                         .into_iter()
                         .map(|(l, p)| {
@@ -410,12 +412,14 @@ pub fn lower_procedural(
             kind,
             disk_path,
             checksum,
+            file_number,
         } => Ok(executor_ast::Statement::Procedural(
             executor_ast::statements::ProceduralStatement::RestoreInspect(Box::new(
                 executor_ast::statements::procedural::RestoreInspectStmt {
                     kind,
                     disk_path: lower_expr(disk_path)?,
                     checksum,
+                    file_number: file_number.map(lower_expr).transpose()?,
                 },
             )),
         )),

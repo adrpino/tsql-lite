@@ -26,7 +26,12 @@ use crate::catalog::{ColumnDef, IdentityDef, TableDef};
 use crate::storage::StoredRow;
 use crate::types::{DataType, Value};
 
-use super::tsql_export::{is_builtin_schema, is_max_length, logical_schema_name};
+use super::sql_variant_codec::{
+    decode_sql_variant, encode_sql_variant, format_datetimeoffset_parts, parse_datetimeoffset_parts,
+};
+use super::tsql_export::{
+    decode_cp1252, encode_cp1252, is_builtin_schema, is_max_length, logical_schema_name,
+};
 
 pub(crate) const ZIP_LOCAL_FILE_MAGIC: &[u8; 4] = b"PK\x03\x04";
 const ZIP_CENTRAL_DIR_MAGIC: u32 = 0x0201_4b50;
@@ -705,7 +710,7 @@ fn ms_bytes_to_uuid(b: &[u8]) -> Uuid {
 
 /// Encode a single [`Value`] in SQL Server DacFx native BCP wire format.
 pub(crate) fn encode_bcp_value(out: &mut Vec<u8>, val: &Value, ty: &DataType) {
-    let is_max = is_max_length(ty) || matches!(ty, DataType::Xml);
+    let is_max = is_max_length(ty) || matches!(ty, DataType::Xml | DataType::Vector { .. });
     let is_var2 = !is_max
         && matches!(
             ty,
@@ -715,9 +720,7 @@ pub(crate) fn encode_bcp_value(out: &mut Vec<u8>, val: &Value, ty: &DataType) {
                 | DataType::NVarChar { .. }
                 | DataType::Binary { .. }
                 | DataType::VarBinary { .. }
-                | DataType::DateTimeOffset
                 | DataType::SqlVariant
-                | DataType::Vector { .. }
         );
 
     if matches!(val, Value::Null) {
@@ -736,8 +739,15 @@ pub(crate) fn encode_bcp_value(out: &mut Vec<u8>, val: &Value, ty: &DataType) {
             (DataType::NVarChar { .. } | DataType::Xml, Value::NVarChar(s) | Value::NChar(s) | Value::VarChar(s) | Value::Char(s)) => {
                 s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
             }
+            (DataType::Vector { .. }, other) => {
+                other
+                    .to_string_value()
+                    .encode_utf16()
+                    .flat_map(|u| u.to_le_bytes())
+                    .collect()
+            }
             (DataType::VarChar { .. }, Value::VarChar(s) | Value::Char(s) | Value::NVarChar(s) | Value::NChar(s)) => {
-                s.as_bytes().to_vec()
+                encode_cp1252(s)
             }
             (DataType::VarBinary { .. }, Value::VarBinary(b) | Value::Binary(b)) => b.clone(),
             _ => Vec::new(),
@@ -757,12 +767,12 @@ pub(crate) fn encode_bcp_value(out: &mut Vec<u8>, val: &Value, ty: &DataType) {
                 s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
             }
             (DataType::Char { .. } | DataType::VarChar { .. }, Value::Char(s) | Value::VarChar(s) | Value::NChar(s) | Value::NVarChar(s)) => {
-                s.as_bytes().to_vec()
+                encode_cp1252(s)
             }
             (DataType::Binary { .. } | DataType::VarBinary { .. }, Value::Binary(b) | Value::VarBinary(b)) => {
                 b.clone()
             }
-            (DataType::DateTimeOffset, Value::DateTimeOffset(s)) => s.as_bytes().to_vec(),
+            (DataType::SqlVariant, other) => encode_sql_variant(other).unwrap_or_default(),
             _ => Vec::new(),
         };
         let len = (payload.len().min(u16::MAX as usize - 1)) as u16;
@@ -869,6 +879,18 @@ pub(crate) fn encode_bcp_value(out: &mut Vec<u8>, val: &Value, ty: &DataType) {
             out.extend_from_slice(&days.to_le_bytes());
             out.extend_from_slice(&mins.to_le_bytes());
         }
+        (DataType::DateTimeOffset, Value::DateTimeOffset(s)) => {
+            if let Some((utc_dt, offset_mins)) = parse_datetimeoffset_parts(s) {
+                let ticks = time_to_100ns_ticks(utc_dt.time());
+                let days = date_to_days_since_0001(utc_dt.date());
+                out.push(10);
+                out.extend_from_slice(&ticks.to_le_bytes()[..5]);
+                out.extend_from_slice(&days.to_le_bytes()[..3]);
+                out.extend_from_slice(&offset_mins.to_le_bytes());
+            } else {
+                out.push(0xFF);
+            }
+        }
         (DataType::UniqueIdentifier, Value::UniqueIdentifier(u)) => {
             out.push(16);
             out.extend_from_slice(&uuid_to_ms_bytes(u));
@@ -885,7 +907,7 @@ pub(crate) fn decode_bcp_value(
     pos: &mut usize,
     ty: &DataType,
 ) -> Result<Value, String> {
-    let is_max = is_max_length(ty) || matches!(ty, DataType::Xml);
+    let is_max = is_max_length(ty) || matches!(ty, DataType::Xml | DataType::Vector { .. });
     let is_var2 = !is_max
         && matches!(
             ty,
@@ -895,9 +917,7 @@ pub(crate) fn decode_bcp_value(
                 | DataType::NVarChar { .. }
                 | DataType::Binary { .. }
                 | DataType::VarBinary { .. }
-                | DataType::DateTimeOffset
                 | DataType::SqlVariant
-                | DataType::Vector { .. }
         );
 
     if is_max {
@@ -938,9 +958,20 @@ pub(crate) fn decode_bcp_value(
                     .collect();
                 Ok(Value::NVarChar(String::from_utf16_lossy(&units)))
             }
-            DataType::VarChar { .. } => Ok(Value::VarChar(
-                String::from_utf8_lossy(&payload).to_string(),
-            )),
+            DataType::Vector { .. } => {
+                let units: Vec<u16> = payload
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                let s = String::from_utf16_lossy(&units);
+                match crate::types::parse_vector_literal(&s) {
+                    Ok(v) => Ok(Value::Vector(v)),
+                    Err(_) => Ok(Value::NVarChar(s)),
+                }
+            }
+            DataType::VarChar { .. } => Ok(Value::VarChar(decode_cp1252(&payload))),
             DataType::VarBinary { .. } => Ok(Value::VarBinary(payload)),
             _ => Ok(Value::Null),
         };
@@ -979,15 +1010,11 @@ pub(crate) fn decode_bcp_value(
                     Ok(Value::NVarChar(s))
                 }
             }
-            DataType::Char { .. } => Ok(Value::Char(String::from_utf8_lossy(slice).to_string())),
-            DataType::VarChar { .. } => {
-                Ok(Value::VarChar(String::from_utf8_lossy(slice).to_string()))
-            }
+            DataType::Char { .. } => Ok(Value::Char(decode_cp1252(slice))),
+            DataType::VarChar { .. } => Ok(Value::VarChar(decode_cp1252(slice))),
             DataType::Binary { .. } => Ok(Value::Binary(slice.to_vec())),
             DataType::VarBinary { .. } => Ok(Value::VarBinary(slice.to_vec())),
-            DataType::DateTimeOffset => Ok(Value::DateTimeOffset(
-                String::from_utf8_lossy(slice).to_string(),
-            )),
+            DataType::SqlVariant => Ok(decode_sql_variant(slice)),
             _ => Ok(Value::Null),
         };
     }
@@ -1089,6 +1116,17 @@ pub(crate) fn decode_bcp_value(
             let time = NaiveTime::from_hms_opt((mins / 60) as u32, (mins % 60) as u32, 0)
                 .ok_or_else(|| "Invalid BCP SMALLDATETIME time".to_string())?;
             Ok(Value::SmallDateTime(NaiveDateTime::new(date, time)))
+        }
+        DataType::DateTimeOffset if len >= 10 => {
+            let mut tbuf = [0u8; 8];
+            tbuf[..5].copy_from_slice(&b[..5]);
+            let time = ticks_100ns_to_time(u64::from_le_bytes(tbuf))?;
+            let days = u32::from_le_bytes([b[5], b[6], b[7], 0]);
+            let date = days_since_0001_to_date(days)?;
+            let offset_mins = i16::from_le_bytes([b[8], b[9]]);
+            let formatted = format_datetimeoffset_parts(NaiveDateTime::new(date, time), offset_mins)
+                .ok_or_else(|| "Invalid BCP DATETIMEOFFSET".to_string())?;
+            Ok(Value::DateTimeOffset(formatted))
         }
         DataType::UniqueIdentifier if len >= 16 => Ok(Value::UniqueIdentifier(ms_bytes_to_uuid(b))),
         _ => Err(format!("Unexpected BCP fixed payload len {} for {:?}", len, ty)),
@@ -1285,6 +1323,7 @@ fn parse_dac_type(type_name: &str, len: Option<u16>, prec: Option<u8>, scale: Op
             max_len: if is_max { u16::MAX } else { len.unwrap_or(u16::MAX) },
         },
         "binary" => DataType::Binary { len: len.unwrap_or(1) },
+        "timestamp" | "rowversion" => DataType::Binary { len: 8 },
         "varbinary" => DataType::VarBinary {
             max_len: if is_max { u16::MAX } else { len.unwrap_or(u16::MAX) },
         },
@@ -1577,7 +1616,10 @@ pub(crate) fn parse_bacpac(bytes: &[u8]) -> Result<ExtractedBacpacDatabase, Stri
                         collation: None,
                         is_clustered: is_pk,
                         ansi_padding_on: true,
-                        is_rowversion: false,
+                        is_rowversion: matches!(
+                            type_name.to_ascii_lowercase().as_str(),
+                            "timestamp" | "rowversion"
+                        ),
                     });
                 }
                 cpos = cend;
@@ -1990,6 +2032,73 @@ mod tests {
         assert!(
             !entries.iter().any(|(k, _)| k.ends_with(".BCP")),
             "all-deleted table should not emit an empty BCP file"
+        );
+    }
+
+    #[test]
+    fn bcp_roundtrip_covers_sql_variant_binary_datetimeoffset_vector_and_cp1252() {
+        // 1. DATETIMEOFFSET uses 10-byte native SQL Server binary BCP format (1B len=10 + 5B UTC ticks + 3B UTC days + 2B offset_mins)
+        let dto_val = Value::DateTimeOffset("2026-04-16 14:35:22.1234567 +02:00".to_string());
+        let mut dto_buf = Vec::new();
+        encode_bcp_value(&mut dto_buf, &dto_val, &DataType::DateTimeOffset);
+        assert_eq!(dto_buf.len(), 11, "1-byte len + 10-byte binary DATETIMEOFFSET payload");
+        assert_eq!(dto_buf[0], 10);
+        assert_eq!(i16::from_le_bytes([dto_buf[9], dto_buf[10]]), 120);
+        let mut pos = 0;
+        assert_eq!(
+            decode_bcp_value(&dto_buf, &mut pos, &DataType::DateTimeOffset).unwrap(),
+            dto_val
+        );
+
+        let dto_neg = Value::DateTimeOffset("1999-12-31 23:59:59.999 -05:00".to_string());
+        let mut dto_neg_buf = Vec::new();
+        encode_bcp_value(&mut dto_neg_buf, &dto_neg, &DataType::DateTimeOffset);
+        pos = 0;
+        assert_eq!(
+            decode_bcp_value(&dto_neg_buf, &mut pos, &DataType::DateTimeOffset).unwrap(),
+            dto_neg
+        );
+
+        // 2. SQL_VARIANT preserves base types through BCP
+        for inner in [
+            Value::Int(77),
+            Value::Decimal(-9_925, 2),
+            Value::NVarChar("héllo 🚀".to_string()),
+            Value::VarBinary(vec![0xDE, 0xAD]),
+            Value::DateTimeOffset("2026-04-16 10:00:00 -04:00".to_string()),
+        ] {
+            let v = Value::SqlVariant(Box::new(inner));
+            let mut vbuf = Vec::new();
+            encode_bcp_value(&mut vbuf, &v, &DataType::SqlVariant);
+            let mut vpos = 0;
+            assert_eq!(
+                decode_bcp_value(&vbuf, &mut vpos, &DataType::SqlVariant).unwrap(),
+                v
+            );
+        }
+
+        // 3. VECTOR(3) uses PLP is_max framing and roundtrips cleanly
+        let vec_val = Value::Vector(vec![
+            1.5f32.to_bits(),
+            (-2.25f32).to_bits(),
+            0.0f32.to_bits(),
+        ]);
+        let mut vec_buf = Vec::new();
+        encode_bcp_value(&mut vec_buf, &vec_val, &DataType::Vector { dimensions: 3 });
+        let mut vec_pos = 0;
+        assert_eq!(
+            decode_bcp_value(&vec_buf, &mut vec_pos, &DataType::Vector { dimensions: 3 }).unwrap(),
+            vec_val
+        );
+
+        // 4. CP1252 CHAR/VARCHAR preserves € and accented characters
+        let cp_val = Value::VarChar("café €100 — naïve".to_string());
+        let mut cp_buf = Vec::new();
+        encode_bcp_value(&mut cp_buf, &cp_val, &DataType::VarChar { max_len: 50 });
+        let mut cp_pos = 0;
+        assert_eq!(
+            decode_bcp_value(&cp_buf, &mut cp_pos, &DataType::VarChar { max_len: 50 }).unwrap(),
+            cp_val
         );
     }
 }

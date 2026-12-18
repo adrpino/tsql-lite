@@ -13,6 +13,7 @@ use super::mdf_alloc::{pfs_fullness_code, MdfFileImage, PFS_ALLOCATED_UNIFORM};
 use super::mdf_checksum::{
     apply_mdf_page_checksum, write_mdf_page_header, MdfPageHeaderSpec, MDF_FLAG_CHECKSUM,
 };
+use super::tsql_export::encode_cp1252;
 
 /// SQL Server `SQL_Latin1_General_CP1_CI_AS` collation ID used in `syscolpars` and `sysrscols`.
 pub const DEFAULT_SQL_COLLATION_ID: u32 = 0x3400_D008;
@@ -51,6 +52,9 @@ pub fn compute_table_column_layouts(columns: &[ColumnDef]) -> (Vec<MdfColumnLayo
     for (i, col) in columns.iter().enumerate() {
         let colid = (i + 1) as i32;
         let (xtype, length, prec, scale, collation_id, max_in_row, is_var, is_max, fixed_width, rscols_ti) =
+            if col.is_rowversion {
+                (189u8, 8i16, 0u8, 0u8, 0u32, 8i16, false, false, Some(8usize), 189u32)
+            } else {
             match &col.data_type {
                 DataType::TinyInt => (48u8, 1i16, 3u8, 0u8, 0u32, 1i16, false, false, Some(1usize), 48u32),
                 DataType::SmallInt => (52, 2, 5, 0, 0, 2, false, false, Some(2), 52),
@@ -139,8 +143,13 @@ pub fn compute_table_column_layouts(columns: &[ColumnDef]) -> (Vec<MdfColumnLayo
                         (231, bytes as i16, 0, 0, DEFAULT_SQL_COLLATION_ID, bytes as i16, true, false, None, ti)
                     }
                 }
-                // Fallback for Xml / SqlVariant / Vector: store as NVARCHAR(MAX)
-                _ => (231, -1, 0, 0, DEFAULT_SQL_COLLATION_ID, 8000, true, true, None, 231u32),
+                DataType::SqlVariant => (98, 8016, 0, 0, 0, 8016, true, false, None, 98u32),
+                DataType::Xml => (241, -1, 0, 0, 0, 8000, true, true, None, 241u32),
+                // Fallback for Vector (SQL Server 2025+): store as NVARCHAR(MAX)
+                DataType::Vector { .. } => {
+                    (231, -1, 0, 0, DEFAULT_SQL_COLLATION_ID, 8000, true, true, None, 231u32)
+                }
+            }
             };
 
         let (leaf_offset, bit_pos) = if let Some(fw) = fixed_width {
@@ -190,7 +199,12 @@ pub(crate) fn encode_utf16le(s: &str) -> Vec<u8> {
     s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
 }
 
-fn encode_sql_decimal(unscaled: i128, val_scale: u8, target_scale: u8, byte_len: usize) -> Vec<u8> {
+pub(crate) fn encode_sql_decimal(
+    unscaled: i128,
+    val_scale: u8,
+    target_scale: u8,
+    byte_len: usize,
+) -> Vec<u8> {
     let adjusted = if val_scale == target_scale {
         unscaled
     } else if target_scale > val_scale {
@@ -211,7 +225,7 @@ fn encode_sql_decimal(unscaled: i128, val_scale: u8, target_scale: u8, byte_len:
     out
 }
 
-fn encode_sql_date(d: NaiveDate) -> [u8; 3] {
+pub(crate) fn encode_sql_date(d: NaiveDate) -> [u8; 3] {
     let epoch = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
     let days = (d - epoch).num_days().max(0) as u32;
     [
@@ -221,7 +235,7 @@ fn encode_sql_date(d: NaiveDate) -> [u8; 3] {
     ]
 }
 
-fn encode_sql_time(t: NaiveTime, scale: u8) -> Vec<u8> {
+pub(crate) fn encode_sql_time(t: NaiveTime, scale: u8) -> Vec<u8> {
     let tlen = sql_time_byte_len(scale);
     let secs = t.num_seconds_from_midnight() as u64;
     let nanos = t.nanosecond() as u64;
@@ -232,7 +246,7 @@ fn encode_sql_time(t: NaiveTime, scale: u8) -> Vec<u8> {
     ticks.to_le_bytes()[..tlen].to_vec()
 }
 
-fn encode_sql_datetime(dt: NaiveDateTime) -> [u8; 8] {
+pub(crate) fn encode_sql_datetime(dt: NaiveDateTime) -> [u8; 8] {
     let epoch = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
     let mut days = (dt.date() - epoch).num_days() as i32;
     let ms = (dt.time().num_seconds_from_midnight() as u64) * 1000
@@ -249,7 +263,7 @@ fn encode_sql_datetime(dt: NaiveDateTime) -> [u8; 8] {
     out
 }
 
-fn encode_sql_smalldatetime(dt: NaiveDateTime) -> [u8; 4] {
+pub(crate) fn encode_sql_smalldatetime(dt: NaiveDateTime) -> [u8; 4] {
     let epoch = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
     let days = (dt.date() - epoch).num_days().max(0) as u16;
     let mins = (dt.time().hour() * 60 + dt.time().minute()) as u16;
@@ -262,7 +276,7 @@ fn encode_sql_smalldatetime(dt: NaiveDateTime) -> [u8; 4] {
 /// Encode a `Value::DateTimeOffset(s)` string (`YYYY-MM-DD[T ]HH:MM:SS[.frac][ ][+-]HH:MM` or `Z`)
 /// into SQL Server's binary MDF `DATETIMEOFFSET(scale)` format:
 /// `[time(scale): 3..5B UTC] + [date: 3B UTC] + [offset_mins: i16 LE]`.
-fn encode_sql_datetimeoffset(raw: &str, scale: u8) -> Option<Vec<u8>> {
+pub(crate) fn encode_sql_datetimeoffset(raw: &str, scale: u8) -> Option<Vec<u8>> {
     let s = raw.trim();
     let (dt_part, offset_mins): (&str, i16) = if let Some(stripped) = s.strip_suffix('Z') {
         (stripped.trim(), 0)
@@ -355,7 +369,7 @@ impl MdfLobWriter {
         write_mdf_page_header(
             &mut page,
             &MdfPageHeaderSpec {
-                page_type: 3, // TEXT_MIX
+                page_type: if frag_type == 2 { 4 } else { 3 }, // 4=TEXT_TREE (INTERNAL), 3=TEXT_MIX (DATA)
                 type_flag_bits: 0,
                 level: 0,
                 flag_bits: 0x8000 | MDF_FLAG_CHECKSUM,
@@ -417,19 +431,21 @@ impl MdfLobWriter {
         }
 
         // BLOB_INLINE_ROOT supports up to 5 direct leaf links at level 0 (~40KB).
-        // For larger LOBs, wrap chunks into level-1 INTERNAL (frag_type = 2) nodes.
+        // For larger LOBs, wrap chunks into TEXT_TREE (page_type=4) INTERNAL (frag_type=2) nodes:
+        // 6-byte header (max_links=501, cur_links, level=0) + 16-byte links (cum_len: u64, page_id: u32, file_id: u16, slot_id: u16).
         let (root_level, root_links): (u8, Vec<[u8; 12]>) = if leaf_links.len() <= 5 {
             (0, leaf_links)
         } else {
             let mut internal_links = Vec::new();
-            for group in leaf_links.chunks(64) {
-                let mut body = Vec::with_capacity(10 + group.len() * 12);
-                body.extend_from_slice(&64u16.to_le_bytes()); // max_links
+            for group in leaf_links.chunks(501) {
+                let mut body = Vec::with_capacity(6 + group.len() * 16);
+                body.extend_from_slice(&501u16.to_le_bytes()); // max_links
                 body.extend_from_slice(&(group.len() as u16).to_le_bytes()); // cur_links
-                body.extend_from_slice(&1u16.to_le_bytes()); // level = 1
-                body.extend_from_slice(&0u32.to_le_bytes());
+                body.extend_from_slice(&0u16.to_le_bytes()); // level = 0 (children are DATA leaves)
                 for lk in group {
-                    body.extend_from_slice(lk);
+                    let cum_u64 = u32::from_le_bytes(lk[0..4].try_into().unwrap()) as u64;
+                    body.extend_from_slice(&cum_u64.to_le_bytes());
+                    body.extend_from_slice(&lk[4..12]); // page_id(4) + file_id(2) + slot_id(2)
                 }
                 let group_cum = u32::from_le_bytes(group.last().unwrap()[0..4].try_into().unwrap());
                 let pid = self.write_text_mix_page(image, lob_id, 2, &body)?;
@@ -444,10 +460,10 @@ impl MdfLobWriter {
         };
 
         let mut ptr = Vec::with_capacity(12 + root_links.len() * 12);
-        ptr.push(0x04); // BLOB_INLINE_ROOT
-        ptr.push(root_level);
+        ptr.push(0x04); // BLOB_INLINE_ROOT (u16 type = 0x0004)
         ptr.push(0x00);
-        ptr.push(0x5A);
+        ptr.push(root_level); // level at byte 2 (0 = leaf DATA links, 1 = TEXT_TREE INTERNAL links)
+        ptr.push(0x00);
         ptr.extend_from_slice(&1u32.to_le_bytes()); // updateSeq
         ptr.extend_from_slice(&lob_id.to_le_bytes());
         for lk in root_links {
@@ -550,7 +566,7 @@ pub fn encode_primary_record_with_lobs(
                 (175, Value::Char(s) | Value::VarChar(s)) => {
                     let n = lay.length as usize;
                     fixed[off..off + n].fill(b' ');
-                    let sb = s.as_bytes();
+                    let sb = encode_cp1252(s);
                     let cn = sb.len().min(n);
                     fixed[off..off + cn].copy_from_slice(&sb[..cn]);
                 }
@@ -563,7 +579,7 @@ pub fn encode_primary_record_with_lobs(
                     let cn = u16b.len().min(n);
                     fixed[off..off + cn].copy_from_slice(&u16b[..cn]);
                 }
-                (173, Value::Binary(b) | Value::VarBinary(b)) => {
+                (173 | 189, Value::Binary(b) | Value::VarBinary(b)) => {
                     let n = lay.length as usize;
                     let cn = b.len().min(n);
                     fixed[off..off + cn].copy_from_slice(&b[..cn]);
@@ -575,13 +591,18 @@ pub fn encode_primary_record_with_lobs(
         } else {
             let bytes = match (lay.xtype, val) {
                 (167, Value::VarChar(s) | Value::Char(s) | Value::NVarChar(s) | Value::NChar(s)) => {
-                    s.as_bytes().to_vec()
+                    encode_cp1252(s)
                 }
                 (231, Value::NVarChar(s) | Value::NChar(s) | Value::VarChar(s) | Value::Char(s)) => {
                     encode_utf16le(s)
                 }
                 (231, other) => encode_utf16le(&other.to_string_value()),
                 (165, Value::VarBinary(b) | Value::Binary(b)) => b.clone(),
+                (98, other) => super::sql_variant_codec::encode_sql_variant(other).unwrap_or_default(),
+                (241, Value::NVarChar(s) | Value::NChar(s) | Value::VarChar(s) | Value::Char(s)) => {
+                    super::binxml::encode_binxml(s)?
+                }
+                (241, other) => super::binxml::encode_binxml(&other.to_string_value())?,
                 _ => Vec::new(),
             };
             if lay.is_max && bytes.len() > 2000 {
@@ -654,6 +675,13 @@ pub fn encode_primary_record_with_lobs(
     Ok(rec)
 }
 
+/// Result of writing heap data pages into an [`MdfFileImage`].
+pub struct HeapPagesResult {
+    pub extents: Vec<u32>,
+    pub page_ids: Vec<u32>,
+    pub row_rids: Vec<(u32, u16)>,
+}
+
 /// Write heap data pages (`page_type = 1`, `level = 0`, `index_id = 256` or `0`) for `records`
 /// into `image`, allocating uniform extents and updating PFS/GAM as needed.
 /// Returns `(allocated_extents, allocated_data_page_ids)`.
@@ -665,8 +693,22 @@ pub fn write_heap_data_pages(
     pminlen: u16,
     records: &[Vec<u8>],
 ) -> Result<(Vec<u32>, Vec<u32>), String> {
+    let res = write_heap_data_pages_with_rids(image, obj_id, index_id, pminlen, records)?;
+    Ok((res.extents, res.page_ids))
+}
+
+/// Write heap data pages (`page_type = 1`, `level = 0`) for `records` into `image` and also
+/// return each record's `(page_id, slot_id)` Heap RID (for non-clustered indexes on a heap).
+pub fn write_heap_data_pages_with_rids(
+    image: &mut MdfFileImage,
+    obj_id: u32,
+    index_id: u16,
+    pminlen: u16,
+    records: &[Vec<u8>],
+) -> Result<HeapPagesResult, String> {
     let mut extents: Vec<u32> = Vec::new();
     let mut page_ids: Vec<u32> = Vec::new();
+    let mut row_rids: Vec<(u32, u16)> = Vec::with_capacity(records.len());
     let mut cur_ext_pages_remaining: Vec<u32> = Vec::new();
 
     let mut next_page_id = |img: &mut MdfFileImage| -> Result<u32, String> {
@@ -745,12 +787,18 @@ pub fn write_heap_data_pages(
             slots.clear();
         }
         cur_page[cursor..cursor + rec.len()].copy_from_slice(rec);
+        let slot_id = slots.len() as u16;
         slots.push(cursor as u16);
+        row_rids.push((cur_pid, slot_id));
         cursor += rec.len();
     }
 
     flush_page(image, cur_pid, &mut cur_page, cursor, &slots);
-    Ok((extents, page_ids))
+    Ok(HeapPagesResult {
+        extents,
+        page_ids,
+        row_rids,
+    })
 }
 
 #[cfg(test)]
@@ -847,12 +895,12 @@ mod tests {
         let payload_l0: Vec<u8> = (0..21_000).map(|i| (i % 251) as u8).collect();
         let ptr_l0 = lob_w.write_lob_value(&mut img, &payload_l0).expect("write l0");
         assert_eq!(ptr_l0[0], 0x04);
-        assert_eq!(ptr_l0[1], 0); // level 0
+        assert_eq!(ptr_l0[2], 0); // level 0
 
         let payload_l1: Vec<u8> = (0..50_000).map(|i| ((i * 7) % 251) as u8).collect();
         let ptr_l1 = lob_w.write_lob_value(&mut img, &payload_l1).expect("write l1");
         assert_eq!(ptr_l1[0], 0x04);
-        assert_eq!(ptr_l1[1], 1); // level 1
+        assert_eq!(ptr_l1[2], 1); // level 1
 
         let mut pmap = MdfPageMap::new();
         for (pid, pg) in img.pages.iter().enumerate() {
@@ -918,5 +966,47 @@ mod tests {
             "Value::Vector was silently erased to empty bytes (rec.len() == {})",
             rec.len()
         );
+    }
+
+    #[test]
+    fn encode_rowversion_sql_variant_xml_and_cp1252_layouts_match_sql_server_2022() {
+        let mut rv_col = col(2, "Rv", DataType::Binary { len: 8 }, false);
+        rv_col.is_rowversion = true;
+        let cols = vec![
+            col(1, "Id", DataType::Int, false),
+            rv_col,
+            col(3, "AfterCol", DataType::Int, false),
+            col(4, "Txt", DataType::VarChar { max_len: 50 }, true),
+            col(5, "VarCol", DataType::SqlVariant, true),
+            col(6, "Doc", DataType::Xml, true),
+        ];
+        let (layouts, fixed_end) = compute_table_column_layouts(&cols);
+        // Fixed section: header(4) + Id(4) + Rv(8) + AfterCol(4) = 20
+        assert_eq!(fixed_end, 20);
+        assert_eq!(layouts[1].xtype, 189);
+        assert_eq!(layouts[1].rscols_ti, 189);
+        assert_eq!(layouts[1].leaf_offset, 8);
+        assert_eq!(layouts[2].leaf_offset, 16);
+        assert_eq!(layouts[4].xtype, 98);
+        assert_eq!(layouts[4].rscols_ti, 98);
+        assert!(!layouts[4].is_max);
+        assert_eq!(layouts[5].xtype, 241);
+        assert_eq!(layouts[5].rscols_ti, 241);
+        assert!(layouts[5].is_max);
+
+        let rec = encode_primary_record(
+            &layouts,
+            fixed_end,
+            &[
+                Value::Int(1),
+                Value::Binary(vec![0, 0, 0, 0, 0, 0, 0, 7]),
+                Value::Int(999),
+                Value::VarChar("café €100".to_string()),
+                Value::SqlVariant(Box::new(Value::Decimal(-12345, 2))),
+                Value::NVarChar("<root>ok</root>".to_string()),
+            ],
+        );
+        assert_eq!(&rec[8..16], &[0, 0, 0, 0, 0, 0, 0, 7]);
+        assert_eq!(i32::from_le_bytes(rec[16..20].try_into().unwrap()), 999);
     }
 }

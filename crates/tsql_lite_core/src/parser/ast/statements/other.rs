@@ -216,12 +216,14 @@ pub enum ProceduralStatement {
         replace: bool,
         recovery: bool,
         checksum: bool,
+        file_number: Option<Expr>,
         moves: Vec<(Expr, Expr)>,
     },
     RestoreInspect {
         kind: crate::ast::RestoreInspectKind,
         disk_path: Expr,
         checksum: bool,
+        file_number: Option<Expr>,
     },
     TryCatch {
         try_body: Vec<Statement>,

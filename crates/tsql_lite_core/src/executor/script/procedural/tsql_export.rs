@@ -16,6 +16,46 @@ use crate::executor::tooling::formatting::format_expr;
 use crate::storage::StoredRow;
 use crate::types::{DataType, Value};
 
+/// Windows-1252 (CP1252) mapping for bytes `0x80..=0x9F`.
+/// Bytes `0x00..=0x7F` and `0xA0..=0xFF` map 1:1 to Unicode code points.
+const CP1252_80_9F: [char; 32] = [
+    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+];
+
+/// Pure decoder for Windows-1252 (SQL Server default `SQL_Latin1_General_CP1_CI_AS` codepage)
+/// bytes into UTF-8 [`String`].
+pub(crate) fn decode_cp1252(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if (0x80..=0x9F).contains(&b) {
+            out.push(CP1252_80_9F[(b - 0x80) as usize]);
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+/// Pure encoder from UTF-8 `&str` into Windows-1252 (CP1252) bytes.
+/// Characters unrepresentable in CP1252 map to `b'?'` (matching SQL Server CP1252 conversion).
+pub(crate) fn encode_cp1252(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    for ch in s.chars() {
+        let code = ch as u32;
+        if code <= 0x7F || (0xA0..=0xFF).contains(&code) {
+            out.push(code as u8);
+        } else if let Some(idx) = CP1252_80_9F.iter().position(|&c| c == ch) {
+            out.push((0x80 + idx) as u8);
+        } else {
+            out.push(b'?');
+        }
+    }
+    out
+}
+
 /// Strip `tsql-lite`'s internal `<db>__<schema>` namespace prefix when present.
 pub(crate) fn logical_schema_name(raw: &str) -> &str {
     split_db_schema(raw).1
@@ -293,7 +333,12 @@ pub(crate) fn format_create_table_ddl(table: &TableDef) -> String {
             continue;
         }
 
-        let mut def = format!("    {} {}", quote_ident(&col.name), format_sql_data_type(&col.data_type));
+        let type_sql = if col.is_rowversion {
+            "ROWVERSION".to_string()
+        } else {
+            format_sql_data_type(&col.data_type)
+        };
+        let mut def = format!("    {} {}", quote_ident(&col.name), type_sql);
         if let Some(ref ident) = col.identity {
             def.push_str(&format!(" IDENTITY({}, {})", ident.seed, ident.increment));
         }
@@ -772,5 +817,19 @@ mod tests {
             format_sql_literal(&Value::Time(t_exact), &DataType::Time),
             "CAST('08:00:00' AS TIME)"
         );
+    }
+
+    #[test]
+    fn cp1252_roundtrips_ascii_latin1_and_80_9f_punctuation_and_replaces_unmappable() {
+        let raw = vec![
+            b'c', b'a', b'f', 0xE9, b' ', 0x80, b'1', b'0', b'0', b' ', 0x97, b' ', b'n', b'a',
+            0xEF, b'v', b'e', b' ', 0x93, 0x8C, 0x99, 0x94,
+        ];
+        let decoded = decode_cp1252(&raw);
+        assert_eq!(decoded, "café €100 — naïve “Œ™”");
+        assert_eq!(encode_cp1252(&decoded), raw);
+
+        // Characters outside CP1252 map to '?'
+        assert_eq!(encode_cp1252("A🚀日本B"), b"A???B");
     }
 }

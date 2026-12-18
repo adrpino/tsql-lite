@@ -11,8 +11,57 @@ use super::mdf_checksum::{
 
 /// Offset inside a PFS page where the 8088-byte per-page status array starts.
 pub const PFS_ARRAY_OFFSET: usize = 100;
+/// Number of pages tracked by each SQL Server PFS page (`1, 8088, 16176, ...`).
+pub const PFS_INTERVAL: usize = 8088;
+/// Maximum pages covered by a single SQL Server GAM interval (~3.994 GiB = 63,904 extents x 8 pages).
+pub const MAX_SINGLE_GAM_PAGES: usize = 511_232;
 /// Offset inside a GAM/SGAM/IAM page where the extent allocation bitmap starts (slot 1 + 4B header).
 pub const EXTENT_BITMAP_OFFSET: usize = 194;
+
+/// Pure function: map a `page_id` to `(pfs_page_id, index_within_pfs_array)`.
+/// Interval 0 (`0..8088`) uses Page `1`; interval `k >= 1` uses Page `k * 8088`.
+pub fn pfs_page_and_index(page_id: usize) -> (usize, usize) {
+    if page_id < PFS_INTERVAL {
+        (1, page_id)
+    } else {
+        let interval_start = (page_id / PFS_INTERVAL) * PFS_INTERVAL;
+        (interval_start, page_id - interval_start)
+    }
+}
+
+/// Pure function: returns `true` if uniform extent `ext` (`pages ext*8 .. ext*8+8`)
+/// begins with a secondary PFS page (`8088, 16176, ...` i.e. `ext > 0 && ext % 1011 == 0`).
+pub fn extent_contains_pfs_page(ext: usize) -> bool {
+    const EXTENTS_PER_PFS: usize = PFS_INTERVAL / 8; // 1011
+    ext > 0 && ext.is_multiple_of(EXTENTS_PER_PFS)
+}
+
+/// Pure function: synthesize a valid, checksummed secondary SQL Server PFS page (`page_type = 11`)
+/// at `pfs_page_id` (`8088, 16176, ...`) with its own slot (`index 0`) marked allocated (`0x40`).
+pub fn build_pfs_page(pfs_page_id: u32) -> [u8; MDF_PAGE_SIZE] {
+    let mut page = [0u8; MDF_PAGE_SIZE];
+    write_mdf_page_header(
+        &mut page,
+        &MdfPageHeaderSpec {
+            page_type: 11,
+            type_flag_bits: 1,
+            flag_bits: MDF_FLAG_CHECKSUM,
+            pminlen: 0,
+            slot_cnt: 1,
+            obj_id: 99,
+            free_cnt: 2,
+            free_data: 8188,
+            page_id: pfs_page_id,
+            file_id: 1,
+            ..Default::default()
+        },
+    );
+    page[0x60..0x64].copy_from_slice(&[0x00, 0x00, 0x9C, 0x1F]);
+    page[8190..8192].copy_from_slice(&0x0060u16.to_le_bytes());
+    page[PFS_ARRAY_OFFSET] = PFS_ALLOCATED_UNIFORM;
+    apply_mdf_page_checksum(&mut page);
+    page
+}
 
 /// PFS byte flags for an allocated page in a uniform extent.
 pub const PFS_ALLOCATED_UNIFORM: u8 = 0x40;
@@ -67,7 +116,8 @@ impl MdfFileImage {
         })
     }
 
-    /// Ensure `self.pages` is extended (in 8-page uniform extents) to include `page_id`.
+    /// Ensure `self.pages` is extended (in 8-page uniform extents) to include `page_id`,
+    /// initializing any secondary PFS pages (`8088, 16176, ...`) crossed during growth.
     pub fn ensure_page_capacity(&mut self, page_id: usize) -> Result<(), String> {
         let needed_extents = (page_id / 8) + 1;
         let needed_pages = needed_extents * 8;
@@ -78,7 +128,29 @@ impl MdfFileImage {
             ));
         }
         if self.pages.len() < needed_pages {
+            let old_len = self.pages.len();
             self.pages.resize(needed_pages, [0u8; MDF_PAGE_SIZE]);
+            let mut pfs_pid = old_len.div_ceil(PFS_INTERVAL).max(1) * PFS_INTERVAL;
+            while pfs_pid < needed_pages {
+                if self.pages[pfs_pid][0] == 0 {
+                    self.pages[pfs_pid] = build_pfs_page(pfs_pid as u32);
+                }
+                pfs_pid += PFS_INTERVAL;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ensure all secondary PFS pages (`8088, 16176, ...`) within `max_file_pages` exist and
+    /// are initialized so SQL Server `RESTORE DATABASE` sees every PFS page for the declared file size.
+    pub fn ensure_all_pfs_pages(&mut self) -> Result<(), String> {
+        let mut pfs_pid = PFS_INTERVAL;
+        while pfs_pid < self.max_file_pages {
+            self.ensure_page_capacity(pfs_pid)?;
+            if self.pages[pfs_pid][0] == 0 {
+                self.pages[pfs_pid] = build_pfs_page(pfs_pid as u32);
+            }
+            pfs_pid += PFS_INTERVAL;
         }
         Ok(())
     }
@@ -116,24 +188,37 @@ impl MdfFileImage {
         apply_mdf_page_checksum(&mut self.pages[3]);
     }
 
-    /// Read the PFS status byte for `page_id` (within first PFS interval `0..8088`).
+    /// Read the PFS status byte for `page_id` across any 8088-page PFS interval.
     pub fn pfs_byte(&self, page_id: usize) -> u8 {
-        self.pages[1][PFS_ARRAY_OFFSET + page_id]
+        let (pfs_pid, idx) = pfs_page_and_index(page_id);
+        self.pages
+            .get(pfs_pid)
+            .map(|pg| pg[PFS_ARRAY_OFFSET + idx])
+            .unwrap_or(0)
     }
 
-    /// Update the PFS status byte for `page_id` and refresh the PFS page checksum.
+    /// Update the PFS status byte for `page_id` across any 8088-page PFS interval
+    /// and refresh that PFS page's checksum if enabled.
     pub fn set_pfs_byte(&mut self, page_id: usize, val: u8) {
-        self.pages[1][PFS_ARRAY_OFFSET + page_id] = val;
-        // Note: SQL Server does not set CHECKSUM flag on PFS page 1 by default;
-        // only recompute checksum if the flag is already set.
-        let flags = u16::from_le_bytes([self.pages[1][4], self.pages[1][5]]);
+        let (pfs_pid, idx) = pfs_page_and_index(page_id);
+        if pfs_pid >= self.pages.len() {
+            return;
+        }
+        if pfs_pid >= PFS_INTERVAL && self.pages[pfs_pid][0] == 0 {
+            self.pages[pfs_pid] = build_pfs_page(pfs_pid as u32);
+        }
+        self.pages[pfs_pid][PFS_ARRAY_OFFSET + idx] = val;
+        let flags = u16::from_le_bytes([self.pages[pfs_pid][4], self.pages[pfs_pid][5]]);
         if (flags & MDF_FLAG_CHECKSUM) != 0 {
-            apply_mdf_page_checksum(&mut self.pages[1]);
+            apply_mdf_page_checksum(&mut self.pages[pfs_pid]);
         }
     }
 
     /// Allocate a specific 8-page uniform extent (e.g. extent 4 = page 32 for `sys.sysfiles1`).
     pub fn alloc_specific_uniform_extent(&mut self, ext: usize) -> Result<u32, String> {
+        if extent_contains_pfs_page(ext) {
+            return Err(format!("Extent {ext} holds a secondary PFS page and cannot be allocated"));
+        }
         if !self.gam_bit(ext) {
             return Err(format!("Uniform extent {ext} is already allocated in GAM"));
         }
@@ -143,10 +228,14 @@ impl MdfFileImage {
     }
 
     /// Allocate a fresh 8-page uniform extent (`extent_id`, first `page_id = extent_id * 8`)
-    /// from the GAM bitmap (`bit == 1` means free -> flipped to `0`).
+    /// from the GAM bitmap (`bit == 1` means free -> flipped to `0`), automatically skipping
+    /// extents that begin with secondary PFS pages (`8088, 16176, ...`).
     pub fn alloc_uniform_extent(&mut self) -> Result<u32, String> {
         let max_extents = self.max_file_pages / 8;
         for ext in self.next_extent_hint..max_extents {
+            if extent_contains_pfs_page(ext) {
+                continue;
+            }
             if self.gam_bit(ext) {
                 self.ensure_page_capacity(ext * 8 + 7)?;
                 self.set_gam_allocated(ext);
@@ -316,5 +405,43 @@ mod tests {
         assert_eq!(pfs_fullness_code(5000), 2); // 51-80%
         assert_eq!(pfs_fullness_code(7000), 3); // 81-95%
         assert_eq!(pfs_fullness_code(8000), 4); // 96-100%
+    }
+
+    #[test]
+    fn multi_pfs_intervals_route_and_skip_secondary_pfs_extents() {
+        assert_eq!(pfs_page_and_index(0), (1, 0));
+        assert_eq!(pfs_page_and_index(8087), (1, 8087));
+        assert_eq!(pfs_page_and_index(8088), (8088, 0));
+        assert_eq!(pfs_page_and_index(8100), (8088, 12));
+        assert_eq!(pfs_page_and_index(16176), (16176, 0));
+        assert!(!extent_contains_pfs_page(0));
+        assert!(!extent_contains_pfs_page(1010));
+        assert!(extent_contains_pfs_page(1011)); // page 8088
+        assert!(!extent_contains_pfs_page(1012));
+        assert!(extent_contains_pfs_page(2022)); // page 16176
+
+        let mut pages = vec![[0u8; MDF_PAGE_SIZE]; 16];
+        pages[2][EXTENT_BITMAP_OFFSET..8182].fill(0xFF);
+        pages[2][EXTENT_BITMAP_OFFSET] &= !0x03;
+        apply_mdf_page_checksum(&mut pages[2]);
+        let mut img = MdfFileImage {
+            pages,
+            next_extent_hint: 1010,
+            max_file_pages: 10_000,
+        };
+
+        // Extent 1010 allocates normally, 1011 (page 8088) is skipped, 1012 allocates!
+        assert_eq!(img.alloc_uniform_extent().unwrap(), 1010);
+        assert_eq!(img.alloc_uniform_extent().unwrap(), 1012);
+        // Secondary PFS page 8088 must be initialized, checksum-valid, and mark itself allocated
+        assert_eq!(img.pages[8088][0], 1);
+        assert_eq!(img.pages[8088][1], 11);
+        assert!(verify_mdf_page_checksum(&img.pages[8088]));
+        assert_eq!(img.pfs_byte(8088), PFS_ALLOCATED_UNIFORM);
+
+        // Writing PFS byte for page 8096 (extent 1012) routes into page 8088 and keeps checksum valid
+        img.set_pfs_byte(8096, PFS_ALLOCATED_UNIFORM | 2);
+        assert_eq!(img.pfs_byte(8096), PFS_ALLOCATED_UNIFORM | 2);
+        assert!(verify_mdf_page_checksum(&img.pages[8088]));
     }
 }

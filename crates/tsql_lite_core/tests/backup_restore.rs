@@ -1463,3 +1463,400 @@ fn test_engine_export_database_to_bak_native_mtf_format() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_bak_and_bacpac_rowversion_sql_variant_xml_cp1252_and_vector_roundtrip() {
+    let dir = temp_dir("p1_p2_types_roundtrip");
+    let bak = dir.join("p1_p2.bak");
+    let bacpac = dir.join("p1_p2.bacpac");
+    let bak_sql = sql_str(&bak);
+    let bacpac_sql = sql_str(&bacpac);
+
+    let mut engine = Engine::new();
+    exec(
+        &mut engine,
+        "CREATE DATABASE P12Src;
+         USE P12Src;
+         CREATE TABLE dbo.RichTypes (
+             Id INT NOT NULL,
+             Rv ROWVERSION NOT NULL,
+             AfterRv INT NOT NULL,
+             CpTxt VARCHAR(60) NULL,
+             VarCol SQL_VARIANT NULL,
+             Doc XML NULL,
+             Dto DATETIMEOFFSET NULL,
+             Emb VECTOR(3) NULL
+         );
+         INSERT INTO dbo.RichTypes (Id, AfterRv, CpTxt, VarCol, Doc, Dto, Emb)
+         VALUES
+             (1, 777, 'café €100 — naïve', CAST(42 AS INT),
+              '<root id=\"1\"><item>a &amp; b</item><empty/></root>',
+              '2026-04-16 14:35:22.1234567 +02:00',
+              CAST('[1.5,-2.25,0]' AS VECTOR(3))),
+             (2, 888, 'plain', CAST(N'héllo 🚀' AS NVARCHAR(20)),
+              '<ns:doc xmlns:ns=\"http://ex.test\" ns:k=\"v\"><!-- c --><?pi v?><t>café 日本語 🚀</t></ns:doc>',
+              '1999-12-31 23:59:59.999 -05:00',
+              CAST('[0.25,0.5,0.75]' AS VECTOR(3))),
+             (3, 999, NULL, CAST(-12345.6789 AS DECIMAL(18, 4)),
+              CAST('<big>' + REPLICATE(N'Z', 10500) + '</big>' AS XML),
+              NULL,
+              NULL),
+             (4, 1000, NULL, NULL, NULL, NULL, NULL);",
+    );
+
+    exec(
+        &mut engine,
+        &format!(
+            "USE master;
+             BACKUP DATABASE P12Src TO DISK = N'{bak_sql}' WITH FORMAT, INIT;
+             BACKUP DATABASE P12Src TO DISK = N'{bacpac_sql}';"
+        ),
+    );
+
+    exec(
+        &mut engine,
+        &format!(
+            "RESTORE DATABASE P12FromBak FROM DISK = N'{bak_sql}' WITH RECOVERY;
+             RESTORE DATABASE P12FromBacpac FROM DISK = N'{bacpac_sql}' WITH RECOVERY;"
+        ),
+    );
+
+    for db in ["P12FromBak", "P12FromBacpac"] {
+        let res = query(
+            &mut engine,
+            &format!(
+                "USE {db};
+                 SELECT Id, DATALENGTH(Rv), AfterRv, CpTxt,
+                        CAST(VarCol AS NVARCHAR(100)),
+                        LEN(CAST(Doc AS NVARCHAR(MAX))),
+                        LEFT(CAST(Doc AS NVARCHAR(MAX)), 200),
+                        CAST(Dto AS VARCHAR(40)),
+                        CAST(Emb AS NVARCHAR(50))
+                 FROM dbo.RichTypes
+                 ORDER BY Id;"
+            ),
+        );
+        assert_eq!(res.rows.len(), 4, "{db}: row count");
+        assert_eq!(res.rows[0][1], Value::Int(8), "{db}: ROWVERSION 8 bytes");
+        assert_eq!(res.rows[0][2], Value::Int(777), "{db}: INT after ROWVERSION aligned");
+        assert_eq!(
+            res.rows[0][3],
+            Value::VarChar("café €100 — naïve".to_string()),
+            "{db}: CP1252 VARCHAR"
+        );
+        assert_eq!(res.rows[0][4], Value::NVarChar("42".to_string()), "{db}: SQL_VARIANT INT");
+        assert_eq!(
+            res.rows[0][6].to_string_value(),
+            "<root id=\"1\"><item>a &amp; b</item><empty/></root>",
+            "{db}: XML row 1"
+        );
+        assert_eq!(
+            res.rows[0][7],
+            Value::VarChar("2026-04-16 14:35:22.1234567 +02:00".to_string()),
+            "{db}: DATETIMEOFFSET +02:00"
+        );
+        assert_eq!(
+            res.rows[0][8],
+            Value::NVarChar("[1.5,-2.25,0]".to_string()),
+            "{db}: VECTOR(3)"
+        );
+
+        assert_eq!(res.rows[1][2], Value::Int(888), "{db}: row 2 AfterRv");
+        assert_eq!(
+            res.rows[1][4],
+            Value::NVarChar("héllo 🚀".to_string()),
+            "{db}: SQL_VARIANT NVARCHAR"
+        );
+        assert_eq!(
+            res.rows[1][6].to_string_value(),
+            "<ns:doc xmlns:ns=\"http://ex.test\" ns:k=\"v\"><!-- c --><?pi v?><t>café 日本語 🚀</t></ns:doc>",
+            "{db}: XML namespaces/comment/PI/Unicode"
+        );
+        assert_eq!(
+            res.rows[1][7],
+            Value::VarChar("1999-12-31 23:59:59.999 -05:00".to_string()),
+            "{db}: DATETIMEOFFSET -05:00"
+        );
+
+        assert_eq!(
+            res.rows[2][4],
+            Value::NVarChar("-12345.6789".to_string()),
+            "{db}: SQL_VARIANT DECIMAL"
+        );
+        assert_eq!(
+            res.rows[2][5],
+            Value::Int(10511),
+            "{db}: >10KB XML LOB (<big> + 10500 Z + </big>)"
+        );
+
+        assert_eq!(res.rows[3][3], Value::Null, "{db}: row 4 NULL CpTxt");
+        assert_eq!(res.rows[3][4], Value::Null, "{db}: row 4 NULL SQL_VARIANT");
+        assert_eq!(res.rows[3][6], Value::Null, "{db}: row 4 NULL XML");
+        assert_eq!(res.rows[3][7], Value::Null, "{db}: row 4 NULL DATETIMEOFFSET");
+        assert_eq!(res.rows[3][8], Value::Null, "{db}: row 4 NULL VECTOR");
+    }
+
+    // Verify ROWVERSION metadata survived .bak restore: inserting without Rv auto-populates it
+    exec(
+        &mut engine,
+        "USE P12FromBak;
+         INSERT INTO dbo.RichTypes (Id, AfterRv, CpTxt) VALUES (5, 555, 'post-restore');",
+    );
+    let post = query(
+        &mut engine,
+        "USE P12FromBak; SELECT Id, DATALENGTH(Rv), AfterRv FROM dbo.RichTypes WHERE Id = 5;",
+    );
+    assert_eq!(post.rows.len(), 1);
+    assert_eq!(post.rows[0][1], Value::Int(8));
+    assert_eq!(post.rows[0][2], Value::Int(555));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_restore_with_file_n_selects_backup_set_from_multi_set_mtf() {
+    let dir = temp_dir("multiset_file_n");
+    let bak1 = dir.join("set1.bak");
+    let bak2 = dir.join("set2.bak");
+    let combined = dir.join("multi_set.bak");
+    let bak1_sql = sql_str(&bak1);
+    let bak2_sql = sql_str(&bak2);
+    let combined_sql = sql_str(&combined);
+
+    let mut engine = Engine::new();
+    exec(
+        &mut engine,
+        "CREATE DATABASE MultiSrc;
+         USE MultiSrc;
+         CREATE TABLE dbo.Events (Id INT NOT NULL, Tag NVARCHAR(40) NOT NULL);
+         INSERT INTO dbo.Events VALUES (1, N'v1-only');",
+    );
+    exec(
+        &mut engine,
+        &format!(
+            "USE master;
+             BACKUP DATABASE MultiSrc TO DISK = N'{bak1_sql}'
+             WITH FORMAT, INIT, NAME = N'SetOne';"
+        ),
+    );
+
+    exec(
+        &mut engine,
+        "USE MultiSrc;
+         INSERT INTO dbo.Events VALUES (2, N'v2-added');",
+    );
+    exec(
+        &mut engine,
+        &format!(
+            "USE master;
+             BACKUP DATABASE MultiSrc TO DISK = N'{bak2_sql}'
+             WITH FORMAT, INIT, NAME = N'SetTwo';"
+        ),
+    );
+
+    // Combine Set 1 (strip trailing SFMB if any? Keep full Set 1 and append Set 2 starting from its SSET with position=2)
+    let mut b1 = fs::read(&bak1).expect("read set1");
+    let mut b2 = fs::read(&bak2).expect("read set2");
+
+    // Locate SSET in b2, patch its data_set_number (offset 0x3E) from 1 -> 2 and recompute 16-bit MTF header XOR checksum (offset 0x32)
+    let sset2_pos = b2
+        .windows(4)
+        .position(|w| w == b"SSET")
+        .expect("SSET in set2");
+    b2[sset2_pos + 0x3E..sset2_pos + 0x40].copy_from_slice(&2u16.to_le_bytes());
+    let mut xsum: u16 = 0;
+    for chunk in b2[sset2_pos..sset2_pos + 0x32].as_chunks::<2>().0 {
+        xsum ^= u16::from_le_bytes(*chunk);
+    }
+    b2[sset2_pos + 0x32..sset2_pos + 0x34].copy_from_slice(&xsum.to_le_bytes());
+
+    // Append from SSET2 onward directly after b1 (which ends with ESET + SFMB filemark)
+    b1.extend_from_slice(&b2[sset2_pos..]);
+    fs::write(&combined, &b1).expect("write multi_set.bak");
+
+    // 1. RESTORE HEADERONLY returns both backup sets
+    let hdr_all = query(
+        &mut engine,
+        &format!("USE master; RESTORE HEADERONLY FROM DISK = N'{combined_sql}';"),
+    );
+    assert_eq!(hdr_all.rows.len(), 2);
+    let name_idx = col_index(&hdr_all, "BackupName");
+    let pos_idx = col_index(&hdr_all, "Position");
+    assert_eq!(hdr_all.rows[0][name_idx], Value::NVarChar("SetOne".to_string()));
+    assert_eq!(hdr_all.rows[0][pos_idx], Value::SmallInt(1));
+    assert_eq!(hdr_all.rows[1][name_idx], Value::NVarChar("SetTwo".to_string()));
+    assert_eq!(hdr_all.rows[1][pos_idx], Value::SmallInt(2));
+
+    // 2. RESTORE HEADERONLY WITH FILE = 2 filters to Set 2
+    let hdr_2 = query(
+        &mut engine,
+        &format!("RESTORE HEADERONLY FROM DISK = N'{combined_sql}' WITH FILE = 2;"),
+    );
+    assert_eq!(hdr_2.rows.len(), 1);
+    assert_eq!(hdr_2.rows[0][name_idx], Value::NVarChar("SetTwo".to_string()));
+    assert_eq!(hdr_2.rows[0][pos_idx], Value::SmallInt(2));
+
+    // 3. RESTORE FILELISTONLY & VERIFYONLY WITH FILE = 2 succeed; FILE = 3 errors
+    let fl_2 = query(
+        &mut engine,
+        &format!("RESTORE FILELISTONLY FROM DISK = N'{combined_sql}' WITH FILE = 2;"),
+    );
+    assert_eq!(fl_2.rows.len(), 2);
+    exec(
+        &mut engine,
+        &format!("RESTORE VERIFYONLY FROM DISK = N'{combined_sql}' WITH FILE = 2;"),
+    );
+    let err_v = engine
+        .exec(&format!(
+            "RESTORE VERIFYONLY FROM DISK = N'{combined_sql}' WITH FILE = 3;"
+        ))
+        .unwrap_err();
+    assert!(
+        err_v.to_string().contains("position 3"),
+        "expected out-of-range FILE error, got: {err_v}"
+    );
+
+    // 4. RESTORE DATABASE WITH FILE = 1 restores v1 (1 row), WITH FILE = 2 restores v2 (2 rows)
+    exec(
+        &mut engine,
+        &format!(
+            "RESTORE DATABASE MultiDst1 FROM DISK = N'{combined_sql}' WITH FILE = 1, RECOVERY;
+             RESTORE DATABASE MultiDst2 FROM DISK = N'{combined_sql}' WITH FILE = 2, RECOVERY;"
+        ),
+    );
+    let r1 = query(&mut engine, "USE MultiDst1; SELECT Id, Tag FROM dbo.Events ORDER BY Id;");
+    assert_eq!(r1.rows.len(), 1);
+    assert_eq!(r1.rows[0][1], Value::NVarChar("v1-only".to_string()));
+
+    let r2 = query(&mut engine, "USE MultiDst2; SELECT Id, Tag FROM dbo.Events ORDER BY Id;");
+    assert_eq!(r2.rows.len(), 2);
+    assert_eq!(r2.rows[1][1], Value::NVarChar("v2-added".to_string()));
+
+    // 5. Out-of-range FILE = 99 errors cleanly
+    let err_r = engine
+        .exec(&format!(
+            "RESTORE DATABASE MultiBad FROM DISK = N'{combined_sql}' WITH FILE = 99, RECOVERY;"
+        ))
+        .unwrap_err();
+    assert!(
+        err_r.to_string().contains("position 99"),
+        "expected out-of-range FILE error, got: {err_r}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bak_schema_fidelity_identity_defaults_checks_fks_pks_uniques_and_indexes_roundtrip() {
+    let dir = temp_dir("p3_schema_fidelity");
+    let bak = dir.join("p3_schema.bak");
+    let bak_sql = sql_str(&bak);
+
+    let mut engine = Engine::new();
+    exec(
+        &mut engine,
+        "CREATE DATABASE P3Src;
+         USE P3Src;
+         CREATE TABLE dbo.Parent (
+             Id INT IDENTITY(10, 5) NOT NULL CONSTRAINT PK_Parent PRIMARY KEY CLUSTERED,
+             Code NVARCHAR(20) NOT NULL CONSTRAINT UQ_Parent_Code UNIQUE NONCLUSTERED,
+             Status TINYINT NOT NULL CONSTRAINT DF_Parent_Status DEFAULT (1) CONSTRAINT CK_Parent_Status CHECK (Status IN (0, 1, 2)),
+             Score INT NULL
+         );
+         CREATE NONCLUSTERED INDEX IX_Parent_Score ON dbo.Parent (Score);
+         INSERT INTO dbo.Parent (Code, Status, Score)
+         VALUES (N'beta', 1, 200), (N'alpha', 2, 100), (N'gamma', 0, NULL);
+
+         CREATE TABLE dbo.Child (
+             ChildId INT NOT NULL CONSTRAINT PK_Child PRIMARY KEY NONCLUSTERED,
+             ParentId INT NOT NULL CONSTRAINT FK_Child_Parent FOREIGN KEY REFERENCES dbo.Parent (Id) ON DELETE CASCADE ON UPDATE NO ACTION,
+             Label VARCHAR(40) NULL,
+             CONSTRAINT CK_Child_Label CHECK (LEN(Label) > 0)
+         );
+         CREATE NONCLUSTERED INDEX IX_Child_ParentId ON dbo.Child (ParentId);
+         INSERT INTO dbo.Child (ChildId, ParentId, Label)
+         VALUES (20, 15, 'second'), (10, 10, 'first');",
+    );
+
+    exec(
+        &mut engine,
+        &format!(
+            "USE master;
+             BACKUP DATABASE P3Src TO DISK = N'{bak_sql}' WITH FORMAT, INIT;
+             RESTORE VERIFYONLY FROM DISK = N'{bak_sql}' WITH CHECKSUM;
+             RESTORE DATABASE P3Dst FROM DISK = N'{bak_sql}' WITH RECOVERY;"
+        ),
+    );
+
+    // 1. IDENTITY(10, 5) + DEFAULT(1) continue cleanly after restore
+    exec(
+        &mut engine,
+        "USE P3Dst; INSERT INTO dbo.Parent (Code, Score) VALUES (N'delta', 300);",
+    );
+    let inserted = query(
+        &mut engine,
+        "USE P3Dst; SELECT Id, Code, Status, Score FROM dbo.Parent WHERE Code = N'delta';",
+    );
+    assert_eq!(inserted.rows.len(), 1);
+    assert_eq!(inserted.rows[0][0], Value::Int(25), "IDENTITY(10, 5) must advance to 25");
+    assert_eq!(inserted.rows[0][2], Value::TinyInt(1), "DEFAULT (1) must populate Status=1");
+
+    // 2. UNIQUE constraint rejects duplicate Code
+    assert!(
+        engine
+            .exec("USE P3Dst; INSERT INTO dbo.Parent (Code, Status) VALUES (N'alpha', 1);")
+            .is_err(),
+        "UNIQUE constraint on Parent.Code should reject duplicates after restore"
+    );
+
+    // 3. CHECK constraints reject invalid Status & empty Label
+    assert!(
+        engine
+            .exec("USE P3Dst; INSERT INTO dbo.Parent (Code, Status) VALUES (N'bad', 9);")
+            .is_err(),
+        "CHECK constraint on Parent.Status should reject 9 after restore"
+    );
+    assert!(
+        engine
+            .exec("USE P3Dst; INSERT INTO dbo.Child (ChildId, ParentId, Label) VALUES (30, 10, '');")
+            .is_err(),
+        "CHECK constraint on Child.Label should reject empty string after restore"
+    );
+
+    // 4. PRIMARY KEY NONCLUSTERED on Child rejects duplicate ChildId
+    assert!(
+        engine
+            .exec("USE P3Dst; INSERT INTO dbo.Child (ChildId, ParentId, Label) VALUES (10, 10, 'dup');")
+            .is_err(),
+        "PK on Child.ChildId should reject duplicates after restore"
+    );
+
+    // 5. FOREIGN KEY rejects orphan ParentId and ON DELETE CASCADE deletes matching Child row
+    assert!(
+        engine
+            .exec("USE P3Dst; INSERT INTO dbo.Child (ChildId, ParentId, Label) VALUES (31, 9999, 'orphan');")
+            .is_err(),
+        "FOREIGN KEY on Child.ParentId should reject missing parent after restore"
+    );
+    exec(&mut engine, "USE P3Dst; DELETE FROM dbo.Parent WHERE Id = 15;");
+    let remaining_children = query(
+        &mut engine,
+        "USE P3Dst; SELECT ChildId, ParentId FROM dbo.Child ORDER BY ChildId;",
+    );
+    assert_eq!(remaining_children.rows.len(), 1, "ON DELETE CASCADE must remove Child row with ParentId=15");
+    assert_eq!(remaining_children.rows[0][0], Value::Int(10));
+
+    // 6. Secondary indexes survive in sys.indexes
+    let idxs = query(
+        &mut engine,
+        "USE P3Dst;
+         SELECT name FROM sys.indexes
+         WHERE name IN (N'IX_Parent_Score', N'IX_Child_ParentId')
+         ORDER BY name;",
+    );
+    assert_eq!(idxs.rows.len(), 2);
+    assert_eq!(idxs.rows[0][0].to_string_value(), "IX_Child_ParentId");
+    assert_eq!(idxs.rows[1][0].to_string_value(), "IX_Parent_Score");
+
+    let _ = fs::remove_dir_all(&dir);
+}

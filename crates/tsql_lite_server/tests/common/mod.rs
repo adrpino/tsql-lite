@@ -7,10 +7,7 @@ use tokio::net::TcpStream;
 use tokio_util::compat::TokioAsyncWriteCompatExt;
 
 pub fn init_test_logger() {
-    let mut logger = env_logger::builder();
-    logger.is_test(true);
-    logger.filter_module("tiberius", log::LevelFilter::Error);
-    let _ = logger.try_init();
+    tsql_lite_server::logging::init_test_logger(&[("tiberius", log::LevelFilter::Error)]);
 }
 
 pub fn row_to_strings(row: &Row) -> Vec<String> {
@@ -64,7 +61,7 @@ pub async fn start_server() -> u16 {
 }
 
 pub async fn start_server_with_config(config: ServerConfig) -> u16 {
-    let _ = env_logger::builder().is_test(true).try_init();
+    tsql_lite_server::logging::init_test_logger(&[]);
 
     let mut server = TdsServer::new_with_database(Database::new(), config);
     let addr = server.bind().await.unwrap();

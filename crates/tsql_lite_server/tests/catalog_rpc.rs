@@ -31,7 +31,7 @@ fn row_to_strings(row: &Row) -> Vec<String> {
 }
 
 async fn start_server() -> u16 {
-    let _ = env_logger::builder().is_test(true).try_init();
+    tsql_lite_server::logging::init_test_logger(&[]);
 
     let config = ServerConfig {
         host: "127.0.0.1".to_string(),

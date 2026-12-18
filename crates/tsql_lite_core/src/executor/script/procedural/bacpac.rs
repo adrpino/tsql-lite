@@ -345,7 +345,10 @@ pub(crate) fn build_dac_metadata_xml(db_name: &str) -> String {
     )
 }
 
-fn dac_type_specifier_xml(ty: &DataType) -> String {
+fn dac_type_specifier_xml(ty: &DataType, is_rowversion: bool) -> String {
+    if is_rowversion {
+        return "<Element Type=\"SqlTypeSpecifier\"><Relationship Name=\"Type\"><Entry><References ExternalSource=\"BuiltIns\" Name=\"[timestamp]\" /></Entry></Relationship></Element>".to_string();
+    }
     let (sql_name, extra_props) = match ty {
         DataType::Bit => ("bit", String::new()),
         DataType::TinyInt => ("tinyint", String::new()),
@@ -508,7 +511,7 @@ xmlns=\"http://schemas.microsoft.com/sqlserver/dac/Serialization/2012/02\">\n\
                     ));
                 }
             }
-            xml.push_str(&dac_type_specifier_xml(&col.data_type));
+            xml.push_str(&dac_type_specifier_xml(&col.data_type, col.is_rowversion));
             xml.push_str("</Element></Entry>\n");
         }
 
@@ -2099,6 +2102,59 @@ mod tests {
         assert_eq!(
             decode_bcp_value(&cp_buf, &mut cp_pos, &DataType::VarChar { max_len: 50 }).unwrap(),
             cp_val
+        );
+    }
+
+    #[test]
+    fn bacpac_roundtrip_preserves_rowversion_column_flag() {
+        let mut id_col = test_col(1, "Id", DataType::Int, false);
+        id_col.primary_key = true;
+        let mut rv_col = test_col(2, "Rv", DataType::Binary { len: 8 }, false);
+        rv_col.is_rowversion = true;
+
+        let table = TableDef {
+            id: 1,
+            schema_id: 1,
+            schema_name: "dbo".to_string(),
+            name: "Items".to_string(),
+            columns: vec![id_col, rv_col],
+            check_constraints: vec![],
+            foreign_keys: vec![],
+            unique_constraints: vec![],
+        };
+        let snapshot = DatabaseCatalogSnapshot {
+            source_database: "RvDb".to_string(),
+            source_is_user_db: true,
+            compatibility_level: 160,
+            recovery_model: "SIMPLE".to_string(),
+            read_committed_snapshot: false,
+            allow_snapshot_isolation: false,
+            schemas: vec!["dbo".to_string()],
+            tables: vec![table],
+            indexes: vec![],
+            views: vec![],
+            routines: vec![],
+            triggers: vec![],
+            sequences: vec![],
+            synonyms: vec![],
+        };
+        let mut rows = HashMap::new();
+        rows.insert(
+            1,
+            vec![StoredRow {
+                deleted: false,
+                values: vec![
+                    Value::Int(1),
+                    Value::Binary(vec![0, 0, 0, 0, 0, 0, 0x07, 0xD1]),
+                ],
+            }],
+        );
+
+        let archive = export_bacpac(&snapshot, &rows, "2026-01-01T00:00:00Z").expect("export");
+        let parsed = parse_bacpac(&archive).expect("parse");
+        assert!(
+            parsed.tables[0].columns[1].is_rowversion,
+            "ROWVERSION column exported to .bacpac must preserve is_rowversion=true on re-import"
         );
     }
 }

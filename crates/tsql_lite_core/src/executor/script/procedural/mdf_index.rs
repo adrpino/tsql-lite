@@ -33,6 +33,89 @@ pub fn uuid_sqlserver_sort_key(u: &uuid::Uuid) -> [u8; 16] {
     ]
 }
 
+/// Map a character to its `(primary_weight, diacritic_weight)` under SQL Server's
+/// `SQL_Latin1_General_CP1_CI_AS` collation:
+/// - Control/whitespace < punctuation/symbols (including `_`) < digits (`0`-`9`) < letters (`a`-`z`).
+/// - Case-insensitive (`'A'` == `'a'`), accent-sensitive (base letter first, then diacritic weight).
+fn sql_latin1_ci_as_weights(c: char) -> (u32, u8) {
+    let lc = match c {
+        'A'..='Z' => (c as u8 + 32) as char,
+        '\u{00C0}'..='\u{00D6}' | '\u{00D8}'..='\u{00DE}' => {
+            char::from_u32(c as u32 + 32).unwrap_or(c)
+        }
+        '\u{0178}' => '\u{00FF}', // Ÿ -> ÿ
+        _ => c,
+    };
+    match lc {
+        // Control & whitespace
+        '\0'..=' ' => (0x0001_0000 + lc as u32, 0),
+        // Punctuation & symbols (all sort BEFORE digits '0'-'9' in SQL_Latin1_General_CP1_CI_AS)
+        '!'..='/' | ':'..='@' | '['..='`' | '{'..='~' => (0x0002_0000 + lc as u32, 0),
+        // Digits
+        '0'..='9' => (0x0003_0000 + (lc as u32 - '0' as u32), 0),
+        // Basic Latin letters
+        'a'..='z' => (0x0004_0000 + (lc as u32 - 'a' as u32), 0),
+        // Latin-1 accented letters share primary weight with their base letter,
+        // differentiated on the secondary (accent-sensitive) pass.
+        'à' => (0x0004_0000, 1),
+        'á' => (0x0004_0000, 2),
+        'â' => (0x0004_0000, 3),
+        'ã' => (0x0004_0000, 4),
+        'ä' => (0x0004_0000, 5),
+        'å' => (0x0004_0000, 6),
+        'ç' => (0x0004_0000 + ('c' as u32 - 'a' as u32), 1),
+        'è' => (0x0004_0000 + ('e' as u32 - 'a' as u32), 1),
+        'é' => (0x0004_0000 + ('e' as u32 - 'a' as u32), 2),
+        'ê' => (0x0004_0000 + ('e' as u32 - 'a' as u32), 3),
+        'ë' => (0x0004_0000 + ('e' as u32 - 'a' as u32), 4),
+        'ì' => (0x0004_0000 + ('i' as u32 - 'a' as u32), 1),
+        'í' => (0x0004_0000 + ('i' as u32 - 'a' as u32), 2),
+        'î' => (0x0004_0000 + ('i' as u32 - 'a' as u32), 3),
+        'ï' => (0x0004_0000 + ('i' as u32 - 'a' as u32), 4),
+        'ñ' => (0x0004_0000 + ('n' as u32 - 'a' as u32), 1),
+        'ò' => (0x0004_0000 + ('o' as u32 - 'a' as u32), 1),
+        'ó' => (0x0004_0000 + ('o' as u32 - 'a' as u32), 2),
+        'ô' => (0x0004_0000 + ('o' as u32 - 'a' as u32), 3),
+        'õ' => (0x0004_0000 + ('o' as u32 - 'a' as u32), 4),
+        'ö' => (0x0004_0000 + ('o' as u32 - 'a' as u32), 5),
+        'ø' => (0x0004_0000 + ('o' as u32 - 'a' as u32), 6),
+        'ù' => (0x0004_0000 + ('u' as u32 - 'a' as u32), 1),
+        'ú' => (0x0004_0000 + ('u' as u32 - 'a' as u32), 2),
+        'û' => (0x0004_0000 + ('u' as u32 - 'a' as u32), 3),
+        'ü' => (0x0004_0000 + ('u' as u32 - 'a' as u32), 4),
+        'ý' => (0x0004_0000 + ('y' as u32 - 'a' as u32), 1),
+        'ÿ' => (0x0004_0000 + ('y' as u32 - 'a' as u32), 2),
+        other => (0x0005_0000 + other.to_lowercase().next().unwrap_or(other) as u32, 0),
+    }
+}
+
+fn compare_sql_latin1_ci_as(a: &str, b: &str) -> Ordering {
+    let ta = a.trim_end_matches(' ');
+    let tb = b.trim_end_matches(' ');
+    let mut ia = ta.chars();
+    let mut ib = tb.chars();
+    let mut secondary_ord = Ordering::Equal;
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ca), Some(cb)) => {
+                let (pa, da) = sql_latin1_ci_as_weights(ca);
+                let (pb, db) = sql_latin1_ci_as_weights(cb);
+                match pa.cmp(&pb) {
+                    Ordering::Equal => {
+                        if secondary_ord == Ordering::Equal {
+                            secondary_ord = da.cmp(&db);
+                        }
+                    }
+                    ord => return ord,
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => return secondary_ord,
+        }
+    }
+}
+
 /// Pure SQL Server `SQL_Latin1_General_CP1_CI_AS` index key comparator (`NULL` sorts first).
 pub fn compare_sql_key_values(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
@@ -75,12 +158,7 @@ pub fn compare_sql_key_values(a: &Value, b: &Value) -> Ordering {
         (
             Value::Char(x) | Value::VarChar(x) | Value::NChar(x) | Value::NVarChar(x),
             Value::Char(y) | Value::VarChar(y) | Value::NChar(y) | Value::NVarChar(y),
-        ) => {
-            // SQL Server CI_AS compares case-insensitively and ignores trailing spaces
-            let tx = x.trim_end_matches(' ').to_lowercase();
-            let ty = y.trim_end_matches(' ').to_lowercase();
-            tx.cmp(&ty)
-        }
+        ) => compare_sql_latin1_ci_as(x, y),
         (Value::Binary(x) | Value::VarBinary(x), Value::Binary(y) | Value::VarBinary(y)) => {
             x.cmp(y)
         }
@@ -519,6 +597,43 @@ pub fn encode_heap_rid(page_id: u32, file_id: u16, slot_id: u16) -> Value {
     b[4..6].copy_from_slice(&file_id.to_le_bytes());
     b[6..8].copy_from_slice(&slot_id.to_le_bytes());
     Value::Binary(b.to_vec())
+}
+
+/// Compare two 8-byte Heap RID values in SQL Server's numeric `(file_id, page_id, slot_id)` order
+/// rather than raw little-endian byte order.
+pub fn compare_heap_rid(a: &Value, b: &Value) -> Ordering {
+    let decode = |v: &Value| -> Option<(u16, u32, u16)> {
+        if let Value::Binary(bytes) = v {
+            if bytes.len() == 8 {
+                let page_id = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+                let file_id = u16::from_le_bytes(bytes[4..6].try_into().ok()?);
+                let slot_id = u16::from_le_bytes(bytes[6..8].try_into().ok()?);
+                return Some((file_id, page_id, slot_id));
+            }
+        }
+        None
+    };
+    match (decode(a), decode(b)) {
+        (Some(ra), Some(rb)) => ra.cmp(&rb),
+        _ => compare_sql_key_values(a, b),
+    }
+}
+
+/// Compare two index leaf value tuples; when `has_trailing_heap_rid` is `true`, the final element
+/// is compared as an 8-byte Heap RID `(file_id, page_id, slot_id)` instead of raw LE bytes.
+pub fn compare_index_entry_values(a: &[Value], b: &[Value], has_trailing_heap_rid: bool) -> Ordering {
+    let len = a.len().min(b.len());
+    for i in 0..len {
+        let ord = if has_trailing_heap_rid && i + 1 == len {
+            compare_heap_rid(&a[i], &b[i])
+        } else {
+            compare_sql_key_values(&a[i], &b[i])
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 /// Result of writing a user clustered (`page_type = 1`) or non-clustered (`page_type = 2`) B-tree.
@@ -974,5 +1089,59 @@ mod tests {
         assert_eq!(root_pg[3], 1); // level 1
         assert_eq!(u16::from_le_bytes([root_pg[22], root_pg[23]]) as usize, bt.leaf_page_count);
         assert!(verify_mdf_page_checksum(root_pg));
+    }
+
+    #[test]
+    fn compare_sql_key_values_matches_sql_latin1_general_cp1_ci_as_order() {
+        // In SQL_Latin1_General_CP1_CI_AS, punctuation '_' sorts BEFORE digits '0'
+        assert_eq!(
+            compare_sql_key_values(
+                &Value::NVarChar("_a".to_string()),
+                &Value::NVarChar("0a".to_string()),
+            ),
+            Ordering::Less,
+            "SQL_Latin1_General_CP1_CI_AS sorts '_' before '0'"
+        );
+
+        // In SQL_Latin1_General_CP1_CI_AS, accented 'é' sorts between 'e' and 'f', not after 'z'
+        assert_eq!(
+            compare_sql_key_values(
+                &Value::NVarChar("é".to_string()),
+                &Value::NVarChar("f".to_string()),
+            ),
+            Ordering::Less,
+            "SQL_Latin1_General_CP1_CI_AS sorts 'é' before 'f'"
+        );
+    }
+
+    #[test]
+    fn compare_sql_key_values_orders_heap_rids_numerically_across_page_256_boundary() {
+        // Duplicate keys on a heap non-clustered index tie-break on RID (file_id, page_id, slot_id).
+        // Page 255 (LE: FF 00 00 00) must sort BEFORE page 256 (LE: 00 01 00 00), while regular
+        // BINARY(8) columns still compare byte-lexicographically.
+        let rid_p255 = encode_heap_rid(255, 1, 0);
+        let rid_p256 = encode_heap_rid(256, 1, 0);
+        assert_eq!(
+            compare_index_entry_values(
+                &[Value::Int(42), rid_p255.clone()],
+                &[Value::Int(42), rid_p256.clone()],
+                true,
+            ),
+            Ordering::Less,
+            "heap RID (1:255:0) must sort before (1:256:0), not by little-endian byte order"
+        );
+        // Same page, slot 255 < slot 256
+        assert_eq!(
+            compare_heap_rid(&encode_heap_rid(10, 1, 255), &encode_heap_rid(10, 1, 256)),
+            Ordering::Less,
+        );
+        // Regular BINARY(8) comparison is untouched
+        assert_eq!(
+            compare_sql_key_values(
+                &Value::Binary(vec![0, 0, 0, 0, 0, 0, 0x01, 0x00]),
+                &Value::Binary(vec![0, 0, 0, 0, 0, 0, 0x02, 0x00]),
+            ),
+            Ordering::Less,
+        );
     }
 }

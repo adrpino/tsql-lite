@@ -20,6 +20,8 @@ pub(crate) mod mdf_catalog;
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 pub(crate) mod mdf_checksum;
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
+pub(crate) mod mdf_decode;
+#[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 pub(crate) mod mdf_encoder;
 #[cfg(all(feature = "checkpoint", not(target_arch = "wasm32")))]
 pub(crate) mod mdf_index;

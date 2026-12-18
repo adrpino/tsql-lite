@@ -29,7 +29,8 @@ use super::mdf_encoder::{
     write_heap_data_pages_with_rids, MdfColumnLayout, MdfLobWriter,
 };
 use super::mdf_index::{
-    compare_sql_key_values, compute_index_column_layouts, encode_fk_status, encode_heap_rid,
+    compare_index_entry_values, compare_sql_key_values, compute_index_column_layouts,
+    encode_fk_status, encode_heap_rid,
     encode_identity_idtval, encode_index_leaf_record, is_indexable_key_type,
     write_user_btree_pages,
 };
@@ -2187,14 +2188,9 @@ pub fn inject_user_table_with_indexes(
                 .collect();
             raw_entries.push((vals, key_vals));
         }
+        let has_trailing_heap_rid = clustered_idx.is_none();
         raw_entries.sort_by(|(va, _), (vb, _)| {
-            for (x, y) in va.iter().zip(vb.iter()) {
-                let ord = compare_sql_key_values(x, y);
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
-                }
-            }
-            std::cmp::Ordering::Equal
+            compare_index_entry_values(va, vb, has_trailing_heap_rid)
         });
 
         let btree_entries: Vec<(Vec<u8>, Vec<Value>)> = raw_entries

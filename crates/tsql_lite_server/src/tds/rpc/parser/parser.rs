@@ -81,6 +81,7 @@ impl<'a> RpcFrameParser<'a> {
             RpcProc::SpColumns => self.parse_catalog_rpc(CatalogProc::Columns),
             RpcProc::SpSprocColumns => self.parse_catalog_rpc(CatalogProc::SprocColumns),
             RpcProc::SpPkeys => self.parse_catalog_rpc(CatalogProc::PrimaryKeys),
+            RpcProc::SpStoredProcedures => self.parse_catalog_rpc(CatalogProc::StoredProcedures),
             RpcProc::SpDescribeCursor => self.parse_catalog_rpc(CatalogProc::DescribeCursor),
             RpcProc::SpDescribeFirstResultSet => self.parse_sp_describe_first_result_set(),
             RpcProc::SpDescribeUndeclaredParameters => self.parse_sp_describe_first_result_set(),
@@ -97,9 +98,11 @@ impl<'a> RpcFrameParser<'a> {
                 Ok(n) => n as usize,
                 Err(_) => break,
             };
-            if name_len > 0 && self.reader.remaining() >= name_len * 2 {
-                let _ = self.reader.read_bytes(name_len * 2)?;
-            }
+            let param_name = if name_len > 0 && self.reader.remaining() >= name_len * 2 {
+                self.reader.read_utf16le(name_len)?
+            } else {
+                String::new()
+            };
             if self.reader.remaining() < 2 {
                 break;
             }
@@ -108,7 +111,7 @@ impl<'a> RpcFrameParser<'a> {
 
             let decoded = decode::read_typed_value(&mut self.reader, type_id)?;
             params.push(RpcParam {
-                name: String::new(),
+                name: param_name,
                 type_name: decoded.type_name,
                 value_sql: decoded.value_sql,
                 tvp_rows: decoded.tvp_rows,

@@ -46,6 +46,101 @@ fn negotiate_prelogin_encryption(tls_enabled: bool, client_encryption: u8) -> (u
     }
 }
 
+/// Negotiates the `[MS-TDS] §2.2.7.14` `LOGINACK` TDS version.
+///
+/// Echoes supported TDS 7.x client versions (`<= 7.4`) so older clients such as
+/// SQL Server Native Client 10.0 (TDS 7.3) and legacy `SQLSRV32.dll` (TDS 7.1)
+/// do not reject a hardcoded TDS 7.4 response.
+fn negotiate_loginack_tds_version(client_tds_version: u32) -> u32 {
+    const TDS_70: u32 = 0x7000_0000;
+    const TDS_71: u32 = 0x7100_0001;
+    const TDS_74: u32 = 0x7400_0004;
+    if client_tds_version == TDS_70 || (TDS_71..=TDS_74).contains(&client_tds_version) {
+        client_tds_version
+    } else {
+        TDS_74
+    }
+}
+
+/// Decodes a catalog RPC SQL literal parameter (`NULL`, `N'...'`, `'...'`) into
+/// an escaped pattern string suitable for embedding in `N'...'`.
+fn catalog_like_pattern(
+    params: &[crate::tds::rpc::RpcParam],
+    positional_index: usize,
+    names: &[&str],
+) -> String {
+    let param = params
+        .iter()
+        .find(|p| !p.name.is_empty() && names.iter().any(|n| p.name.eq_ignore_ascii_case(n)))
+        .or_else(|| params.get(positional_index));
+    let Some(param) = param else {
+        return "%".to_string();
+    };
+    let raw = param.value_sql.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("NULL") {
+        return "%".to_string();
+    }
+    let inner = if let Some(rest) = raw
+        .strip_prefix("N'")
+        .or_else(|| raw.strip_prefix("n'"))
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        rest.replace("''", "'")
+    } else if let Some(rest) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        rest.replace("''", "'")
+    } else {
+        raw.to_string()
+    };
+    inner.replace('\'', "''")
+}
+
+fn build_catalog_sql(proc: CatalogProc, params: &[crate::tds::rpc::RpcParam]) -> String {
+    match proc {
+        CatalogProc::Tables => {
+            let table_name = catalog_like_pattern(params, 0, &["@table_name"]);
+            let table_owner = catalog_like_pattern(params, 1, &["@table_owner"]);
+            format!(
+                "SELECT DB_NAME() AS TABLE_QUALIFIER, s.name AS TABLE_OWNER, t.name AS TABLE_NAME, 'TABLE' AS TABLE_TYPE, NULL AS REMARKS FROM sys.tables t JOIN sys.schemas s ON t.schema_id = s.schema_id WHERE t.name LIKE N'{}' AND s.name LIKE N'{}' ORDER BY s.name, t.name",
+                table_name, table_owner
+            )
+        }
+        CatalogProc::Columns => {
+            let table_name = catalog_like_pattern(params, 0, &["@table_name"]);
+            let table_owner = catalog_like_pattern(params, 1, &["@table_owner"]);
+            let column_name = catalog_like_pattern(params, 3, &["@column_name"]);
+            format!(
+                "SELECT DB_NAME() AS TABLE_QUALIFIER, s.name AS TABLE_OWNER, t.name AS TABLE_NAME, c.name AS COLUMN_NAME, c.column_id AS ORDINAL_POSITION, ty.name AS TYPE_NAME FROM sys.columns c JOIN sys.tables t ON c.object_id = t.object_id JOIN sys.schemas s ON t.schema_id = s.schema_id JOIN sys.types ty ON c.user_type_id = ty.user_type_id WHERE t.name LIKE N'{}' AND s.name LIKE N'{}' AND c.name LIKE N'{}' ORDER BY s.name, t.name, c.column_id",
+                table_name, table_owner, column_name
+            )
+        }
+        CatalogProc::SprocColumns => {
+            let proc_name = catalog_like_pattern(params, 0, &["@procedure_name"]);
+            let proc_owner = catalog_like_pattern(params, 1, &["@procedure_owner"]);
+            format!(
+                "SELECT DB_NAME() AS PROCEDURE_QUALIFIER, s.name AS PROCEDURE_OWNER, r.name AS PROCEDURE_NAME, p.name AS COLUMN_NAME, p.parameter_id AS ORDINAL_POSITION, ty.name AS TYPE_NAME FROM sys.parameters p JOIN sys.routines r ON p.object_id = r.object_id JOIN sys.schemas s ON r.schema_id = s.schema_id JOIN sys.types ty ON p.user_type_id = ty.user_type_id WHERE r.name LIKE N'{}' AND s.name LIKE N'{}' ORDER BY s.name, r.name, p.parameter_id",
+                proc_name, proc_owner
+            )
+        }
+        CatalogProc::PrimaryKeys => {
+            let table_name = catalog_like_pattern(params, 0, &["@table_name"]);
+            let table_owner = catalog_like_pattern(params, 1, &["@table_owner"]);
+            format!(
+                "SELECT DB_NAME() AS TABLE_QUALIFIER, s.name AS TABLE_OWNER, t.name AS TABLE_NAME, c.name AS COLUMN_NAME, c.column_id AS KEY_SEQ, pk.name AS PK_NAME FROM sys.columns c JOIN sys.tables t ON c.object_id = t.object_id JOIN sys.schemas s ON t.schema_id = s.schema_id JOIN (SELECT ic.object_id, ic.column_id, i.name FROM sys.index_columns ic JOIN sys.indexes i ON ic.object_id = i.object_id AND ic.index_id = i.index_id WHERE i.is_primary_key = 1) pk ON c.object_id = pk.object_id AND c.column_id = pk.column_id WHERE t.name LIKE N'{}' AND s.name LIKE N'{}' ORDER BY s.name, t.name, c.column_id",
+                table_name, table_owner
+            )
+        }
+        CatalogProc::StoredProcedures => {
+            let sp_name = catalog_like_pattern(params, 0, &["@sp_name"]);
+            let sp_owner = catalog_like_pattern(params, 1, &["@sp_owner"]);
+            format!(
+                "SELECT DB_NAME() AS PROCEDURE_QUALIFIER, s.name AS PROCEDURE_OWNER, p.name AS PROCEDURE_NAME, -1 AS NUM_INPUT_PARAMS, -1 AS NUM_OUTPUT_PARAMS, -1 AS NUM_RESULT_SETS, NULL AS REMARKS, 1 AS PROCEDURE_TYPE FROM sys.procedures p JOIN sys.schemas s ON p.schema_id = s.schema_id WHERE p.name LIKE N'{}' AND s.name LIKE N'{}' ORDER BY s.name, p.name",
+                sp_name, sp_owner
+            )
+        }
+        CatalogProc::DescribeCursor => String::new(),
+    }
+}
+
 impl TdsSession {
     pub async fn handle(mut self, mut stream: TcpStream) -> Result<(), String> {
         let mut needs_tls_upgrade = false;
@@ -296,7 +391,8 @@ impl TdsSession {
         tokens::write_envchange_database(&mut b, &self.database, "master");
         tokens::write_envchange_language(&mut b, "us_english", "");
         tokens::write_envchange_collation(&mut b);
-        tokens::write_loginack(&mut b, 0x74000004);
+        let loginack_tds_version = negotiate_loginack_tds_version(login.tds_version);
+        tokens::write_loginack(&mut b, loginack_tds_version);
         tokens::write_info(
             &mut b,
             5701,
@@ -965,171 +1061,122 @@ impl TdsSession {
                             packet::write_packet(&mut writer, TABULAR_RESULT, buf.as_bytes()).await;
                     }
                     RpcRequest::Catalog(cat_req) => {
-                        let sql = match cat_req.proc {
-                            CatalogProc::Tables => {
-                                let table_name = cat_req
-                                    .params
-                                    .first()
-                                    .map(|p| p.value_sql.trim_matches('\''))
-                                    .unwrap_or("%");
-                                let table_owner = cat_req
-                                    .params
-                                    .get(1)
-                                    .map(|p| p.value_sql.trim_matches('\''))
-                                    .unwrap_or("%");
-                                format!(
-                                                    "SELECT DB_NAME() AS TABLE_QUALIFIER, s.name AS TABLE_OWNER, t.name AS TABLE_NAME, 'TABLE' AS TABLE_TYPE, NULL AS REMARKS FROM sys.tables t JOIN sys.schemas s ON t.schema_id = s.id WHERE t.name LIKE '{}' AND s.name LIKE '{}'",
-                                                    table_name, table_owner
+                        let sql = if matches!(cat_req.proc, CatalogProc::DescribeCursor) {
+                            let cursor_handle = cat_req
+                                .params
+                                .get(2)
+                                .and_then(|p| p.value_sql.parse::<i32>().ok())
+                                .unwrap_or(0);
+                            if let Some(session_id) = self.session_id {
+                                match self.db.cursor_rpc_fetch(
+                                    session_id,
+                                    cursor_handle,
+                                    2,
+                                    0,
+                                    1,
+                                ) {
+                                    Ok(fetch_result) => {
+                                        let mut buf = PacketBuilder::new();
+                                        let col_names = vec![
+                                            "reference_name".to_string(),
+                                            "cursor_name".to_string(),
+                                            "cursor_scope".to_string(),
+                                            "status".to_string(),
+                                            "model".to_string(),
+                                            "concurrency".to_string(),
+                                            "scrollable".to_string(),
+                                            "open_status".to_string(),
+                                            "cursor_rows".to_string(),
+                                            "fetch_status".to_string(),
+                                            "column_count".to_string(),
+                                            "row_count".to_string(),
+                                            "last_operation".to_string(),
+                                            "cursor_handle".to_string(),
+                                        ];
+                                        let col_types: Vec<_> = col_names
+                                            .iter()
+                                            .map(|_| {
+                                                crate::tds::type_mapping::runtime_type_to_tds(
+                                                    &tsql_lite_core::types::DataType::Int,
                                                 )
-                            }
-                            CatalogProc::Columns => {
-                                let table_name = cat_req
-                                    .params
-                                    .first()
-                                    .map(|p| p.value_sql.trim_matches('\''))
-                                    .unwrap_or("%");
-                                format!(
-                                                    "SELECT s.name AS TABLE_OWNER, t.name AS TABLE_NAME, c.name AS COLUMN_NAME, c.column_id AS ORDINAL_POSITION, ty.name AS TYPE_NAME FROM sys.columns c JOIN sys.tables t ON c.object_id = t.object_id JOIN sys.schemas s ON t.schema_id = s.id JOIN sys.types ty ON c.user_type_id = ty.user_type_id WHERE t.name LIKE '{}' ORDER BY t.name, c.column_id",
-                                                    table_name
-                                                )
-                            }
-                            CatalogProc::SprocColumns => {
-                                let proc_name = cat_req
-                                    .params
-                                    .first()
-                                    .map(|p| p.value_sql.trim_matches('\''))
-                                    .unwrap_or("%");
-                                format!(
-                                                    "SELECT s.name AS PROCEDURE_OWNER, r.name AS PROCEDURE_NAME, p.name AS COLUMN_NAME, p.parameter_id AS ORDINAL_POSITION, ty.name AS TYPE_NAME FROM sys.parameters p JOIN sys.routines r ON p.object_id = r.object_id JOIN sys.schemas s ON r.schema_id = s.id JOIN sys.types ty ON p.user_type_id = ty.user_type_id WHERE r.name LIKE '{}' ORDER BY r.name, p.parameter_id",
-                                                    proc_name
-                                                )
-                            }
-                            CatalogProc::PrimaryKeys => {
-                                let table_name = cat_req
-                                    .params
-                                    .first()
-                                    .map(|p| p.value_sql.trim_matches('\''))
-                                    .unwrap_or("%");
-                                format!(
-                                                    "SELECT s.name AS TABLE_OWNER, t.name AS TABLE_NAME, c.name AS COLUMN_NAME, c.column_id AS KEY_SEQ, pk.name AS PK_NAME FROM sys.columns c JOIN sys.tables t ON c.object_id = t.object_id JOIN sys.schemas s ON t.schema_id = s.id JOIN (SELECT ic.object_id, ic.column_id, i.name FROM sys.index_columns ic JOIN sys.indexes i ON ic.object_id = i.object_id AND ic.index_id = i.index_id WHERE i.is_primary_key = 1) pk ON c.object_id = pk.object_id AND c.column_id = pk.column_id WHERE t.name LIKE '{}' ORDER BY t.name, c.column_id",
-                                                    table_name
-                                                )
-                            }
-                            CatalogProc::DescribeCursor => {
-                                let cursor_handle = cat_req
-                                    .params
-                                    .get(2)
-                                    .and_then(|p| p.value_sql.parse::<i32>().ok())
-                                    .unwrap_or(0);
-                                if let Some(session_id) = self.session_id {
-                                    match self.db.cursor_rpc_fetch(
-                                        session_id,
-                                        cursor_handle,
-                                        2,
-                                        0,
-                                        1,
-                                    ) {
-                                        Ok(fetch_result) => {
-                                            let mut buf = PacketBuilder::new();
-                                            let col_names = vec![
-                                                "reference_name".to_string(),
-                                                "cursor_name".to_string(),
-                                                "cursor_scope".to_string(),
-                                                "status".to_string(),
-                                                "model".to_string(),
-                                                "concurrency".to_string(),
-                                                "scrollable".to_string(),
-                                                "open_status".to_string(),
-                                                "cursor_rows".to_string(),
-                                                "fetch_status".to_string(),
-                                                "column_count".to_string(),
-                                                "row_count".to_string(),
-                                                "last_operation".to_string(),
-                                                "cursor_handle".to_string(),
-                                            ];
-                                            let col_types: Vec<_> = col_names
-                                                .iter()
-                                                .map(|_| {
-                                                    crate::tds::type_mapping::runtime_type_to_tds(
-                                                        &tsql_lite_core::types::DataType::Int,
-                                                    )
-                                                })
-                                                .collect();
-                                            let cursor_name =
-                                                format!("#rpc_cursor_{}", cursor_handle);
-                                            let row = vec![
-                                                tsql_lite_core::types::Value::NVarChar(
-                                                    cursor_name.clone(),
-                                                ),
-                                                tsql_lite_core::types::Value::NVarChar(cursor_name),
-                                                tsql_lite_core::types::Value::Int(1),
-                                                tsql_lite_core::types::Value::Int(0),
-                                                tsql_lite_core::types::Value::Int(0),
-                                                tsql_lite_core::types::Value::Int(1),
-                                                tsql_lite_core::types::Value::Int(1),
-                                                tsql_lite_core::types::Value::Int(
-                                                    if fetch_result.rows.is_empty() {
-                                                        0
-                                                    } else {
-                                                        1
-                                                    },
-                                                ),
-                                                tsql_lite_core::types::Value::Int(
-                                                    fetch_result.rows.len() as i32,
-                                                ),
-                                                tsql_lite_core::types::Value::Int(
-                                                    fetch_result.fetch_status,
-                                                ),
-                                                tsql_lite_core::types::Value::Int(
-                                                    fetch_result.columns.len() as i32,
-                                                ),
-                                                tsql_lite_core::types::Value::Int(
-                                                    fetch_result.rows.len() as i32,
-                                                ),
-                                                tsql_lite_core::types::Value::Int(0),
-                                                tsql_lite_core::types::Value::Int(cursor_handle),
-                                            ];
-                                            tokens::write_colmetadata(
-                                                &mut buf, &col_names, &col_types,
-                                            );
-                                            tokens::write_row(&mut buf, &row, &col_types, 0);
-                                            tokens::write_done(
-                                                &mut buf,
-                                                tokens::DONE_FINAL | tokens::DONE_COUNT,
-                                                0,
-                                                1,
-                                            );
-                                            let _ = packet::write_packet(
-                                                &mut writer,
-                                                TABULAR_RESULT,
-                                                buf.as_bytes(),
-                                            )
-                                            .await;
-                                        }
-                                        Err(e) => {
-                                            let err_resp = build_error_response(&e);
-                                            let _ = packet::write_packet(
-                                                &mut writer,
-                                                TABULAR_RESULT,
-                                                &err_resp.data,
-                                            )
-                                            .await;
-                                        }
+                                            })
+                                            .collect();
+                                        let cursor_name =
+                                            format!("#rpc_cursor_{}", cursor_handle);
+                                        let row = vec![
+                                            tsql_lite_core::types::Value::NVarChar(
+                                                cursor_name.clone(),
+                                            ),
+                                            tsql_lite_core::types::Value::NVarChar(cursor_name),
+                                            tsql_lite_core::types::Value::Int(1),
+                                            tsql_lite_core::types::Value::Int(0),
+                                            tsql_lite_core::types::Value::Int(0),
+                                            tsql_lite_core::types::Value::Int(1),
+                                            tsql_lite_core::types::Value::Int(1),
+                                            tsql_lite_core::types::Value::Int(
+                                                if fetch_result.rows.is_empty() {
+                                                    0
+                                                } else {
+                                                    1
+                                                },
+                                            ),
+                                            tsql_lite_core::types::Value::Int(
+                                                fetch_result.rows.len() as i32,
+                                            ),
+                                            tsql_lite_core::types::Value::Int(
+                                                fetch_result.fetch_status,
+                                            ),
+                                            tsql_lite_core::types::Value::Int(
+                                                fetch_result.columns.len() as i32,
+                                            ),
+                                            tsql_lite_core::types::Value::Int(
+                                                fetch_result.rows.len() as i32,
+                                            ),
+                                            tsql_lite_core::types::Value::Int(0),
+                                            tsql_lite_core::types::Value::Int(cursor_handle),
+                                        ];
+                                        tokens::write_colmetadata(
+                                            &mut buf, &col_names, &col_types,
+                                        );
+                                        tokens::write_row(&mut buf, &row, &col_types, 0);
+                                        tokens::write_done(
+                                            &mut buf,
+                                            tokens::DONE_FINAL | tokens::DONE_COUNT,
+                                            0,
+                                            1,
+                                        );
+                                        let _ = packet::write_packet(
+                                            &mut writer,
+                                            TABULAR_RESULT,
+                                            buf.as_bytes(),
+                                        )
+                                        .await;
                                     }
-                                } else {
-                                    let err = DbError::Execution(
-                                        "no session for cursor operation".into(),
-                                    );
-                                    let err_resp = build_error_response(&err);
-                                    let _ = packet::write_packet(
-                                        &mut writer,
-                                        TABULAR_RESULT,
-                                        &err_resp.data,
-                                    )
-                                    .await;
+                                    Err(e) => {
+                                        let err_resp = build_error_response(&e);
+                                        let _ = packet::write_packet(
+                                            &mut writer,
+                                            TABULAR_RESULT,
+                                            &err_resp.data,
+                                        )
+                                        .await;
+                                    }
                                 }
-                                String::new()
+                            } else {
+                                let err = DbError::Execution(
+                                    "no session for cursor operation".into(),
+                                );
+                                let err_resp = build_error_response(&err);
+                                let _ = packet::write_packet(
+                                    &mut writer,
+                                    TABULAR_RESULT,
+                                    &err_resp.data,
+                                )
+                                .await;
                             }
+                            String::new()
+                        } else {
+                            build_catalog_sql(cat_req.proc, &cat_req.params)
                         };
                         if !sql.is_empty() {
                             match self.execute_sql(&sql, &mut writer).await {
@@ -1356,5 +1403,68 @@ mod tests {
             negotiate_prelogin_encryption(true, ENCRYPT_NOT_SUP),
             (ENCRYPT_NOT_SUP, false)
         );
+    }
+
+    #[test]
+    fn loginack_tds_version_negotiation_matrix() {
+        assert_eq!(negotiate_loginack_tds_version(0x7400_0004), 0x7400_0004);
+        assert_eq!(negotiate_loginack_tds_version(0x730B_0003), 0x730B_0003);
+        assert_eq!(negotiate_loginack_tds_version(0x7209_0002), 0x7209_0002);
+        assert_eq!(negotiate_loginack_tds_version(0x7100_0001), 0x7100_0001);
+        assert_eq!(negotiate_loginack_tds_version(0x7000_0000), 0x7000_0000);
+        // Unknown/future versions cap at TDS 7.4.
+        assert_eq!(negotiate_loginack_tds_version(0x7500_0000), 0x7400_0004);
+        assert_eq!(negotiate_loginack_tds_version(0), 0x7400_0004);
+    }
+
+    #[test]
+    fn catalog_sql_handles_null_nvarchar_escaping_and_schema_id() {
+        use crate::tds::rpc::RpcParam;
+        let p = |name: &str, value_sql: &str| RpcParam {
+            name: name.to_string(),
+            type_name: "NVARCHAR(128)".to_string(),
+            value_sql: value_sql.to_string(),
+            tvp_rows: None,
+            is_output: false,
+        };
+
+        let tables_sql = build_catalog_sql(
+            CatalogProc::Tables,
+            &[p("", "NULL"), p("", "N'%'")],
+        );
+        assert!(tables_sql.contains("s.schema_id"));
+        assert!(!tables_sql.contains("s.id"));
+        assert!(tables_sql.contains("t.name LIKE N'%'"));
+        assert!(tables_sql.contains("s.name LIKE N'%'"));
+        assert!(!tables_sql.contains("'NULL'"));
+        assert!(!tables_sql.contains("'N'%'"));
+
+        // Named parameters out of positional order + embedded quote escaping.
+        let named_sql = build_catalog_sql(
+            CatalogProc::Tables,
+            &[
+                p("@table_owner", "N'dbo'"),
+                p("@table_name", "N'O''Brien'"),
+            ],
+        );
+        assert!(named_sql.contains("t.name LIKE N'O''Brien'"));
+        assert!(named_sql.contains("s.name LIKE N'dbo'"));
+
+        let cols_sql = build_catalog_sql(
+            CatalogProc::Columns,
+            &[p("", "NULL"), p("", "N'dbo'"), p("", "NULL"), p("", "'Id'")],
+        );
+        assert!(cols_sql.contains("JOIN sys.schemas s ON t.schema_id = s.schema_id"));
+        assert!(cols_sql.contains("t.name LIKE N'%'"));
+        assert!(cols_sql.contains("s.name LIKE N'dbo'"));
+        assert!(cols_sql.contains("c.name LIKE N'Id'"));
+
+        let procs_sql = build_catalog_sql(
+            CatalogProc::StoredProcedures,
+            &[p("", "NULL"), p("", "N'%'")],
+        );
+        assert!(procs_sql.contains("FROM sys.procedures p JOIN sys.schemas s ON p.schema_id = s.schema_id"));
+        assert!(procs_sql.contains("p.name LIKE N'%'"));
+        assert!(procs_sql.contains("s.name LIKE N'%'"));
     }
 }

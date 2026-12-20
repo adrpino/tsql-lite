@@ -271,11 +271,21 @@ foreach ($drv in $drivers) {
     foreach ($row in $dt.Rows) {
       $byName[[string]$row["TypeName"]] = $row
     }
-    if (-not $byName.ContainsKey("int")) {
-      throw "GetSchema(DataTypes) missing int"
-    }
-    if ([int]$byName["int"]["ProviderDbType"] -ne 4) {
-      throw "expected ProviderDbType 4 for int, got $($byName['int']['ProviderDbType'])"
+    # .NET maps ODBC SQL_* DATA_TYPE codes to System.Data.Odbc.OdbcType enum values.
+    foreach ($expect in @(
+      @{ Name = "int"; Type = [System.Data.Odbc.OdbcType]::Int },
+      @{ Name = "nvarchar"; Type = [System.Data.Odbc.OdbcType]::NVarChar },
+      @{ Name = "varchar"; Type = [System.Data.Odbc.OdbcType]::VarChar },
+      @{ Name = "decimal"; Type = [System.Data.Odbc.OdbcType]::Decimal }
+    )) {
+      if (-not $byName.ContainsKey($expect.Name)) {
+        throw "GetSchema(DataTypes) missing $($expect.Name)"
+      }
+      $got = [int]$byName[$expect.Name]["ProviderDbType"]
+      $want = [int]$expect.Type
+      if ($got -ne $want) {
+        throw "expected ProviderDbType $want ($($expect.Type)) for $($expect.Name), got $got"
+      }
     }
   }
   Check-Case "${tag}_bad_pw" ("Driver={$drv};Server=$HostAddr,$Port;Database=$Database;Uid=$User;Pwd=WrongPass;Encrypt=no;TrustServerCertificate=yes;") $null -ExpectFail -ExpectMatch "Login failed|28000"

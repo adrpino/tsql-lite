@@ -81,8 +81,8 @@ fn eval_predicate_on_row(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<bool, DbError> {
-    // Guard against recursive predicate evaluation on the same call chain.
-    if ctx.frame.depth >= 8 {
+    // Skip re-entrant RLS evaluation inside an active RLS predicate (matches SQL Server 2022).
+    if ctx.session.extras.in_rls_predicate {
         return Ok(true);
     }
     let routine = catalog
@@ -137,14 +137,15 @@ fn eval_predicate_on_row(
         saved_vars.push((param.name.clone(), prev));
     }
 
-    ctx.frame.depth += 1;
+    let prev_in_rls = ctx.session.extras.in_rls_predicate;
+    ctx.session.extras.in_rls_predicate = true;
     let qe = QueryExecutor {
         catalog,
         storage,
         clock,
     };
     let res = qe.execute_select(RelationalQuery::from(select_stmt), ctx);
-    ctx.frame.depth -= 1;
+    ctx.session.extras.in_rls_predicate = prev_in_rls;
 
     for (name, prev) in saved_vars {
         match prev {
@@ -171,7 +172,10 @@ pub(crate) fn filter_rows_by_rls(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<(), DbError> {
-    if catalog.get_security_policies().is_empty() || rows.is_empty() {
+    if ctx.session.extras.in_rls_predicate
+        || catalog.get_security_policies().is_empty()
+        || rows.is_empty()
+    {
         return Ok(());
     }
     let preds: Vec<SecurityPredicateDef> = active_filter_predicates(catalog, table)

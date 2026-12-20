@@ -33,22 +33,24 @@ pub(crate) fn execute_as(
             .iter()
             .any(|p| p.name.eq_ignore_ascii_case(clean))
     {
-        return Err(DbError::Execution(format!(
-            "Cannot execute as the database principal because the principal \"{}\" does not exist.",
-            clean
-        )));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 15517,
+            message: format!(
+                "Cannot execute as the database principal because the principal \"{}\" does not exist.",
+                clean
+            ),
+        });
     }
     ctx.session
         .extras
         .impersonation_stack
         .push(clean.to_string());
-    ctx.metadata.user = Some(clean.to_string());
     Ok(())
 }
 
 pub(crate) fn revert(ctx: &mut ExecutionContext<'_>) -> Result<(), DbError> {
     ctx.session.extras.impersonation_stack.pop();
-    ctx.metadata.user = ctx.session.extras.impersonation_stack.last().cloned();
     Ok(())
 }
 
@@ -77,12 +79,23 @@ pub(crate) fn check_object_permission(
         return Ok(());
     }
 
+    let perm_upper = permission.to_ascii_uppercase();
+    let db_name = ctx.metadata.database.as_deref().unwrap_or("master");
+    let deny_err = || DbError::Custom {
+        class: 14,
+        number: 229,
+        message: format!(
+            "The {} permission was denied on the object '{}', database '{}', schema '{}'.",
+            perm_upper, object_name, db_name, schema
+        ),
+    };
+
     let principals = catalog.get_principals();
     let Some(user_principal) = principals
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(user))
     else {
-        return Ok(());
+        return Err(deny_err());
     };
 
     // Collect principal + all transitive role memberships + public (0)
@@ -126,15 +139,6 @@ pub(crate) fn check_object_permission(
     if is_db_owner {
         return Ok(());
     }
-
-    let perm_upper = permission.to_ascii_uppercase();
-    let db_name = ctx.metadata.database.as_deref().unwrap_or("master");
-    let deny_err = || {
-        DbError::Execution(format!(
-            "The {} permission was denied on the object '{}', database '{}', schema '{}'.",
-            perm_upper, object_name, db_name, schema
-        ))
-    };
 
     if is_denydatareader && perm_upper == "SELECT" {
         return Err(deny_err());
@@ -198,7 +202,7 @@ pub(crate) fn user_has_unmask(
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(user))
     else {
-        return true;
+        return false;
     };
     let role_members = catalog.get_role_members();
     let mut active_ids: HashSet<i32> = HashSet::new();

@@ -124,16 +124,17 @@ impl TdsSession {
                 self.connection_id
             );
 
-            let tls_config = if let (Some(cert_path), Some(key_path)) =
+            let acceptor = if let Some(cached) = self.tls_acceptor.clone() {
+                cached
+            } else if let (Some(cert_path), Some(key_path)) =
                 (&self.config.tls_cert_path, &self.config.tls_key_path)
             {
-                tls::load_tls_config(cert_path, key_path)
-                    .map_err(|e| format!("Failed to load TLS config: {}", e))?
+                let tls_config = tls::load_tls_config(cert_path, key_path)
+                    .map_err(|e| format!("Failed to load TLS config: {}", e))?;
+                Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(tls_config)))
             } else {
                 return Err("TLS enabled but no certificate configured".to_string());
             };
-
-            let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls_config));
 
             let raw_mode = Arc::new(AtomicBool::new(false));
             let tds_io = TdsTlsIo::new(stream, raw_mode.clone());
@@ -187,7 +188,11 @@ impl TdsSession {
                     self.connection_id,
                     login.username
                 );
-                let err = DbError::Execution("Login failed for user.".to_string());
+                let err = DbError::Custom {
+                    class: 14,
+                    number: 18456,
+                    message: format!("Login failed for user '{}'.", login.username),
+                };
                 let err_resp = build_error_response(&err);
                 let _ = packet::write_packet(&mut writer, TABULAR_RESULT, &err_resp.data).await;
                 return Ok(());
@@ -260,9 +265,21 @@ impl TdsSession {
             self.cancel_flag = flag;
         }
 
+        // Map the single static ServerConfig::auth credential (or empty username) to `dbo`
+        // so server-level admin logins retain access while core security fails closed for
+        // unmapped database principals.
+        let session_user = if login.username.is_empty()
+            || (self.config.auth.is_some()
+                && !login.username.eq_ignore_ascii_case("sa")
+                && !login.username.eq_ignore_ascii_case("dbo"))
+        {
+            Some("dbo".to_string())
+        } else {
+            Some(login.username.clone())
+        };
         if let Err(e) = self.db.set_session_metadata(
             session_id,
-            Some(login.username.clone()),
+            session_user,
             Some(login.app_name.clone()),
             Some(login.hostname.clone()),
             Some(self.database.clone()),

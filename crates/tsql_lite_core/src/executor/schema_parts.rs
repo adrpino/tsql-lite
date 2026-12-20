@@ -118,7 +118,9 @@ fn build_column_def(
     let is_rowversion = matches!(spec.data_type, crate::ast::DataTypeSpec::RowVersion);
     let (data_type, udt_nullable) =
         resolve_data_type_spec_with_nullability(&spec.data_type, executor.catalog);
-    let nullable = if spec.nullable_explicit {
+    let nullable = if spec.primary_key {
+        false
+    } else if spec.nullable_explicit {
         spec.nullable
     } else if is_rowversion {
         false

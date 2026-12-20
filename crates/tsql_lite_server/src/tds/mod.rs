@@ -1,5 +1,6 @@
 pub mod batch;
 pub mod bulk;
+pub mod columns_info;
 pub mod datatype_info;
 pub mod login;
 pub mod packet;

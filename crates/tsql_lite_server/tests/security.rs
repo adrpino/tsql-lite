@@ -327,3 +327,77 @@ async fn test_large_nvarchar_max_for_json_streams_without_truncation() {
     assert_eq!(arr[0]["id"], 1);
     assert_eq!(arr[199]["id"], 200);
 }
+
+#[tokio::test]
+async fn test_auth_reject_returns_sql_error_18456() {
+    let config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        auth: Some(Credentials {
+            user: "admin".to_string(),
+            password: "secret".to_string(),
+        }),
+        database: "master".to_string(),
+        packet_size: 4096,
+        tls_enabled: false,
+        tls_cert_path: None,
+        tls_key_path: None,
+        pool_min_size: 1,
+        pool_max_size: 50,
+        pool_idle_timeout_secs: 300,
+        data_dir: None,
+    };
+
+    let mut server = TdsServer::new_with_database(Database::new(), config);
+    let port = server.bind().await.unwrap().port();
+    tokio::spawn(async move {
+        server.run().await.unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut tds_config = Config::new();
+    tds_config.host("127.0.0.1");
+    tds_config.port(port);
+    tds_config.trust_cert();
+    tds_config.encryption(EncryptionLevel::NotSupported);
+    tds_config.authentication(tiberius::AuthMethod::sql_server("admin", "wrong"));
+
+    let tcp = TcpStream::connect(tds_config.get_addr()).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+
+    let err = Client::connect(tds_config, tcp.compat_write())
+        .await
+        .expect_err("wrong password must fail");
+    match err {
+        tiberius::error::Error::Server(token_err) => {
+            assert_eq!(token_err.code(), 18456);
+            assert_eq!(token_err.class(), 14);
+        }
+        other => panic!("expected TDS Server error 18456, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_envchange_collation_and_loginack_odbc18_wire_format() {
+    use tsql_lite_server::tds::packet::PacketBuilder;
+    use tsql_lite_server::tds::tokens;
+
+    let mut b = PacketBuilder::new();
+    tokens::write_envchange_collation(&mut b);
+    let bytes = b.as_bytes();
+    assert_eq!(bytes[0], tokens::ENVCHANGE_TOKEN);
+    // len = 1 (type) + 1 (new_len) + 5 (new) + 1 (old_len) = 8
+    assert_eq!(u16::from_le_bytes([bytes[1], bytes[2]]), 8);
+    assert_eq!(bytes[3], tokens::ENVCHANGE_COLLATION);
+    assert_eq!(bytes[4], 5);
+    assert_eq!(&bytes[5..10], &[0x09, 0x04, 0xD0, 0x00, 0x34]);
+    assert_eq!(bytes[10], 0); // empty OldValue required by ODBC Driver 18
+
+    let mut ack = PacketBuilder::new();
+    tokens::write_loginack(&mut ack, 0x74000004);
+    let ack_bytes = ack.as_bytes();
+    assert_eq!(ack_bytes[0], tokens::LOGINACK_TOKEN);
+    // BuildNum at tail must be big-endian 0x1009 (4105)
+    let tail = &ack_bytes[ack_bytes.len() - 4..];
+    assert_eq!(tail, &[16, 0, 0x10, 0x09]);
+}

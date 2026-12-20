@@ -201,10 +201,12 @@ pub fn write_envchange_database(b: &mut PacketBuilder, new_db: &str, old_db: &st
 pub fn write_envchange_collation(b: &mut PacketBuilder) {
     b.put_u8(ENVCHANGE_TOKEN);
 
-    // Latin1_General_CI_AS: LCID=0x0409, flags=0x0000, sortId=0x00
-    let collation = [0x09, 0x04, 0x00, 0x00, 0x00];
+    // SQL_Latin1_General_CP1_CI_AS: LCID=0x0409, CollationFlags=0x00D0, SortId=0x34.
+    // On initial login, [MS-TDS] §2.2.7.9 specifies an empty OldValue (length 0);
+    // ODBC Driver 18 rejects a non-empty OldValue on initial collation ENVCHANGE.
+    let collation = super::type_mapping::DEFAULT_COLLATION;
 
-    let total_len = 1 + 1 + 5 + 1 + 5;
+    let total_len = 1 + 1 + 5 + 1;
     b.put_u16_le(total_len as u16);
 
     b.put_u8(ENVCHANGE_COLLATION);
@@ -212,8 +214,7 @@ pub fn write_envchange_collation(b: &mut PacketBuilder) {
     b.put_u8(5); // new value length
     b.put_bytes(&collation);
 
-    b.put_u8(5); // old value length
-    b.put_bytes(&collation);
+    b.put_u8(0); // old value length (empty on login)
 }
 
 pub fn write_envchange_language(b: &mut PacketBuilder, new_lang: &str, old_lang: &str) {
@@ -296,10 +297,10 @@ pub fn write_loginack(b: &mut PacketBuilder, tds_version: u32) {
     data_b.put_u8(prog_name.encode_utf16().count() as u8); // ProgNameLen
     data_b.put_utf16le(prog_name); // ProgName
 
-    // Version: 16.0.4105.1 (SQL Server 2022-ish)
+    // Version: 16.0.4105.1 (SQL Server 2022) — BuildNum is big-endian per [MS-TDS] §2.2.7.14.
     data_b.put_u8(16); // MajorVer
     data_b.put_u8(0); // MinorVer
-    data_b.put_u16_le(0x1009); // BuildNum (4105)
+    data_b.put_u16_be(0x1009); // BuildNum (4105)
 
     let data_bytes = data_b.as_bytes();
 

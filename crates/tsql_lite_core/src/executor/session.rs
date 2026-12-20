@@ -201,6 +201,7 @@ pub struct SessionExtras {
     pub(crate) cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) row_locks: Option<super::locks::row_runtime::RowLockRuntime>,
     pub(crate) host_temp_scopes: Vec<Vec<(String, Option<String>, String)>>,
+    pub(crate) in_rls_predicate: bool,
 }
 
 impl SessionExtras {
@@ -214,6 +215,7 @@ impl SessionExtras {
             cancel_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             row_locks: None,
             host_temp_scopes: Vec::new(),
+            in_rls_predicate: false,
         }
     }
 
@@ -226,6 +228,7 @@ impl SessionExtras {
         self.cancel_flag
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.row_locks = None;
+        self.in_rls_predicate = false;
     }
 }
 

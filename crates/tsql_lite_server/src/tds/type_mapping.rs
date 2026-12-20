@@ -24,7 +24,8 @@ pub const DATETIMNTYPE: u8 = 0x6F;
 pub const XMLTYPE: u8 = 0xF1;
 
 /// Default collation: Latin1_General_CI_AS (LCID=0x0409)
-pub const DEFAULT_COLLATION: [u8; 5] = [0x09, 0x04, 0x00, 0x00, 0x00];
+/// SQL_Latin1_General_CP1_CI_AS collation descriptor (`LCID=0x0409, Flags=0x00D0, SortId=0x34`).
+pub const DEFAULT_COLLATION: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
 
 pub struct TypeInfo {
     pub tds_type: u8,

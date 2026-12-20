@@ -17,7 +17,9 @@ NET_NAME="tsql_lite_drv_net_$$"
 SQL_CONTAINER="tsql_lite_drv_sqlserver_$$"
 NUGET_VOL="tsql_lite_drv_nuget_cache"
 TSQL_LITE_PID=""
+PLAIN_PID=""
 TSQL_LITE_LOG="/tmp/tsql_lite_drv_server_$$.log"
+PLAIN_LOG="/tmp/tsql_lite_drv_plain_$$.log"
 RUNTIME=""
 
 if command -v docker >/dev/null 2>&1; then
@@ -30,13 +32,17 @@ else
 fi
 
 cleanup() {
+    if [ -n "$PLAIN_PID" ]; then
+        kill "$PLAIN_PID" 2>/dev/null || true
+        wait "$PLAIN_PID" 2>/dev/null || true
+    fi
     if [ -n "$TSQL_LITE_PID" ]; then
         kill "$TSQL_LITE_PID" 2>/dev/null || true
         wait "$TSQL_LITE_PID" 2>/dev/null || true
     fi
     "$RUNTIME" rm -f "$SQL_CONTAINER" >/dev/null 2>&1 || true
     "$RUNTIME" network rm "$NET_NAME" >/dev/null 2>&1 || true
-    rm -f "$TSQL_LITE_LOG"
+    rm -f "$TSQL_LITE_LOG" "$PLAIN_LOG"
 }
 trap cleanup EXIT
 
@@ -97,7 +103,7 @@ fi
 ORACLE_CONN="Server=sqlserver,1433;Database=master;User Id=sa;Password=${PASSWORD};Encrypt=True;TrustServerCertificate=True;"
 IRIDIUM_CONN="Server=host.docker.internal,${TSQL_LITE_PORT};Database=master;User Id=sa;Password=${PASSWORD};Encrypt=True;TrustServerCertificate=True;"
 
-echo "4/4 Running containerized .NET Microsoft.Data.SqlClient + Dapper suite..."
+echo "4/5 Running containerized .NET Microsoft.Data.SqlClient + Dapper suite..."
 "$RUNTIME" run --rm \
     --network "$NET_NAME" \
     ${HOST_GATEWAY_ARG[@]+"${HOST_GATEWAY_ARG[@]}"} \
@@ -107,3 +113,27 @@ echo "4/4 Running containerized .NET Microsoft.Data.SqlClient + Dapper suite..."
     "$DOTNET_IMAGE" \
     bash -c 'cp -r /src/. /work/ && dotnet run --configuration Release -- --oracle "$1" --target "$2" "${@:3}"' \
     _ "$ORACLE_CONN" "$IRIDIUM_CONN" "$@"
+
+echo "5/5 Running ODBC Driver 18 (sqlcmd) smoke checks (--tls-gen and --no-tls)..."
+"$RUNTIME" exec "$SQL_CONTAINER" /opt/mssql-tools18/bin/sqlcmd \
+    -S "host.docker.internal,${TSQL_LITE_PORT}" -U sa -P "$PASSWORD" -C \
+    -b -Q "SELECT 42 AS odbc_tls_ok;"
+
+PLAIN_PORT=$((TSQL_LITE_PORT + 1))
+PLAIN_LOG="/tmp/tsql_lite_drv_plain_$$.log"
+RUST_LOG="${RUST_LOG:-warn}" "$REPO_ROOT/target/release/tsql-lite-server" \
+    --memory --no-tls --host 0.0.0.0 --port "$PLAIN_PORT" \
+    -u sa -P "$PASSWORD" -d master >"$PLAIN_LOG" 2>&1 &
+PLAIN_PID=$!
+for attempt in $(seq 1 30); do
+    if nc -z 127.0.0.1 "$PLAIN_PORT" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.2
+done
+"$RUNTIME" exec "$SQL_CONTAINER" /opt/mssql-tools18/bin/sqlcmd \
+    -S "host.docker.internal,${PLAIN_PORT}" -U sa -P "$PASSWORD" -No \
+    -b -Q "SELECT 42 AS odbc_plain_ok;"
+kill "$PLAIN_PID" 2>/dev/null || true
+wait "$PLAIN_PID" 2>/dev/null || true
+rm -f "$PLAIN_LOG"

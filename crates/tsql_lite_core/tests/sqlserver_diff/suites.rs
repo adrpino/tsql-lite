@@ -758,23 +758,30 @@ fn security_and_permissions() -> DiffSuite {
                       SELECT @u, @s, USER_NAME();",
                 ordered: true,
             },
-            DiffStep::ExpectErr {
+            DiffStep::ExpectErrCode {
                 label: "execute_as_reader_denied_insert",
                 sql: "EXECUTE AS USER = 'app_reader';
                       INSERT INTO dbo.Vault VALUES (2, 'nope');",
+                expected_code: Some(229),
             },
             DiffStep::ExecOk {
                 label: "revert_after_error_if_needed",
                 sql: "REVERT;",
             },
-            DiffStep::ExpectErr {
+            DiffStep::ExpectErrCode {
                 label: "execute_as_blocked_deny_overrides_role_grant",
                 sql: "EXECUTE AS USER = 'app_blocked';
                       SELECT Secret FROM dbo.Vault;",
+                expected_code: Some(229),
             },
             DiffStep::ExecOk {
                 label: "revert_blocked",
                 sql: "REVERT;",
+            },
+            DiffStep::ExpectErrCode {
+                label: "execute_as_nonexistent_principal",
+                sql: "EXECUTE AS USER = 'no_such_principal_xyz';",
+                expected_code: Some(15517),
             },
         ],
     }

@@ -40,6 +40,7 @@ pub struct TdsSession {
     pub(crate) active_savepoints: Vec<String>,
     pub(crate) cancel_flag: Arc<AtomicBool>,
     pub(crate) mars_enabled: bool,
+    pub(crate) tls_acceptor: Option<Arc<tokio_rustls::TlsAcceptor>>,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +54,15 @@ impl TdsSession {
         db: Arc<dyn ServerDatabase>,
         config: Arc<ServerConfig>,
         session_pool: Arc<SessionPool>,
+    ) -> Self {
+        Self::new_with_tls(db, config, session_pool, None)
+    }
+
+    pub fn new_with_tls(
+        db: Arc<dyn ServerDatabase>,
+        config: Arc<ServerConfig>,
+        session_pool: Arc<SessionPool>,
+        tls_acceptor: Option<Arc<tokio_rustls::TlsAcceptor>>,
     ) -> Self {
         let database = config.database.clone();
         Self {
@@ -70,6 +80,7 @@ impl TdsSession {
             active_savepoints: Vec::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             mars_enabled: false,
+            tls_acceptor,
         }
     }
 }

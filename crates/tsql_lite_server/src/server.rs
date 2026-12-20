@@ -71,6 +71,21 @@ impl TdsServer {
         let local_addr = listener.local_addr()?;
         log::info!("TDS Server listening on {}", local_addr);
 
+        let tls_acceptor = if self.config.tls_enabled {
+            if let (Some(cert_path), Some(key_path)) =
+                (&self.config.tls_cert_path, &self.config.tls_key_path)
+            {
+                let tls_config = crate::tls::load_tls_config(cert_path, key_path)?;
+                Some(Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(
+                    tls_config,
+                ))))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         loop {
             match listener.accept().await {
                 Ok((stream, peer_addr)) => {
@@ -80,9 +95,11 @@ impl TdsServer {
                     let db = self.db.clone();
                     let config = self.config.clone();
                     let session_pool = self.session_pool.clone();
+                    let tls_acceptor = tls_acceptor.clone();
 
                     tokio::spawn(async move {
-                        let session = TdsSession::new(db, config, session_pool);
+                        let session =
+                            TdsSession::new_with_tls(db, config, session_pool, tls_acceptor);
                         if let Err(e) = session.handle(stream).await {
                             log::error!("Session error for {}: {}", peer_addr, e);
                         }

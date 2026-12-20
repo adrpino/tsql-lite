@@ -532,3 +532,192 @@ fn row_level_security_filter_block_alter_drop_and_catalog() {
     let after_drop = run(&mut engine, "SELECT COUNT(*) FROM sys.security_policies;");
     assert_eq!(after_drop.rows[0][0].to_integer_i64(), Some(0));
 }
+
+#[test]
+fn execute_as_revert_preserves_non_dbo_login_and_fails_closed() {
+    use tsql_lite_core::{Database, SessionManager, StatementExecutor};
+
+    let db = Database::new();
+    let sid = db.create_session();
+
+    db.execute_session_batch_sql_multi_detailed(
+        sid,
+        "CREATE TABLE dbo.SecVault (
+            id INT PRIMARY KEY,
+            secret NVARCHAR(50) MASKED WITH (FUNCTION = 'default()')
+         );
+         INSERT INTO dbo.SecVault VALUES (1, N'top-secret');
+         CREATE TABLE dbo.PublicRef (id INT PRIMARY KEY);
+         INSERT INTO dbo.PublicRef VALUES (1);
+         CREATE USER alice WITHOUT LOGIN;
+         CREATE USER bob WITHOUT LOGIN;
+         GRANT SELECT ON dbo.PublicRef TO alice;
+         GRANT SELECT ON dbo.SecVault TO bob;",
+    )
+    .unwrap();
+
+    // Non-dbo session user `alice`: EXECUTE AS bob -> REVERT -> over-REVERT must stay `alice`.
+    db.set_session_metadata(sid, Some("alice".into()), None, None, Some("master".into()))
+        .unwrap();
+    let items = db
+        .execute_session_batch_sql_multi_detailed(
+            sid,
+            "EXECUTE AS USER = 'bob';
+             DECLARE @u_bob NVARCHAR(128) = USER_NAME();
+             DECLARE @s_bob NVARCHAR(50) = (SELECT secret FROM dbo.SecVault WHERE id = 1);
+             REVERT;
+             DECLARE @u_after1 NVARCHAR(128) = USER_NAME();
+             REVERT;
+             SELECT @u_bob, @s_bob, @u_after1, USER_NAME(), CURRENT_USER;",
+        )
+        .unwrap();
+    let last = items
+        .into_iter()
+        .filter_map(|i| i.result)
+        .next_back()
+        .unwrap();
+    assert_eq!(
+        last.rows,
+        vec![vec![
+            Value::NVarChar("bob".into()),
+            Value::NVarChar("xxxx".into()),
+            Value::NVarChar("alice".into()),
+            Value::NVarChar("alice".into()),
+            Value::NVarChar("alice".into()),
+        ]]
+    );
+
+    // Same batch after REVERT: alice still gets Msg 229 on dbo.SecVault.
+    let err_items = db
+        .execute_session_batch_sql_multi_detailed(
+            sid,
+            "EXECUTE AS USER = 'bob';
+             REVERT;
+             BEGIN TRY
+                 SELECT secret FROM dbo.SecVault WHERE id = 1;
+             END TRY
+             BEGIN CATCH
+                 SELECT ERROR_NUMBER();
+             END CATCH;",
+        )
+        .unwrap();
+    let err_qr = err_items
+        .into_iter()
+        .filter_map(|i| i.result)
+        .next_back()
+        .unwrap();
+    assert_eq!(err_qr.rows[0][0].to_integer_i64(), Some(229));
+
+    // Unmapped session user fails closed (Msg 229, never unmasked).
+    db.set_session_metadata(
+        sid,
+        Some("unmapped_user".into()),
+        None,
+        None,
+        Some("master".into()),
+    )
+    .unwrap();
+    let unmapped_err = db
+        .execute_session_batch_sql_multi_detailed(sid, "SELECT secret FROM dbo.SecVault;")
+        .unwrap_err();
+    assert_eq!(unmapped_err.number(), 229);
+
+    // Nonexistent principal raises Msg 15517; unmapped `guest` fails closed with Msg 229.
+    db.set_session_metadata(sid, Some("dbo".into()), None, None, Some("master".into()))
+        .unwrap();
+    let missing_err = db
+        .execute_session_batch_sql_multi_detailed(sid, "EXECUTE AS USER = 'no_such_user';")
+        .unwrap_err();
+    assert_eq!(missing_err.number(), 15517);
+
+    let guest_err = db
+        .execute_session_batch_sql_multi_detailed(
+            sid,
+            "EXECUTE AS USER = 'guest';
+             SELECT secret FROM dbo.SecVault;",
+        )
+        .unwrap_err();
+    assert_eq!(guest_err.number(), 229);
+}
+
+#[test]
+fn rls_reentrancy_and_deep_nesting_semantics() {
+    let mut engine = Engine::new();
+
+    // Mutual recursion: direct read of RlsB2 returns 0 rows, while RlsA2's predicate
+    // reading RlsB2 skips re-entrant RLS and returns row 1 (matches SQL Server 2022).
+    run_exec(
+        &mut engine,
+        "CREATE TABLE dbo.RlsA2 (id INT PRIMARY KEY, x INT);
+         CREATE TABLE dbo.RlsB2 (id INT PRIMARY KEY, x INT);
+         INSERT INTO dbo.RlsA2 VALUES (1, 1);
+         INSERT INTO dbo.RlsB2 VALUES (1, 1);",
+    );
+    run_exec(
+        &mut engine,
+        "CREATE FUNCTION dbo.fn_a2(@x INT) RETURNS TABLE WITH SCHEMABINDING AS
+         RETURN SELECT 1 AS ok FROM dbo.RlsB2 WHERE x = @x;",
+    );
+    run_exec(
+        &mut engine,
+        "CREATE FUNCTION dbo.fn_b2(@x INT) RETURNS TABLE WITH SCHEMABINDING AS
+         RETURN SELECT 1 AS ok FROM dbo.RlsA2 WHERE x = @x AND 1 = 0;",
+    );
+    run_exec(
+        &mut engine,
+        "CREATE SECURITY POLICY dbo.sp_ab2
+             ADD FILTER PREDICATE dbo.fn_a2(x) ON dbo.RlsA2,
+             ADD FILTER PREDICATE dbo.fn_b2(x) ON dbo.RlsB2
+             WITH (STATE = ON);",
+    );
+    assert!(run(&mut engine, "SELECT id, x FROM dbo.RlsB2;")
+        .rows
+        .is_empty());
+    assert_eq!(
+        run(&mut engine, "SELECT id, x FROM dbo.RlsA2;").rows,
+        vec![vec![Value::Int(1), Value::Int(1)]]
+    );
+
+    // Non-recursive deep scalar UDF / view / derived table chain (>= 8 frames) must keep RLS active.
+    run_exec(
+        &mut engine,
+        "CREATE TABLE dbo.RlsDeepT (id INT PRIMARY KEY, tenant NVARCHAR(20));
+         INSERT INTO dbo.RlsDeepT VALUES (1, N'A'), (2, N'B');",
+    );
+    run_exec(
+        &mut engine,
+        "CREATE FUNCTION dbo.fn_rls_deep(@t NVARCHAR(20)) RETURNS TABLE WITH SCHEMABINDING AS
+         RETURN SELECT 1 AS ok WHERE @t = N'A';",
+    );
+    run_exec(
+        &mut engine,
+        "CREATE SECURITY POLICY dbo.sp_rls_deep
+             ADD FILTER PREDICATE dbo.fn_rls_deep(tenant) ON dbo.RlsDeepT
+             WITH (STATE = ON);",
+    );
+    run_exec(
+        &mut engine,
+        "CREATE FUNCTION dbo.udf_count_deep() RETURNS INT AS
+         BEGIN
+             RETURN (SELECT COUNT(*) FROM dbo.RlsDeepT);
+         END;",
+    );
+    for i in 1..=9 {
+        let prev = if i == 1 {
+            "dbo.udf_count_deep()".to_string()
+        } else {
+            format!("dbo.udf_wrap_{}()", i - 1)
+        };
+        run_exec(
+            &mut engine,
+            &format!(
+                "CREATE FUNCTION dbo.udf_wrap_{i}() RETURNS INT AS
+                 BEGIN
+                     RETURN {prev};
+                 END;"
+            ),
+        );
+    }
+    let cnt = run(&mut engine, "SELECT dbo.udf_wrap_9();");
+    assert_eq!(cnt.rows[0][0].to_integer_i64(), Some(1));
+}

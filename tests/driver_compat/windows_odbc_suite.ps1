@@ -264,8 +264,18 @@ foreach ($drv in $drivers) {
   Check-Case "${tag}_getschema_datatypes" ($base + $seedEnc) {
     param($c)
     $dt = $c.GetSchema("DataTypes")
-    if ($dt.Rows.Count -eq 0) {
-      throw "GetSchema(DataTypes) returned 0 rows"
+    if ($dt.Rows.Count -lt 30) {
+      throw "GetSchema(DataTypes) returned too few rows: $($dt.Rows.Count)"
+    }
+    $byName = @{}
+    foreach ($row in $dt.Rows) {
+      $byName[[string]$row["TypeName"]] = $row
+    }
+    if (-not $byName.ContainsKey("int")) {
+      throw "GetSchema(DataTypes) missing int"
+    }
+    if ([int]$byName["int"]["ProviderDbType"] -ne 4) {
+      throw "expected ProviderDbType 4 for int, got $($byName['int']['ProviderDbType'])"
     }
   }
   Check-Case "${tag}_bad_pw" ("Driver={$drv};Server=$HostAddr,$Port;Database=$Database;Uid=$User;Pwd=WrongPass;Encrypt=no;TrustServerCertificate=yes;") $null -ExpectFail -ExpectMatch "Login failed|28000"

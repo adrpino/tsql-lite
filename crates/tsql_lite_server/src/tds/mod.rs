@@ -1,5 +1,6 @@
 pub mod batch;
 pub mod bulk;
+pub mod datatype_info;
 pub mod login;
 pub mod packet;
 pub mod prelogin;

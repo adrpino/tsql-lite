@@ -673,4 +673,29 @@ async fn test_odbc_catalog_rpcs_over_wire_and_loginack_tds_version() {
             );
         }
     }
+
+    // Verify sp_datatype_info_100 @data_type = 4 (SQL_INTEGER) filters to int / int identity only.
+    let mut filter_pkt = Vec::new();
+    filter_pkt.extend_from_slice(&4u32.to_le_bytes());
+    let name_u16: Vec<u16> = "[sys].sp_datatype_info_100".encode_utf16().collect();
+    filter_pkt.extend_from_slice(&(name_u16.len() as u16).to_le_bytes());
+    for u in name_u16 {
+        filter_pkt.extend_from_slice(&u.to_le_bytes());
+    }
+    filter_pkt.extend_from_slice(&0u16.to_le_bytes()); // OptionFlags
+    let pn: Vec<u16> = "@data_type".encode_utf16().collect();
+    filter_pkt.push(pn.len() as u8);
+    for u in pn {
+        filter_pkt.extend_from_slice(&u.to_le_bytes());
+    }
+    filter_pkt.push(0x00); // status flags
+    filter_pkt.push(0x26); // INTNTYPE
+    filter_pkt.push(0x04); // max_len = 4
+    filter_pkt.push(0x04); // actual_len = 4
+    filter_pkt.extend_from_slice(&4i32.to_le_bytes()); // SQL_INTEGER
+    packet::write_packet(&mut tcp, RPC, &filter_pkt).await.unwrap();
+    let (_, filtered_resp) = packet::read_message(&mut tcp).await.unwrap();
+    assert!(!filtered_resp.contains(&ERROR_TOKEN));
+    assert!(filtered_resp.windows(12).any(|w| w == b"int identity"));
+    assert!(!filtered_resp.windows(7).any(|w| w == b"varchar"));
 }

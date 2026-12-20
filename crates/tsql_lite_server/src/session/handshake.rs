@@ -155,9 +155,7 @@ fn build_catalog_sql(proc: CatalogProc, params: &[crate::tds::rpc::RpcParam]) ->
                 sp_name, sp_owner
             )
         }
-        CatalogProc::DataTypeInfo => {
-            "SELECT name AS TYPE_NAME, CAST(system_type_id AS SMALLINT) AS DATA_TYPE, CAST(CASE WHEN max_length = -1 THEN 1073741823 WHEN precision > 0 THEN precision ELSE max_length END AS INT) AS PRECISION, CAST(NULL AS VARCHAR(16)) AS LITERAL_PREFIX, CAST(NULL AS VARCHAR(16)) AS LITERAL_SUFFIX, CAST(NULL AS VARCHAR(64)) AS CREATE_PARAMS, CAST(1 AS SMALLINT) AS NULLABLE, CAST(0 AS SMALLINT) AS CASE_SENSITIVE, CAST(3 AS SMALLINT) AS SEARCHABLE, CAST(NULL AS SMALLINT) AS UNSIGNED_ATTRIBUTE, CAST(0 AS SMALLINT) AS MONEY, CAST(0 AS SMALLINT) AS AUTO_INCREMENT, name AS LOCAL_TYPE_NAME, CAST(0 AS SMALLINT) AS MINIMUM_SCALE, CAST(scale AS SMALLINT) AS MAXIMUM_SCALE, CAST(system_type_id AS SMALLINT) AS SQL_DATA_TYPE, CAST(NULL AS SMALLINT) AS SQL_DATETIME_SUB, CAST(10 AS INT) AS NUM_PREC_RADIX, CAST(NULL AS SMALLINT) AS INTERVAL_PRECISION, CAST(user_type_id AS SMALLINT) AS USERTYPE FROM sys.types WHERE is_user_defined = 0 ORDER BY system_type_id, user_type_id".to_string()
-        }
+        CatalogProc::DataTypeInfo => String::new(),
         CatalogProc::DescribeCursor => String::new(),
     }
 }
@@ -1151,7 +1149,35 @@ impl TdsSession {
                             packet::write_packet(&mut writer, TABULAR_RESULT, buf.as_bytes()).await;
                     }
                     RpcRequest::Catalog(cat_req) => {
-                        let sql = if matches!(cat_req.proc, CatalogProc::DescribeCursor) {
+                        let sql = if matches!(cat_req.proc, CatalogProc::DataTypeInfo) {
+                            let parse_int_param = |pos: usize, name: &str| -> Option<i32> {
+                                cat_req
+                                    .params
+                                    .iter()
+                                    .find(|p| {
+                                        !p.name.is_empty() && p.name.eq_ignore_ascii_case(name)
+                                    })
+                                    .or_else(|| cat_req.params.get(pos))
+                                    .and_then(|p| {
+                                        let s = p.value_sql.trim();
+                                        if s.is_empty() || s.eq_ignore_ascii_case("NULL") {
+                                            None
+                                        } else {
+                                            s.parse::<i32>().ok()
+                                        }
+                                    })
+                            };
+                            let data_type = parse_int_param(0, "@data_type").map(|v| v as i16);
+                            let odbc_ver = parse_int_param(1, "@ODBCVer").unwrap_or(3);
+                            let mut buf = PacketBuilder::with_capacity(4096);
+                            crate::tds::datatype_info::write_datatype_info_response(
+                                &mut buf, data_type, odbc_ver,
+                            );
+                            let _ =
+                                packet::write_packet(&mut writer, TABULAR_RESULT, buf.as_bytes())
+                                    .await;
+                            String::new()
+                        } else if matches!(cat_req.proc, CatalogProc::DescribeCursor) {
                             let cursor_handle = cat_req
                                 .params
                                 .get(2)
@@ -1577,7 +1603,6 @@ mod tests {
         assert!(!tables_only_sql.contains("FROM sys.views"));
 
         let types_sql = build_catalog_sql(CatalogProc::DataTypeInfo, &[]);
-        assert!(types_sql.contains("FROM sys.types"));
-        assert!(types_sql.contains("TYPE_NAME"));
+        assert!(types_sql.is_empty());
     }
 }

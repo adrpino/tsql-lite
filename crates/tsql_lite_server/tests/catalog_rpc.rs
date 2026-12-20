@@ -698,4 +698,27 @@ async fn test_odbc_catalog_rpcs_over_wire_and_loginack_tds_version() {
     assert!(!filtered_resp.contains(&ERROR_TOKEN));
     assert!(filtered_resp.windows(12).any(|w| w == b"int identity"));
     assert!(!filtered_resp.windows(7).any(|w| w == b"varchar"));
+
+    // Verify sp_columns_100 emits all 29 SQL Server 2019 columns (including SS_DATA_TYPE)
+    // and returns real metadata rows for RpcCatItems.
+    let cols_pkt = build_rpc_catalog_packet(
+        "[sys].sp_columns_100",
+        &[("", Some("RpcCatItems")), ("", Some("dbo"))],
+    );
+    packet::write_packet(&mut tcp, RPC, &cols_pkt).await.unwrap();
+    let (_, cols_resp) = packet::read_message(&mut tcp).await.unwrap();
+    assert!(!cols_resp.contains(&ERROR_TOKEN));
+    assert_eq!(cols_resp[0], COLMETADATA_TOKEN);
+    assert_eq!(u16::from_le_bytes([cols_resp[1], cols_resp[2]]), 29);
+    let ss_dt_u16: Vec<u8> = "SS_DATA_TYPE"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    assert!(cols_resp
+        .windows(ss_dt_u16.len())
+        .any(|w| w == ss_dt_u16.as_slice()));
+    let title_u16: Vec<u8> = "Title".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    assert!(cols_resp
+        .windows(title_u16.len())
+        .any(|w| w == title_u16.as_slice()));
 }

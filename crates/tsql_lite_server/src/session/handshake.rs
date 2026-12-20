@@ -127,7 +127,7 @@ fn build_catalog_sql(proc: CatalogProc, params: &[crate::tds::rpc::RpcParam]) ->
             let table_owner = catalog_like_pattern(params, 1, &["@table_owner"]);
             let column_name = catalog_like_pattern(params, 3, &["@column_name"]);
             format!(
-                "SELECT DB_NAME() AS TABLE_QUALIFIER, s.name AS TABLE_OWNER, t.name AS TABLE_NAME, c.name AS COLUMN_NAME, c.column_id AS ORDINAL_POSITION, ty.name AS TYPE_NAME FROM sys.columns c JOIN sys.tables t ON c.object_id = t.object_id JOIN sys.schemas s ON t.schema_id = s.schema_id JOIN sys.types ty ON c.user_type_id = ty.user_type_id WHERE t.name LIKE N'{}' AND s.name LIKE N'{}' AND c.name LIKE N'{}' ORDER BY s.name, t.name, c.column_id",
+                "SELECT DB_NAME() AS TABLE_QUALIFIER, s.name AS TABLE_OWNER, o.name AS TABLE_NAME, c.name AS COLUMN_NAME, ty.name AS TYPE_NAME, c.system_type_id, c.max_length, c.precision, c.scale, c.is_nullable, c.column_id, c.is_sparse, c.is_column_set, c.is_computed, c.is_identity FROM sys.columns c JOIN sys.objects o ON c.object_id = o.object_id JOIN sys.schemas s ON o.schema_id = s.schema_id JOIN sys.types ty ON c.user_type_id = ty.user_type_id WHERE o.type IN ('U', 'V') AND o.name LIKE N'{}' AND s.name LIKE N'{}' AND c.name LIKE N'{}' ORDER BY TABLE_OWNER, TABLE_NAME, c.column_id",
                 table_name, table_owner, column_name
             )
         }
@@ -1149,7 +1149,115 @@ impl TdsSession {
                             packet::write_packet(&mut writer, TABULAR_RESULT, buf.as_bytes()).await;
                     }
                     RpcRequest::Catalog(cat_req) => {
-                        let sql = if matches!(cat_req.proc, CatalogProc::DataTypeInfo) {
+                        let sql = if matches!(cat_req.proc, CatalogProc::Columns) {
+                            let parse_int_param = |pos: usize, name: &str| -> Option<i32> {
+                                cat_req
+                                    .params
+                                    .iter()
+                                    .find(|p| {
+                                        !p.name.is_empty() && p.name.eq_ignore_ascii_case(name)
+                                    })
+                                    .or_else(|| cat_req.params.get(pos))
+                                    .and_then(|p| {
+                                        let s = p.value_sql.trim();
+                                        if s.is_empty() || s.eq_ignore_ascii_case("NULL") {
+                                            None
+                                        } else {
+                                            s.parse::<i32>().ok()
+                                        }
+                                    })
+                            };
+                            let odbc_ver = parse_int_param(4, "@ODBCVer").unwrap_or(3);
+                            let raw_sql = build_catalog_sql(CatalogProc::Columns, &cat_req.params);
+                            if let Some(session_id) = self.session_id {
+                                match self.db.execute_session_batch_sql(session_id, &raw_sql) {
+                                    Ok(maybe_qr) => {
+                                        let mut raw_rows = Vec::new();
+                                        if let Some(qr) = maybe_qr {
+                                            let as_str = |row: &[tsql_lite_core::types::Value], idx: usize| {
+                                                match row.get(idx) {
+                                                    Some(tsql_lite_core::types::Value::VarChar(s))
+                                                    | Some(tsql_lite_core::types::Value::NVarChar(s))
+                                                    | Some(tsql_lite_core::types::Value::Char(s))
+                                                    | Some(tsql_lite_core::types::Value::NChar(s)) => {
+                                                        s.clone()
+                                                    }
+                                                    _ => String::new(),
+                                                }
+                                            };
+                                            let as_i32 = |row: &[tsql_lite_core::types::Value], idx: usize| {
+                                                match row.get(idx) {
+                                                    Some(tsql_lite_core::types::Value::Int(v)) => *v,
+                                                    Some(tsql_lite_core::types::Value::SmallInt(v)) => *v as i32,
+                                                    Some(tsql_lite_core::types::Value::TinyInt(v)) => *v as i32,
+                                                    Some(tsql_lite_core::types::Value::BigInt(v)) => *v as i32,
+                                                    _ => 0,
+                                                }
+                                            };
+                                            let as_bool = |row: &[tsql_lite_core::types::Value], idx: usize| {
+                                                match row.get(idx) {
+                                                    Some(tsql_lite_core::types::Value::Bit(b)) => *b,
+                                                    Some(tsql_lite_core::types::Value::Int(v)) => *v != 0,
+                                                    Some(tsql_lite_core::types::Value::TinyInt(v)) => *v != 0,
+                                                    _ => false,
+                                                }
+                                            };
+                                            for row in &qr.rows {
+                                                raw_rows.push(crate::tds::columns_info::RawColumnMeta {
+                                                    table_qualifier: as_str(row, 0),
+                                                    table_owner: as_str(row, 1),
+                                                    table_name: as_str(row, 2),
+                                                    column_name: as_str(row, 3),
+                                                    type_name: as_str(row, 4),
+                                                    system_type_id: as_i32(row, 5) as u8,
+                                                    max_length: as_i32(row, 6) as i16,
+                                                    precision: as_i32(row, 7) as u8,
+                                                    scale: as_i32(row, 8) as u8,
+                                                    is_nullable: as_bool(row, 9),
+                                                    column_id: as_i32(row, 10),
+                                                    is_sparse: as_bool(row, 11),
+                                                    is_column_set: as_bool(row, 12),
+                                                    is_computed: as_bool(row, 13),
+                                                    is_identity: as_bool(row, 14),
+                                                    column_def: None,
+                                                });
+                                            }
+                                        }
+                                        let mut buf = PacketBuilder::with_capacity(4096);
+                                        crate::tds::columns_info::write_sp_columns_100_response(
+                                            &mut buf, &raw_rows, odbc_ver,
+                                        );
+                                        let _ = packet::write_packet(
+                                            &mut writer,
+                                            TABULAR_RESULT,
+                                            buf.as_bytes(),
+                                        )
+                                        .await;
+                                    }
+                                    Err(e) => {
+                                        let err_resp = build_error_response(&e);
+                                        let _ = packet::write_packet(
+                                            &mut writer,
+                                            TABULAR_RESULT,
+                                            &err_resp.data,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            } else {
+                                let err = DbError::Execution(
+                                    "no session for sp_columns_100 operation".into(),
+                                );
+                                let err_resp = build_error_response(&err);
+                                let _ = packet::write_packet(
+                                    &mut writer,
+                                    TABULAR_RESULT,
+                                    &err_resp.data,
+                                )
+                                .await;
+                            }
+                            String::new()
+                        } else if matches!(cat_req.proc, CatalogProc::DataTypeInfo) {
                             let parse_int_param = |pos: usize, name: &str| -> Option<i32> {
                                 cat_req
                                     .params
@@ -1570,8 +1678,9 @@ mod tests {
             CatalogProc::Columns,
             &[p("", "NULL"), p("", "N'dbo'"), p("", "NULL"), p("", "'Id'")],
         );
-        assert!(cols_sql.contains("JOIN sys.schemas s ON t.schema_id = s.schema_id"));
-        assert!(cols_sql.contains("t.name LIKE N'%'"));
+        assert!(cols_sql.contains("JOIN sys.schemas s ON o.schema_id = s.schema_id"));
+        assert!(cols_sql.contains("o.type IN ('U', 'V')"));
+        assert!(cols_sql.contains("o.name LIKE N'%'"));
         assert!(cols_sql.contains("s.name LIKE N'dbo'"));
         assert!(cols_sql.contains("c.name LIKE N'Id'"));
 

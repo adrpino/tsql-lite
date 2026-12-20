@@ -246,11 +246,26 @@ foreach ($drv in $drivers) {
   Check-Case "${tag}_getschema_columns" ($base + $seedEnc) {
     param($c)
     $dt = $c.GetSchema("Columns")
-    $cols = @($dt.Rows | Where-Object { [string]$_["TABLE_NAME"] -eq "OdbcSuiteItems" } | ForEach-Object { [string]$_["COLUMN_NAME"] })
+    $itemRows = @($dt.Rows | Where-Object { [string]$_["TABLE_NAME"] -eq "OdbcSuiteItems" })
+    $cols = @($itemRows | ForEach-Object { [string]$_["COLUMN_NAME"] })
     foreach ($expected in @("Id", "Title", "Amount")) {
       if ($cols -notcontains $expected) {
         throw "GetSchema(Columns) missing $expected (got: $($cols -join ', '))"
       }
+    }
+    # Assert full SQL Server sp_columns_100 metadata exposed by .NET GetSchema("Columns").
+    foreach ($reqCol in @("DATA_TYPE", "COLUMN_SIZE", "BUFFER_LENGTH", "DECIMAL_DIGITS", "NULLABLE", "IS_NULLABLE", "SS_DATA_TYPE")) {
+      if (-not $dt.Columns.Contains($reqCol)) {
+        throw "GetSchema(Columns) missing column $reqCol (got: $(($dt.Columns | ForEach-Object { $_.ColumnName }) -join ','))"
+      }
+    }
+    $idRow = $itemRows | Where-Object { [string]$_["COLUMN_NAME"] -eq "Id" } | Select-Object -First 1
+    if ([int]$idRow["DATA_TYPE"] -ne 4 -or [int]$idRow["COLUMN_SIZE"] -ne 10 -or [string]$idRow["IS_NULLABLE"] -ne "NO") {
+      throw "unexpected Id column metadata: DATA_TYPE=$($idRow['DATA_TYPE']) COLUMN_SIZE=$($idRow['COLUMN_SIZE']) IS_NULLABLE=$($idRow['IS_NULLABLE'])"
+    }
+    $amtRow = $itemRows | Where-Object { [string]$_["COLUMN_NAME"] -eq "Amount" } | Select-Object -First 1
+    if ([int]$amtRow["DATA_TYPE"] -ne 3 -or [int]$amtRow["DECIMAL_DIGITS"] -ne 2) {
+      throw "unexpected Amount column metadata: DATA_TYPE=$($amtRow['DATA_TYPE']) DECIMAL_DIGITS=$($amtRow['DECIMAL_DIGITS'])"
     }
   }
   Check-Case "${tag}_getschema_procedures" ($base + $seedEnc) {

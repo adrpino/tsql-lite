@@ -67,6 +67,16 @@ pub async fn read_packet<R: AsyncReadExt + Unpin>(
     reader.read_exact(&mut header_buf).await?;
     let header = PacketHeader::from_bytes(&header_buf);
 
+    if (header.length as usize) < HEADER_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid TDS packet length {} (minimum {})",
+                header.length, HEADER_SIZE
+            ),
+        ));
+    }
+
     let data_len = header.length as usize - HEADER_SIZE;
     let mut data = vec![0u8; data_len];
     if data_len > 0 {
@@ -205,19 +215,21 @@ impl PacketBuilder {
     }
 
     pub fn put_b_varchar(&mut self, s: &str) -> &mut Self {
-        self.buf.push(s.len() as u8);
-        self.buf.extend_from_slice(s.as_bytes());
+        let len = clamp_utf8_len(s, u8::MAX as usize);
+        self.buf.push(len as u8);
+        self.buf.extend_from_slice(&s.as_bytes()[..len]);
         self
     }
 
     pub fn put_us_varchar(&mut self, s: &str) -> &mut Self {
-        self.buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
-        self.buf.extend_from_slice(s.as_bytes());
+        let len = clamp_utf8_len(s, u16::MAX as usize);
+        self.buf.extend_from_slice(&(len as u16).to_le_bytes());
+        self.buf.extend_from_slice(&s.as_bytes()[..len]);
         self
     }
 
     pub fn put_b_vchar_utf16(&mut self, s: &str) -> &mut Self {
-        let utf16: Vec<u16> = s.encode_utf16().collect();
+        let utf16 = clamp_utf16(s, u8::MAX as usize);
         self.buf.push(utf16.len() as u8);
         for c in &utf16 {
             self.buf.extend_from_slice(&c.to_le_bytes());
@@ -226,9 +238,8 @@ impl PacketBuilder {
     }
 
     pub fn put_us_vchar_utf16(&mut self, s: &str) -> &mut Self {
-        let utf16: Vec<u16> = s.encode_utf16().collect();
-        self.buf
-            .extend_from_slice(&(utf16.len() as u16).to_le_bytes());
+        let utf16 = clamp_utf16(s, u16::MAX as usize);
+        self.buf.extend_from_slice(&(utf16.len() as u16).to_le_bytes());
         for c in &utf16 {
             self.buf.extend_from_slice(&c.to_le_bytes());
         }
@@ -385,5 +396,94 @@ impl<'a> PacketReader<'a> {
             u16s.push(u16::from_le_bytes(chunk));
         }
         Ok(String::from_utf16_lossy(&u16s))
+    }
+}
+
+fn clamp_utf8_len(s: &str, max_bytes: usize) -> usize {
+    if s.len() <= max_bytes {
+        return s.len();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn clamp_utf16(s: &str, max_units: usize) -> Vec<u16> {
+    let mut out = Vec::new();
+    for ch in s.chars() {
+        let mut pair = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut pair);
+        if out.len() + encoded.len() > max_units {
+            break;
+        }
+        out.extend_from_slice(encoded);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_packet_rejects_length_smaller_than_header() {
+        // Malformed TDS header with length = 4 (< 8) must return InvalidData, never panic.
+        let bad = [0x12u8, 0x01, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00];
+        let mut cursor = io::Cursor::new(&bad[..]);
+        let err = read_packet(&mut cursor)
+            .await
+            .expect_err("length < 8 must fail cleanly");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn read_packet_accepts_empty_header_only_packet() {
+        let ok = [0x01u8, 0x01, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00];
+        let mut cursor = io::Cursor::new(&ok[..]);
+        let (hdr, data) = read_packet(&mut cursor).await.unwrap();
+        assert_eq!(hdr.length, 8);
+        assert!(data.is_empty());
+    }
+
+    #[test]
+    fn varchar_builders_clamp_instead_of_wrapping() {
+        let long_ascii = "a".repeat(300);
+        let mut b = PacketBuilder::new();
+        b.put_b_varchar(&long_ascii);
+        let bytes = b.as_bytes();
+        assert_eq!(bytes[0], 255);
+        assert_eq!(bytes.len(), 1 + 255);
+
+        let huge_ascii = "x".repeat(70_000);
+        let mut bu = PacketBuilder::new();
+        bu.put_us_varchar(&huge_ascii);
+        let ubytes = bu.as_bytes();
+        assert_eq!(u16::from_le_bytes([ubytes[0], ubytes[1]]), 65_535);
+        assert_eq!(ubytes.len(), 2 + 65_535);
+
+        // Multi-byte UTF-8 boundary must never split a code point.
+        let multibyte = "é".repeat(150); // 300 bytes in UTF-8
+        let mut bm = PacketBuilder::new();
+        bm.put_b_varchar(&multibyte);
+        let mbytes = bm.as_bytes();
+        assert_eq!(mbytes[0], 254);
+        assert!(std::str::from_utf8(&mbytes[1..]).is_ok());
+
+        // Surrogate pair (4 UTF-8 bytes / 2 UTF-16 code units) must never split mid-pair.
+        let emoji_tail = format!("{}🚀", "a".repeat(254));
+        let mut be = PacketBuilder::new();
+        be.put_b_vchar_utf16(&emoji_tail);
+        let ebytes = be.as_bytes();
+        assert_eq!(ebytes[0], 254, "emoji pair must not be split at unit 255");
+        assert_eq!(ebytes.len(), 1 + 254 * 2);
+
+        let huge_u16 = "z".repeat(70_000);
+        let mut bu16 = PacketBuilder::new();
+        bu16.put_us_vchar_utf16(&huge_u16);
+        let u16bytes = bu16.as_bytes();
+        assert_eq!(u16::from_le_bytes([u16bytes[0], u16bytes[1]]), 65_535);
+        assert_eq!(u16bytes.len(), 2 + 65_535 * 2);
     }
 }

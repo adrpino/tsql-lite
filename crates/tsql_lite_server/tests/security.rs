@@ -699,3 +699,29 @@ async fn test_tds80_strict_tls_rejected_cleanly_when_server_tls_disabled() {
     .unwrap_or(0);
     assert_eq!(n, 0, "no-TLS server should drop TDS 8.0 strict ClientHello cleanly");
 }
+
+#[tokio::test]
+async fn test_malformed_tds_packet_length_under_8_closes_connection_without_crash() {
+    let port = start_server().await;
+
+    let mut bad = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    bad.set_nodelay(true).unwrap();
+    // Matches SQL Server Error 17836 probe: type=0x12, status=0x01, length=4 (< 8).
+    bad.write_all(&[0x12, 0x01, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00])
+        .await
+        .unwrap();
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::io::AsyncReadExt::read(&mut bad, &mut buf),
+    )
+    .await
+    .expect("server must close malformed connection cleanly")
+    .unwrap_or(0);
+    assert_eq!(n, 0);
+
+    // Server must remain healthy for subsequent legitimate connections.
+    let mut client = connect(port).await;
+    let (_, rows) = query_sql(&mut client, "SELECT 1 AS still_alive").await;
+    assert_eq!(rows[0][0], "1");
+}

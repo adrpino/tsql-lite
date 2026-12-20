@@ -88,9 +88,17 @@ pub async fn write_smp_frame<W: AsyncWriteExt + Unpin>(
 ) -> io::Result<()> {
     let mut h = header;
     h.length = (SMP_HEADER_SIZE + payload.len()) as u32;
-    writer.write_all(&h.to_bytes()).await?;
-    if !payload.is_empty() {
-        writer.write_all(payload).await?;
+    // Write the 16-byte SMP header and payload as one contiguous buffer so TLS
+    // transports emit a single TLS record per SMP frame. Windows ODBC Driver 17
+    // with MARS + TLS fails with `SSL Provider: Function not supported [50]`
+    // when the header and payload arrive in separate TLS records.
+    if payload.is_empty() {
+        writer.write_all(&h.to_bytes()).await?;
+    } else {
+        let mut frame = Vec::with_capacity(SMP_HEADER_SIZE + payload.len());
+        frame.extend_from_slice(&h.to_bytes());
+        frame.extend_from_slice(payload);
+        writer.write_all(&frame).await?;
     }
     writer.flush().await?;
     Ok(())
@@ -322,5 +330,66 @@ mod tests {
             wndw: 4,
         });
         assert_eq!(fin.flags, SMP_FIN);
+    }
+
+    struct RecordingWriter {
+        writes: Vec<Vec<u8>>,
+        flushes: usize,
+    }
+
+    impl tokio::io::AsyncWrite for RecordingWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            self.writes.push(buf.to_vec());
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.flushes += 1;
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_smp_frame_emits_header_and_payload_in_single_write() {
+        let mut writer = RecordingWriter {
+            writes: Vec::new(),
+            flushes: 0,
+        };
+        let hdr = SmpHeader {
+            flags: SMP_DATA,
+            sid: 1,
+            length: 0,
+            seqnum: 1,
+            wndw: 5,
+        };
+        let payload = vec![0x04, 0x01, 0x00, 0x0A, 0x00, 0x00, 0x01, 0x00, 0xFD, 0x00];
+        write_smp_frame(&mut writer, hdr, &payload).await.unwrap();
+
+        assert_eq!(
+            writer.writes.len(),
+            1,
+            "SMP header and payload must be written in a single call for TLS record atomicity"
+        );
+        assert_eq!(writer.flushes, 1);
+        assert_eq!(writer.writes[0].len(), SMP_HEADER_SIZE + payload.len());
+        let mut hdr_bytes = [0u8; SMP_HEADER_SIZE];
+        hdr_bytes.copy_from_slice(&writer.writes[0][..SMP_HEADER_SIZE]);
+        let decoded = SmpHeader::from_bytes(&hdr_bytes).unwrap();
+        assert_eq!(decoded.length as usize, SMP_HEADER_SIZE + payload.len());
+        assert_eq!(&writer.writes[0][SMP_HEADER_SIZE..], payload.as_slice());
     }
 }

@@ -419,3 +419,206 @@ async fn test_schema_filter() {
         .await
         .unwrap();
 }
+
+fn build_rpc_catalog_packet(proc_name: &str, params: &[(&str, Option<&str>)]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&4u32.to_le_bytes()); // ALL_HEADERS total length
+    let name_u16: Vec<u16> = proc_name.encode_utf16().collect();
+    frame.extend_from_slice(&(name_u16.len() as u16).to_le_bytes());
+    for u in name_u16 {
+        frame.extend_from_slice(&u.to_le_bytes());
+    }
+    frame.extend_from_slice(&0u16.to_le_bytes()); // OptionFlags
+
+    for (pname, val) in params {
+        let p_u16: Vec<u16> = pname.encode_utf16().collect();
+        frame.push(p_u16.len() as u8);
+        for u in p_u16 {
+            frame.extend_from_slice(&u.to_le_bytes());
+        }
+        frame.push(0x00); // status flags
+        frame.push(0xE7); // NVARCHARTYPE
+        frame.extend_from_slice(&4000u16.to_le_bytes()); // max_len
+        frame.extend_from_slice(&[0x09, 0x04, 0xD0, 0x00, 0x34]); // collation
+        match val {
+            None => frame.extend_from_slice(&0xFFFFu16.to_le_bytes()),
+            Some(s) => {
+                let bytes: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+                frame.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+                frame.extend_from_slice(&bytes);
+            }
+        }
+    }
+    frame
+}
+
+fn encode_tds_password(password: &str) -> Vec<u8> {
+    password
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .map(|b| (((b & 0x0F) << 4) | ((b & 0xF0) >> 4)) ^ 0xA5)
+        .collect()
+}
+
+fn build_login7_packet(tds_version: u32, user: &str, password: &str, db: &str) -> Vec<u8> {
+    let mut fixed = vec![0u8; 94];
+    fixed[4..8].copy_from_slice(&tds_version.to_le_bytes());
+    fixed[8..12].copy_from_slice(&4096u32.to_le_bytes());
+
+    let mut var = Vec::new();
+    let mut put_str = |off_pos: usize, len_pos: usize, s: &str| {
+        let u16s: Vec<u16> = s.encode_utf16().collect();
+        let off = (94 + var.len()) as u16;
+        let len = u16s.len() as u16;
+        fixed[off_pos..off_pos + 2].copy_from_slice(&off.to_le_bytes());
+        fixed[len_pos..len_pos + 2].copy_from_slice(&len.to_le_bytes());
+        for u in u16s {
+            var.extend_from_slice(&u.to_le_bytes());
+        }
+    };
+
+    put_str(40, 42, user);
+    put_str(68, 70, db);
+    drop(put_str);
+    // Password
+    let pw_bytes = encode_tds_password(password);
+    let pw_off = (94 + var.len()) as u16;
+    let pw_chars = (pw_bytes.len() / 2) as u16;
+    fixed[44..46].copy_from_slice(&pw_off.to_le_bytes());
+    fixed[46..48].copy_from_slice(&pw_chars.to_le_bytes());
+    var.extend_from_slice(&pw_bytes);
+
+    let total = (fixed.len() + var.len()) as u32;
+    fixed[0..4].copy_from_slice(&total.to_le_bytes());
+    fixed.extend_from_slice(&var);
+    fixed
+}
+
+fn find_loginack_tds_version(tokens_buf: &[u8]) -> Option<u32> {
+    let mut i = 0usize;
+    while i < tokens_buf.len() {
+        let tok = tokens_buf[i];
+        i += 1;
+        match tok {
+            0xAD => {
+                // LOGINACK: u16 len, u8 interface, u32 BE tds_version
+                if i + 7 > tokens_buf.len() {
+                    return None;
+                }
+                return Some(u32::from_be_bytes([
+                    tokens_buf[i + 3],
+                    tokens_buf[i + 4],
+                    tokens_buf[i + 5],
+                    tokens_buf[i + 6],
+                ]));
+            }
+            0xE3 | 0xAB | 0xAA => {
+                if i + 2 > tokens_buf.len() {
+                    return None;
+                }
+                let len = u16::from_le_bytes([tokens_buf[i], tokens_buf[i + 1]]) as usize;
+                i += 2 + len;
+            }
+            0xFD => {
+                i += 12;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn test_odbc_catalog_rpcs_over_wire_and_loginack_tds_version() {
+    use tsql_lite_server::tds::packet::{self, RPC, TDS7_LOGIN, TDS7_PRELOGIN};
+    use tsql_lite_server::tds::prelogin::{build_prelogin_response, ENCRYPT_OFF};
+    use tsql_lite_server::tds::tokens::{COLMETADATA_TOKEN, ERROR_TOKEN, ROW_TOKEN};
+
+    let port = start_server().await;
+
+    // Seed a table with PK and a stored procedure via tiberius.
+    let mut client = connect(port).await;
+    client
+        .execute(
+            "CREATE TABLE dbo.RpcCatItems (Id INT PRIMARY KEY, Title NVARCHAR(50))",
+            &[],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "CREATE PROCEDURE dbo.usp_RpcCatHello @Name NVARCHAR(50) AS SELECT @Name",
+            &[],
+        )
+        .await
+        .unwrap();
+    drop(client);
+
+    // Raw TDS 7.3 handshake to verify LOGINACK echoes client TDS version (0x730B0003).
+    let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+
+    let prelogin = build_prelogin_response(ENCRYPT_OFF);
+    packet::write_packet(&mut tcp, TDS7_PRELOGIN, &prelogin)
+        .await
+        .unwrap();
+    let _ = packet::read_message(&mut tcp).await.unwrap();
+
+    let login = build_login7_packet(0x730B_0003, "sa", "", "master");
+    packet::write_packet(&mut tcp, TDS7_LOGIN, &login)
+        .await
+        .unwrap();
+    let (_, login_resp) = packet::read_message(&mut tcp).await.unwrap();
+    assert_eq!(
+        find_loginack_tds_version(&login_resp),
+        Some(0x730B_0003),
+        "LOGINACK should negotiate down to client TDS 7.3 version"
+    );
+
+    // Exercise the exact catalog RPCs ODBC Driver 17/18 send on GetSchema().
+    for (proc_name, params, expected_marker) in [
+        (
+            "[sys].sp_tables",
+            vec![("", None), ("", Some("%"))],
+            "RpcCatItems",
+        ),
+        (
+            "[sys].sp_columns_100",
+            vec![("", None), ("", Some("%")), ("", None), ("", None)],
+            "Title",
+        ),
+        (
+            "[sys].sp_stored_procedures",
+            vec![("", None), ("", Some("%"))],
+            "usp_RpcCatHello",
+        ),
+        (
+            "[sys].sp_pkeys",
+            vec![("", Some("RpcCatItems")), ("", Some("dbo"))],
+            "Id",
+        ),
+    ] {
+        let pkt = build_rpc_catalog_packet(proc_name, &params);
+        packet::write_packet(&mut tcp, RPC, &pkt).await.unwrap();
+        let (_, resp) = packet::read_message(&mut tcp).await.unwrap();
+        assert!(
+            !resp.contains(&ERROR_TOKEN),
+            "{proc_name} returned ERROR token: {resp:02X?}"
+        );
+        assert!(
+            resp.contains(&COLMETADATA_TOKEN) && resp.contains(&ROW_TOKEN),
+            "{proc_name} should return COLMETADATA and at least one ROW"
+        );
+        let marker_utf16: Vec<u8> = expected_marker
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let marker_ascii = expected_marker.as_bytes();
+        assert!(
+            resp.windows(marker_utf16.len())
+                .any(|w| w == marker_utf16.as_slice())
+                || resp.windows(marker_ascii.len()).any(|w| w == marker_ascii),
+            "{proc_name} response missing expected marker '{expected_marker}'"
+        );
+    }
+}

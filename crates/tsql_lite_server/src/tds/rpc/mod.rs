@@ -176,4 +176,73 @@ mod tests {
             other => panic!("expected StoredProcedure, got {other:?}"),
         }
     }
+
+    fn build_catalog_rpc_frame(proc_name: &str, params: &[(&str, Option<&str>)]) -> Vec<u8> {
+        let mut frame: Vec<u8> = Vec::new();
+        frame.extend_from_slice(&4u32.to_le_bytes()); // ALL_HEADERS total len
+        let utf16_name: Vec<u16> = proc_name.encode_utf16().collect();
+        frame.extend_from_slice(&(utf16_name.len() as u16).to_le_bytes());
+        for u in utf16_name {
+            frame.extend_from_slice(&u.to_le_bytes());
+        }
+        frame.extend_from_slice(&0u16.to_le_bytes()); // OptionFlags
+
+        for (param_name, value) in params {
+            let p_u16: Vec<u16> = param_name.encode_utf16().collect();
+            frame.push(p_u16.len() as u8);
+            for u in p_u16 {
+                frame.extend_from_slice(&u.to_le_bytes());
+            }
+            frame.push(0x00); // status flags
+            frame.push(0xE7); // NVARCHARTYPE
+            frame.extend_from_slice(&4000u16.to_le_bytes()); // max_len
+            frame.extend_from_slice(&[0x09, 0x04, 0xD0, 0x00, 0x34]); // collation
+            match value {
+                None => frame.extend_from_slice(&0xFFFFu16.to_le_bytes()), // NULL
+                Some(s) => {
+                    let bytes: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+                    frame.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+                    frame.extend_from_slice(&bytes);
+                }
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn parse_rpc_catalog_procs_odbc_names_and_param_names() {
+        let tables_frame = build_catalog_rpc_frame(
+            "[sys].sp_tables",
+            &[("@table_name", None), ("@table_owner", Some("%"))],
+        );
+        match parse_rpc(&tables_frame).unwrap().unwrap() {
+            RpcRequest::Catalog(cat) => {
+                assert_eq!(cat.proc, CatalogProc::Tables);
+                assert_eq!(cat.params.len(), 2);
+                assert_eq!(cat.params[0].name, "@table_name");
+                assert_eq!(cat.params[0].value_sql, "NULL");
+                assert_eq!(cat.params[1].name, "@table_owner");
+                assert_eq!(cat.params[1].value_sql, "N'%'");
+            }
+            other => panic!("expected Catalog(Tables), got {other:?}"),
+        }
+
+        let cols_frame = build_catalog_rpc_frame(
+            "[sys].sp_columns_100",
+            &[("", None), ("", Some("dbo"))],
+        );
+        match parse_rpc(&cols_frame).unwrap().unwrap() {
+            RpcRequest::Catalog(cat) => assert_eq!(cat.proc, CatalogProc::Columns),
+            other => panic!("expected Catalog(Columns), got {other:?}"),
+        }
+
+        let procs_frame = build_catalog_rpc_frame(
+            "[sys].sp_stored_procedures",
+            &[("", None), ("", Some("%"))],
+        );
+        match parse_rpc(&procs_frame).unwrap().unwrap() {
+            RpcRequest::Catalog(cat) => assert_eq!(cat.proc, CatalogProc::StoredProcedures),
+            other => panic!("expected Catalog(StoredProcedures), got {other:?}"),
+        }
+    }
 }

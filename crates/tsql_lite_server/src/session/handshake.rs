@@ -99,10 +99,28 @@ fn build_catalog_sql(proc: CatalogProc, params: &[crate::tds::rpc::RpcParam]) ->
         CatalogProc::Tables => {
             let table_name = catalog_like_pattern(params, 0, &["@table_name"]);
             let table_owner = catalog_like_pattern(params, 1, &["@table_owner"]);
-            format!(
-                "SELECT DB_NAME() AS TABLE_QUALIFIER, s.name AS TABLE_OWNER, t.name AS TABLE_NAME, 'TABLE' AS TABLE_TYPE, NULL AS REMARKS FROM sys.tables t JOIN sys.schemas s ON t.schema_id = s.schema_id WHERE t.name LIKE N'{}' AND s.name LIKE N'{}' ORDER BY s.name, t.name",
-                table_name, table_owner
-            )
+            let table_type = catalog_like_pattern(params, 3, &["@table_type"]).to_ascii_uppercase();
+            let want_all = table_type == "%";
+            let want_tables = want_all || table_type.contains("TABLE");
+            let want_views = want_all || table_type.contains("VIEW");
+            let mut branches = Vec::new();
+            if want_tables {
+                branches.push(format!(
+                    "SELECT DB_NAME() AS TABLE_QUALIFIER, s.name AS TABLE_OWNER, t.name AS TABLE_NAME, 'TABLE' AS TABLE_TYPE, NULL AS REMARKS FROM sys.tables t JOIN sys.schemas s ON t.schema_id = s.schema_id WHERE t.name LIKE N'{}' AND s.name LIKE N'{}'",
+                    table_name, table_owner
+                ));
+            }
+            if want_views {
+                branches.push(format!(
+                    "SELECT DB_NAME() AS TABLE_QUALIFIER, s.name AS TABLE_OWNER, v.name AS TABLE_NAME, 'VIEW' AS TABLE_TYPE, NULL AS REMARKS FROM sys.views v JOIN sys.schemas s ON v.schema_id = s.schema_id WHERE v.name LIKE N'{}' AND s.name LIKE N'{}'",
+                    table_name, table_owner
+                ));
+            }
+            if branches.is_empty() {
+                "SELECT DB_NAME() AS TABLE_QUALIFIER, CAST('' AS NVARCHAR(128)) AS TABLE_OWNER, CAST('' AS NVARCHAR(128)) AS TABLE_NAME, CAST('' AS VARCHAR(32)) AS TABLE_TYPE, NULL AS REMARKS WHERE 1 = 0".to_string()
+            } else {
+                format!("{} ORDER BY TABLE_OWNER, TABLE_NAME", branches.join(" UNION ALL "))
+            }
         }
         CatalogProc::Columns => {
             let table_name = catalog_like_pattern(params, 0, &["@table_name"]);
@@ -137,21 +155,40 @@ fn build_catalog_sql(proc: CatalogProc, params: &[crate::tds::rpc::RpcParam]) ->
                 sp_name, sp_owner
             )
         }
+        CatalogProc::DataTypeInfo => {
+            "SELECT name AS TYPE_NAME, CAST(system_type_id AS SMALLINT) AS DATA_TYPE, CAST(CASE WHEN max_length = -1 THEN 1073741823 WHEN precision > 0 THEN precision ELSE max_length END AS INT) AS PRECISION, CAST(NULL AS VARCHAR(16)) AS LITERAL_PREFIX, CAST(NULL AS VARCHAR(16)) AS LITERAL_SUFFIX, CAST(NULL AS VARCHAR(64)) AS CREATE_PARAMS, CAST(1 AS SMALLINT) AS NULLABLE, CAST(0 AS SMALLINT) AS CASE_SENSITIVE, CAST(3 AS SMALLINT) AS SEARCHABLE, CAST(NULL AS SMALLINT) AS UNSIGNED_ATTRIBUTE, CAST(0 AS SMALLINT) AS MONEY, CAST(0 AS SMALLINT) AS AUTO_INCREMENT, name AS LOCAL_TYPE_NAME, CAST(0 AS SMALLINT) AS MINIMUM_SCALE, CAST(scale AS SMALLINT) AS MAXIMUM_SCALE, CAST(system_type_id AS SMALLINT) AS SQL_DATA_TYPE, CAST(NULL AS SMALLINT) AS SQL_DATETIME_SUB, CAST(10 AS INT) AS NUM_PREC_RADIX, CAST(NULL AS SMALLINT) AS INTERVAL_PRECISION, CAST(user_type_id AS SMALLINT) AS USERTYPE FROM sys.types WHERE is_user_defined = 0 ORDER BY system_type_id, user_type_id".to_string()
+        }
         CatalogProc::DescribeCursor => String::new(),
     }
 }
 
 impl TdsSession {
-    pub async fn handle(mut self, mut stream: TcpStream) -> Result<(), String> {
+    async fn resolve_tls_acceptor(&self) -> Result<Arc<tokio_rustls::TlsAcceptor>, String> {
+        if let Some(cached) = self.tls_acceptor.clone() {
+            Ok(cached)
+        } else if let (Some(cert_path), Some(key_path)) =
+            (&self.config.tls_cert_path, &self.config.tls_key_path)
+        {
+            let tls_config = tls::load_tls_config(cert_path, key_path)
+                .map_err(|e| format!("Failed to load TLS config: {}", e))?;
+            Ok(Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(
+                tls_config,
+            ))))
+        } else {
+            Err("TLS enabled but no certificate configured".to_string())
+        }
+    }
+
+    async fn read_prelogin_login_loop<S: AsyncReadWrite>(
+        &mut self,
+        stream: &mut S,
+        already_encrypted: bool,
+    ) -> Result<(Option<(packet::PacketHeader, Vec<u8>)>, bool), String> {
         let mut needs_tls_upgrade = false;
         let mut login_packet = None;
 
-        log::info!(
-            "[conn={}] Starting handshake for incoming connection",
-            self.connection_id
-        );
         loop {
-            let result: Result<_, std::io::Error> = packet::read_message(&mut stream).await;
+            let result: Result<_, std::io::Error> = packet::read_message(stream).await;
             let (header, data) = result.map_err(|e| format!("Handshake read error: {}", e))?;
             crate::session::log_packet(self.connection_id, "handshake", &header, &data);
 
@@ -169,13 +206,19 @@ impl TdsSession {
                     prelogin.encryption
                 );
 
-                let (server_encrypt, upgrade_tls) =
-                    negotiate_prelogin_encryption(self.config.tls_enabled, prelogin.encryption);
+                // In TDS 8.0 (Encrypt=Strict), TLS is already established before PRELOGIN;
+                // [MS-TDS] specifies the server ignores the client's encryption byte and
+                // must NOT initiate a second TDS-wrapped TLS handshake.
+                let (server_encrypt, upgrade_tls) = if already_encrypted {
+                    (ENCRYPT_ON, false)
+                } else {
+                    negotiate_prelogin_encryption(self.config.tls_enabled, prelogin.encryption)
+                };
                 needs_tls_upgrade = upgrade_tls;
                 self.mars_enabled = prelogin.mars == Some(0x01);
 
                 let response = build_prelogin_response_with_mars(server_encrypt, self.mars_enabled);
-                packet::write_packet(&mut stream, TABULAR_RESULT, &response)
+                packet::write_packet(stream, TABULAR_RESULT, &response)
                     .await
                     .map_err(|e| format!("Failed to write PRELOGIN response: {}", e))?;
                 stream
@@ -183,9 +226,10 @@ impl TdsSession {
                     .await
                     .map_err(|e| format!("Failed to flush: {}", e))?;
                 log::debug!(
-                    "[conn={}] Sent PRELOGIN response (encryption={})",
+                    "[conn={}] Sent PRELOGIN response (encryption={}, strict_tls={})",
                     self.connection_id,
-                    server_encrypt
+                    server_encrypt,
+                    already_encrypted
                 );
 
                 if needs_tls_upgrade {
@@ -203,12 +247,56 @@ impl TdsSession {
             }
         }
 
+        Ok((login_packet, needs_tls_upgrade))
+    }
+
+    pub async fn handle(mut self, mut stream: TcpStream) -> Result<(), String> {
+        log::info!(
+            "[conn={}] Starting handshake for incoming connection",
+            self.connection_id
+        );
+
+        // TDS 8.0 (Encrypt=Strict) starts with a raw TLS ClientHello (record type 0x16)
+        // before any TDS PRELOGIN packet.
+        let mut first = [0u8; 1];
+        match stream.peek(&mut first).await {
+            Ok(0) => return Err("Handshake read error: early eof".to_string()),
+            Err(e) => return Err(format!("Handshake read error: {}", e)),
+            Ok(_) if first[0] == 0x16 => {
+                if !self.config.tls_enabled {
+                    return Err(
+                        "Client initiated TDS 8.0 strict TLS (0x16), but server TLS is disabled"
+                            .to_string(),
+                    );
+                }
+                log::info!(
+                    "[conn={}] Detected TDS 8.0 strict TLS ClientHello (0x16), upgrading directly",
+                    self.connection_id
+                );
+                let acceptor = self.resolve_tls_acceptor().await?;
+                let mut tls_stream = acceptor
+                    .accept(stream)
+                    .await
+                    .map_err(|e| format!("TDS 8.0 TLS handshake failed: {}", e))?;
+                let (login_packet, _) = self
+                    .read_prelogin_login_loop(&mut tls_stream, true)
+                    .await?;
+                return self
+                    .handle_login_stream(Box::new(tls_stream), login_packet)
+                    .await;
+            }
+            Ok(_) => {}
+        }
+
+        let (login_packet, needs_tls_upgrade) =
+            self.read_prelogin_login_loop(&mut stream, false).await?;
+
         self.handle_login(stream, login_packet, needs_tls_upgrade)
             .await
     }
 
     pub(crate) async fn handle_login(
-        mut self,
+        self,
         stream: TcpStream,
         login_packet: Option<(packet::PacketHeader, Vec<u8>)>,
         needs_tls_upgrade: bool,
@@ -219,17 +307,7 @@ impl TdsSession {
                 self.connection_id
             );
 
-            let acceptor = if let Some(cached) = self.tls_acceptor.clone() {
-                cached
-            } else if let (Some(cert_path), Some(key_path)) =
-                (&self.config.tls_cert_path, &self.config.tls_key_path)
-            {
-                let tls_config = tls::load_tls_config(cert_path, key_path)
-                    .map_err(|e| format!("Failed to load TLS config: {}", e))?;
-                Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(tls_config)))
-            } else {
-                return Err("TLS enabled but no certificate configured".to_string());
-            };
+            let acceptor = self.resolve_tls_acceptor().await?;
 
             let raw_mode = Arc::new(AtomicBool::new(false));
             let tds_io = TdsTlsIo::new(stream, raw_mode.clone());
@@ -249,6 +327,15 @@ impl TdsSession {
         } else {
             Box::new(stream)
         };
+
+        self.handle_login_stream(stream, login_packet).await
+    }
+
+    async fn handle_login_stream(
+        mut self,
+        stream: Box<dyn AsyncReadWrite>,
+        login_packet: Option<(packet::PacketHeader, Vec<u8>)>,
+    ) -> Result<(), String> {
 
         let (mut reader, mut writer) = tokio::io::split(stream);
 
@@ -315,6 +402,7 @@ impl TdsSession {
         self.packet_size = 4096;
         if !login.database.is_empty() {
             self.database = login.database.clone();
+            self.initial_database = login.database.clone();
         }
 
         let session_id = match self.session_pool.checkout(self.db.as_ref()) {
@@ -601,6 +689,7 @@ impl TdsSession {
             self.prepared_stmts.clear();
             self.tx_descriptor = 0;
             self.active_savepoints.clear();
+            self.database = self.initial_database.clone();
             if let Some(sid) = self.session_id {
                 let _ = self.db.reset_session(sid);
                 let _ = self.db.set_session_database(sid, self.database.clone());
@@ -1051,6 +1140,7 @@ impl TdsSession {
                         self.prepared_stmts.clear();
                         self.tx_descriptor = 0;
                         self.active_savepoints.clear();
+                        self.database = self.initial_database.clone();
                         if let Some(sid) = self.session_id {
                             let _ = self.db.reset_session(sid);
                             let _ = self.db.set_session_database(sid, self.database.clone());
@@ -1466,5 +1556,28 @@ mod tests {
         assert!(procs_sql.contains("FROM sys.procedures p JOIN sys.schemas s ON p.schema_id = s.schema_id"));
         assert!(procs_sql.contains("p.name LIKE N'%'"));
         assert!(procs_sql.contains("s.name LIKE N'%'"));
+
+        // sp_tables includes both tables and views by default, and filters by @table_type.
+        assert!(tables_sql.contains("FROM sys.tables"));
+        assert!(tables_sql.contains("UNION ALL"));
+        assert!(tables_sql.contains("FROM sys.views"));
+
+        let views_only_sql = build_catalog_sql(
+            CatalogProc::Tables,
+            &[p("", "NULL"), p("", "N'%'"), p("", "NULL"), p("", "N'VIEW'")],
+        );
+        assert!(!views_only_sql.contains("FROM sys.tables"));
+        assert!(views_only_sql.contains("FROM sys.views"));
+
+        let tables_only_sql = build_catalog_sql(
+            CatalogProc::Tables,
+            &[p("", "NULL"), p("", "N'%'"), p("", "NULL"), p("", "N'TABLE'")],
+        );
+        assert!(tables_only_sql.contains("FROM sys.tables"));
+        assert!(!tables_only_sql.contains("FROM sys.views"));
+
+        let types_sql = build_catalog_sql(CatalogProc::DataTypeInfo, &[]);
+        assert!(types_sql.contains("FROM sys.types"));
+        assert!(types_sql.contains("TYPE_NAME"));
     }
 }

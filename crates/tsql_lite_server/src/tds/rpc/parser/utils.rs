@@ -45,6 +45,9 @@ impl RpcProc {
             "sp_sproc_columns" => Some(RpcProc::SpSprocColumns),
             "sp_pkeys" => Some(RpcProc::SpPkeys),
             "sp_stored_procedures" => Some(RpcProc::SpStoredProcedures),
+            "sp_datatype_info" | "sp_datatype_info_90" | "sp_datatype_info_100" => {
+                Some(RpcProc::SpDataTypeInfo)
+            }
             "sp_describe_cursor" => Some(RpcProc::SpDescribeCursor),
             "sp_describe_first_result_set" => Some(RpcProc::SpDescribeFirstResultSet),
             "sp_describe_undeclared_parameters" => Some(RpcProc::SpDescribeUndeclaredParameters),

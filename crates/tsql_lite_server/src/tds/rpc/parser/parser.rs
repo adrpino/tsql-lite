@@ -82,6 +82,7 @@ impl<'a> RpcFrameParser<'a> {
             RpcProc::SpSprocColumns => self.parse_catalog_rpc(CatalogProc::SprocColumns),
             RpcProc::SpPkeys => self.parse_catalog_rpc(CatalogProc::PrimaryKeys),
             RpcProc::SpStoredProcedures => self.parse_catalog_rpc(CatalogProc::StoredProcedures),
+            RpcProc::SpDataTypeInfo => self.parse_catalog_rpc(CatalogProc::DataTypeInfo),
             RpcProc::SpDescribeCursor => self.parse_catalog_rpc(CatalogProc::DescribeCursor),
             RpcProc::SpDescribeFirstResultSet => self.parse_sp_describe_first_result_set(),
             RpcProc::SpDescribeUndeclaredParameters => self.parse_sp_describe_first_result_set(),

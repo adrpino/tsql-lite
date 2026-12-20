@@ -32,6 +32,10 @@ pub fn load_tls_config(cert_path: &str, key_path: &str) -> io::Result<ServerConf
         .with_single_cert(vec![cert], private_key)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
+    // Advertise TDS 8.0 ALPN for strict TLS-first clients (ODBC 18 / SqlClient 5+
+    // Encrypt=Strict). TDS 7.x clients do not send ALPN, so this is a no-op for them.
+    config.alpn_protocols = vec![b"tds/8.0".to_vec()];
+
     // TDS wraps TLS records in PRELOGIN packets only during the initial
     // handshake. TLS 1.3 session tickets are sent *after* the handshake:
     // rustls would emit these before the transport switches to raw TLS,

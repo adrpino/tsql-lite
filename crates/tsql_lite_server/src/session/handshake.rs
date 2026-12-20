@@ -52,11 +52,10 @@ fn negotiate_prelogin_encryption(tls_enabled: bool, client_encryption: u8) -> (u
 /// SQL Server Native Client 10.0 (TDS 7.3) and legacy `SQLSRV32.dll` (TDS 7.1)
 /// do not reject a hardcoded TDS 7.4 response.
 fn negotiate_loginack_tds_version(client_tds_version: u32) -> u32 {
+    const TDS_70: u32 = 0x7000_0000;
     const TDS_71: u32 = 0x7100_0001;
     const TDS_74: u32 = 0x7400_0004;
-    if (TDS_71..=TDS_74).contains(&client_tds_version) {
-        client_tds_version
-    } else if client_tds_version == 0x7000_0000 {
+    if client_tds_version == TDS_70 || (TDS_71..=TDS_74).contains(&client_tds_version) {
         client_tds_version
     } else {
         TDS_74

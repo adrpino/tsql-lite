@@ -164,37 +164,37 @@ pub fn write_envchange_packet_size(b: &mut PacketBuilder, new_size: u16, old_siz
     let new_val = format!("{}", new_size);
     let old_val = format!("{}", old_size);
 
-    // Length = 1 (type) + 1 (new_len) + new_val.utf16_bytes + 1 (old_len) + old_val.utf16_bytes
-    let new_utf16_bytes = new_val.len() * 2;
-    let old_utf16_bytes = old_val.len() * 2;
-    let total_len = 1 + 1 + new_utf16_bytes + 1 + old_utf16_bytes;
+    let new_chars = new_val.encode_utf16().count();
+    let old_chars = old_val.encode_utf16().count();
+    // Length = 1 (type) + 1 (new_len) + new_utf16_bytes + 1 (old_len) + old_utf16_bytes
+    let total_len = 1 + 1 + (new_chars * 2) + 1 + (old_chars * 2);
     b.put_u16_le(total_len as u16);
 
     b.put_u8(ENVCHANGE_PACKET_SIZE);
 
-    // New value: B_VARCHAR (char count)
-    b.put_u8(new_val.len() as u8);
+    // New value: B_VARCHAR (UTF-16 code unit count)
+    b.put_u8(new_chars as u8);
     b.put_utf16le(&new_val);
 
     // Old value
-    b.put_u8(old_val.len() as u8);
+    b.put_u8(old_chars as u8);
     b.put_utf16le(&old_val);
 }
 
 pub fn write_envchange_database(b: &mut PacketBuilder, new_db: &str, old_db: &str) {
     b.put_u8(ENVCHANGE_TOKEN);
 
-    let new_utf16_bytes = new_db.len() * 2;
-    let old_utf16_bytes = old_db.len() * 2;
-    let total_len = 1 + 1 + new_utf16_bytes + 1 + old_utf16_bytes;
+    let new_chars = new_db.encode_utf16().count();
+    let old_chars = old_db.encode_utf16().count();
+    let total_len = 1 + 1 + (new_chars * 2) + 1 + (old_chars * 2);
     b.put_u16_le(total_len as u16);
 
     b.put_u8(ENVCHANGE_DATABASE);
 
-    b.put_u8(new_db.len() as u8);
+    b.put_u8(new_chars as u8);
     b.put_utf16le(new_db);
 
-    b.put_u8(old_db.len() as u8);
+    b.put_u8(old_chars as u8);
     b.put_utf16le(old_db);
 }
 
@@ -220,17 +220,17 @@ pub fn write_envchange_collation(b: &mut PacketBuilder) {
 pub fn write_envchange_language(b: &mut PacketBuilder, new_lang: &str, old_lang: &str) {
     b.put_u8(ENVCHANGE_TOKEN);
 
-    let new_utf16_bytes = new_lang.len() * 2;
-    let old_utf16_bytes = old_lang.len() * 2;
-    let total_len = 1 + 1 + new_utf16_bytes + 1 + old_utf16_bytes;
+    let new_chars = new_lang.encode_utf16().count();
+    let old_chars = old_lang.encode_utf16().count();
+    let total_len = 1 + 1 + (new_chars * 2) + 1 + (old_chars * 2);
     b.put_u16_le(total_len as u16);
 
     b.put_u8(ENVCHANGE_LANGUAGE_TYPE);
 
-    b.put_u8(new_lang.len() as u8);
+    b.put_u8(new_chars as u8);
     b.put_utf16le(new_lang);
 
-    b.put_u8(old_lang.len() as u8);
+    b.put_u8(old_chars as u8);
     b.put_utf16le(old_lang);
 }
 
@@ -386,6 +386,31 @@ mod tests {
         let mut b0 = PacketBuilder::new();
         write_row(&mut b0, &row, &types, 0);
         assert_eq!(b0.as_bytes(), &[ROW_TOKEN, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn write_envchange_database_and_language_use_utf16_char_count() {
+        // "café_db" is 8 UTF-8 bytes but 7 UTF-16 code units (14 bytes).
+        let new_db = "café_db";
+        let old_db = "master";
+        let mut b = PacketBuilder::new();
+        write_envchange_database(&mut b, new_db, old_db);
+        let bytes = b.as_bytes();
+        assert_eq!(bytes[0], ENVCHANGE_TOKEN);
+        let expected_len = 1 + 1 + 7 * 2 + 1 + 6 * 2;
+        assert_eq!(u16::from_le_bytes([bytes[1], bytes[2]]) as usize, expected_len);
+        assert_eq!(bytes[3], ENVCHANGE_DATABASE);
+        assert_eq!(bytes[4], 7, "new DB length must be UTF-16 code unit count");
+        assert_eq!(bytes[5 + 14], 6, "old DB length must be UTF-16 code unit count");
+        assert_eq!(bytes.len(), 3 + expected_len);
+
+        let mut bl = PacketBuilder::new();
+        write_envchange_language(&mut bl, "español", "");
+        let lb = bl.as_bytes();
+        let expected_lang_len = 1 + 1 + 7 * 2 + 1;
+        assert_eq!(u16::from_le_bytes([lb[1], lb[2]]) as usize, expected_lang_len);
+        assert_eq!(lb[4], 7);
+        assert_eq!(lb.len(), 3 + expected_lang_len);
     }
 
     #[test]

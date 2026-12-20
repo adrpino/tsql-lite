@@ -1,0 +1,89 @@
+name: Windows ODBC
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/tsql_lite_server/**'
+      - 'tests/driver_compat/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/windows-odbc.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/tsql_lite_server/**'
+      - 'tests/driver_compat/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/windows-odbc.yml'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-odbc:
+    name: Windows ODBC 17/18 (TLS, MARS, Catalog RPCs)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build tsql-lite-server
+        run: cargo build -p tsql-lite-server --bin tsql-lite-server
+
+      - name: Run Windows ODBC suite (TLS and no-TLS)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = Join-Path $PWD "target\debug\tsql-lite-server.exe"
+          $suite = Join-Path $PWD "tests\driver_compat\windows_odbc_suite.ps1"
+          $pass = "CiTestPass!2026"
+          $tmp = Join-Path $env:RUNNER_TEMP "tsql-lite-odbc"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+          function Invoke-Mode {
+            param([string]$Mode, [int]$Port, [string[]]$ExtraArgs)
+            $log = Join-Path $tmp "$Mode.log"
+            $err = Join-Path $tmp "$Mode.err.log"
+            $args = @("--memory") + $ExtraArgs + @("--host", "127.0.0.1", "--port", "$Port", "-u", "sa", "-P", $pass, "-d", "master")
+            $proc = Start-Process -FilePath $bin -ArgumentList $args -WorkingDirectory $tmp -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError $err
+            try {
+              $ready = $false
+              for ($i = 0; $i -lt 50; $i++) {
+                try {
+                  $tcp = New-Object System.Net.Sockets.TcpClient
+                  $tcp.Connect("127.0.0.1", $Port)
+                  $tcp.Close()
+                  $ready = $true
+                  break
+                } catch {
+                  Start-Sleep -Milliseconds 200
+                }
+              }
+              if (-not $ready) { throw "tsql-lite-server ($Mode) did not listen on port $Port" }
+
+              & $suite -HostAddr "127.0.0.1" -Port $Port -User "sa" -Password $pass -ServerMode $Mode
+              if ($LASTEXITCODE -ne 0) {
+                if (Test-Path $err) { Get-Content $err -Tail 60 }
+                throw "windows_odbc_suite.ps1 failed for mode=$Mode (exit=$LASTEXITCODE)"
+              }
+
+              $sqlcmd = Get-Command sqlcmd -ErrorAction SilentlyContinue
+              if ($sqlcmd) {
+                $sqlArgs = @("-S", "127.0.0.1,$Port", "-U", "sa", "-P", $pass, "-C", "-l", "5", "-b", "-Q", "SELECT 42 AS sqlcmd_ok")
+                if ($Mode -eq "tls") { $sqlArgs += "-N" }
+                & $sqlcmd.Source @sqlArgs
+                if ($LASTEXITCODE -ne 0) { throw "sqlcmd failed for mode=$Mode" }
+              }
+            } finally {
+              if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+              Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $tmp "tls_cert.pem"), (Join-Path $tmp "tls_key.pem")
+            }
+          }
+
+          Invoke-Mode -Mode "tls" -Port 14340 -ExtraArgs @("--tls-gen")
+          Invoke-Mode -Mode "no-tls" -Port 14341 -ExtraArgs @("--no-tls")

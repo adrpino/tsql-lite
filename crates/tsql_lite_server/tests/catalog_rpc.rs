@@ -552,9 +552,34 @@ async fn test_odbc_catalog_rpcs_over_wire_and_loginack_tds_version() {
         )
         .await
         .unwrap();
+    client
+        .execute("CREATE VIEW dbo.vRpcCatItems AS SELECT Id, Title FROM dbo.RpcCatItems", &[])
+        .await
+        .unwrap();
     drop(client);
 
-    // Raw TDS 7.3 handshake to verify LOGINACK echoes client TDS version (0x730B0003).
+    // Raw TDS handshake to verify LOGINACK echoes supported client TDS 7.x versions.
+    for client_ver in [0x7209_0002u32, 0x730B_0003u32, 0x7400_0004u32] {
+        let mut vtcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        vtcp.set_nodelay(true).unwrap();
+        let prelogin = build_prelogin_response(ENCRYPT_OFF);
+        packet::write_packet(&mut vtcp, TDS7_PRELOGIN, &prelogin)
+            .await
+            .unwrap();
+        let _ = packet::read_message(&mut vtcp).await.unwrap();
+        let login = build_login7_packet(client_ver, "sa", "", "master");
+        packet::write_packet(&mut vtcp, TDS7_LOGIN, &login)
+            .await
+            .unwrap();
+        let (_, login_resp) = packet::read_message(&mut vtcp).await.unwrap();
+        assert_eq!(
+            find_loginack_tds_version(&login_resp),
+            Some(client_ver),
+            "LOGINACK should echo client TDS version 0x{client_ver:08X}"
+        );
+    }
+
+    // Raw TDS 7.3 session for catalog RPC wire checks.
     let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     tcp.set_nodelay(true).unwrap();
 
@@ -575,28 +600,53 @@ async fn test_odbc_catalog_rpcs_over_wire_and_loginack_tds_version() {
         "LOGINACK should negotiate down to client TDS 7.3 version"
     );
 
-    // Exercise the exact catalog RPCs ODBC Driver 17/18 send on GetSchema().
+    // Exercise the exact catalog RPCs ODBC Driver 17/18 send on GetSchema(),
+    // plus named out-of-order parameters, sp_sproc_columns, and quote escaping.
     for (proc_name, params, expected_marker) in [
         (
             "[sys].sp_tables",
             vec![("", None), ("", Some("%"))],
-            "RpcCatItems",
+            Some("RpcCatItems"),
+        ),
+        (
+            "[sys].sp_tables",
+            vec![
+                ("@table_owner", Some("dbo")),
+                ("@table_name", Some("RpcCatItems")),
+            ],
+            Some("RpcCatItems"),
+        ),
+        (
+            "[sys].sp_tables",
+            vec![("", Some("O'Brien")), ("", Some("dbo"))],
+            None,
         ),
         (
             "[sys].sp_columns_100",
             vec![("", None), ("", Some("%")), ("", None), ("", None)],
-            "Title",
+            Some("Title"),
         ),
         (
             "[sys].sp_stored_procedures",
             vec![("", None), ("", Some("%"))],
-            "usp_RpcCatHello",
+            Some("usp_RpcCatHello"),
+        ),
+        (
+            "[sys].sp_sproc_columns",
+            vec![("", Some("usp_RpcCatHello")), ("", Some("dbo"))],
+            Some("@Name"),
         ),
         (
             "[sys].sp_pkeys",
             vec![("", Some("RpcCatItems")), ("", Some("dbo"))],
-            "Id",
+            Some("Id"),
         ),
+        (
+            "[sys].sp_tables",
+            vec![("", None), ("", Some("%")), ("", None), ("", Some("VIEW"))],
+            Some("vRpcCatItems"),
+        ),
+        ("[sys].sp_datatype_info_100", vec![], Some("int")),
     ] {
         let pkt = build_rpc_catalog_packet(proc_name, &params);
         packet::write_packet(&mut tcp, RPC, &pkt).await.unwrap();
@@ -605,20 +655,47 @@ async fn test_odbc_catalog_rpcs_over_wire_and_loginack_tds_version() {
             !resp.contains(&ERROR_TOKEN),
             "{proc_name} returned ERROR token: {resp:02X?}"
         );
-        assert!(
-            resp.contains(&COLMETADATA_TOKEN) && resp.contains(&ROW_TOKEN),
-            "{proc_name} should return COLMETADATA and at least one ROW"
-        );
-        let marker_utf16: Vec<u8> = expected_marker
-            .encode_utf16()
-            .flat_map(|u| u.to_le_bytes())
-            .collect();
-        let marker_ascii = expected_marker.as_bytes();
-        assert!(
-            resp.windows(marker_utf16.len())
-                .any(|w| w == marker_utf16.as_slice())
-                || resp.windows(marker_ascii.len()).any(|w| w == marker_ascii),
-            "{proc_name} response missing expected marker '{expected_marker}'"
-        );
+        if let Some(expected_marker) = expected_marker {
+            assert!(
+                resp.contains(&COLMETADATA_TOKEN) && resp.contains(&ROW_TOKEN),
+                "{proc_name} should return COLMETADATA and at least one ROW"
+            );
+            let marker_utf16: Vec<u8> = expected_marker
+                .encode_utf16()
+                .flat_map(|u| u.to_le_bytes())
+                .collect();
+            let marker_ascii = expected_marker.as_bytes();
+            assert!(
+                resp.windows(marker_utf16.len())
+                    .any(|w| w == marker_utf16.as_slice())
+                    || resp.windows(marker_ascii.len()).any(|w| w == marker_ascii),
+                "{proc_name} response missing expected marker '{expected_marker}'"
+            );
+        }
     }
+
+    // Verify sp_datatype_info_100 @data_type = 4 (SQL_INTEGER) filters to int / int identity only.
+    let mut filter_pkt = Vec::new();
+    filter_pkt.extend_from_slice(&4u32.to_le_bytes());
+    let name_u16: Vec<u16> = "[sys].sp_datatype_info_100".encode_utf16().collect();
+    filter_pkt.extend_from_slice(&(name_u16.len() as u16).to_le_bytes());
+    for u in name_u16 {
+        filter_pkt.extend_from_slice(&u.to_le_bytes());
+    }
+    filter_pkt.extend_from_slice(&0u16.to_le_bytes()); // OptionFlags
+    let pn: Vec<u16> = "@data_type".encode_utf16().collect();
+    filter_pkt.push(pn.len() as u8);
+    for u in pn {
+        filter_pkt.extend_from_slice(&u.to_le_bytes());
+    }
+    filter_pkt.push(0x00); // status flags
+    filter_pkt.push(0x26); // INTNTYPE
+    filter_pkt.push(0x04); // max_len = 4
+    filter_pkt.push(0x04); // actual_len = 4
+    filter_pkt.extend_from_slice(&4i32.to_le_bytes()); // SQL_INTEGER
+    packet::write_packet(&mut tcp, RPC, &filter_pkt).await.unwrap();
+    let (_, filtered_resp) = packet::read_message(&mut tcp).await.unwrap();
+    assert!(!filtered_resp.contains(&ERROR_TOKEN));
+    assert!(filtered_resp.windows(12).any(|w| w == b"int identity"));
+    assert!(!filtered_resp.windows(7).any(|w| w == b"varchar"));
 }

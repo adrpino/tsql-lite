@@ -401,3 +401,301 @@ fn test_envchange_collation_and_loginack_odbc18_wire_format() {
     let tail = &ack_bytes[ack_bytes.len() - 4..];
     assert_eq!(tail, &[16, 0, 0x10, 0x09]);
 }
+
+#[tokio::test]
+async fn test_mars_over_tls_roundtrip_emits_atomic_smp_record() {
+    use std::sync::Arc;
+    use tsql_lite_server::tds::packet::{PacketHeader, SQL_BATCH, TDS7_LOGIN};
+    use tsql_lite_server::tds::prelogin::{build_prelogin_response_with_mars, ENCRYPT_ON};
+    use tsql_lite_server::tds::smp::{
+        read_smp_frame, write_smp_frame, SmpHeader, SMP_ACK, SMP_DATA, SMP_HEADER_SIZE, SMP_SYN,
+    };
+
+    #[derive(Debug)]
+    struct AcceptAnyCert;
+    impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    let (cert, key) = temp_cert_paths("mars_tls");
+    let config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        auth: None,
+        database: "master".to_string(),
+        packet_size: 4096,
+        tls_enabled: true,
+        tls_cert_path: Some(cert.to_string_lossy().to_string()),
+        tls_key_path: Some(key.to_string_lossy().to_string()),
+        pool_min_size: 1,
+        pool_max_size: 50,
+        pool_idle_timeout_secs: 300,
+        data_dir: None,
+    };
+    let port = start_server_with_config(config).await;
+
+    let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+
+    // 1. PRELOGIN requesting ENCRYPT_ON + MARS=1.
+    let prelogin = build_prelogin_response_with_mars(ENCRYPT_ON, true);
+    packet::write_packet(&mut tcp, TDS7_PRELOGIN, &prelogin)
+        .await
+        .unwrap();
+    let (_, prelogin_resp) = packet::read_message(&mut tcp).await.unwrap();
+    let parsed = parse_prelogin(&prelogin_resp).unwrap();
+    assert_eq!(parsed.encryption, tsql_lite_server::tds::prelogin::ENCRYPT_ON);
+    assert_eq!(parsed.mars, Some(0x01));
+
+    // 2. TLS handshake wrapped in TDS 0x12 packets (same TdsTlsIo adapter the server uses).
+    let raw_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tds_io = tsql_lite_server::tds_tls_io::TdsTlsIo::new(tcp, raw_mode.clone());
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+    .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut tls = tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tds_io))
+        .await
+        .expect("MARS+TLS handshake timed out")
+        .expect("MARS+TLS handshake failed");
+    raw_mode.store(true, std::sync::atomic::Ordering::Release);
+
+    let _ = std::fs::remove_file(&cert);
+    let _ = std::fs::remove_file(&key);
+
+    // 3. LOGIN7 over TLS.
+    let mut login = vec![0u8; 94];
+    login[0..4].copy_from_slice(&94u32.to_le_bytes());
+    login[4..8].copy_from_slice(&0x7400_0004u32.to_le_bytes());
+    login[8..12].copy_from_slice(&4096u32.to_le_bytes());
+    packet::write_packet(&mut tls, TDS7_LOGIN, &login).await.unwrap();
+    let (_, login_resp) = packet::read_message(&mut tls).await.unwrap();
+    assert!(login_resp.contains(&tsql_lite_server::tds::tokens::LOGINACK_TOKEN));
+
+    // 4. SMP_SYN -> SMP_ACK.
+    let syn = SmpHeader {
+        flags: SMP_SYN,
+        sid: 1,
+        length: SMP_HEADER_SIZE as u32,
+        seqnum: 0,
+        wndw: 4,
+    };
+    write_smp_frame(&mut tls, syn, &[]).await.unwrap();
+    let (ack, _) = read_smp_frame(&mut tls).await.unwrap();
+    assert_eq!(ack.flags, SMP_ACK);
+
+    // 5. SMP_DATA wrapping SQL_BATCH `SELECT 42`.
+    let sql = "SELECT 42";
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&4u32.to_le_bytes()); // ALL_HEADERS
+    for u in sql.encode_utf16() {
+        batch.extend_from_slice(&u.to_le_bytes());
+    }
+    let tds_hdr = PacketHeader::new(SQL_BATCH, (8 + batch.len()) as u16).to_bytes();
+    let mut tds_pkt = tds_hdr.to_vec();
+    tds_pkt.extend_from_slice(&batch);
+
+    let data_hdr = SmpHeader {
+        flags: SMP_DATA,
+        sid: 1,
+        length: (SMP_HEADER_SIZE + tds_pkt.len()) as u32,
+        seqnum: 1,
+        wndw: 4,
+    };
+    write_smp_frame(&mut tls, data_hdr, &tds_pkt).await.unwrap();
+
+    // Verify we receive a complete SMP_DATA frame over TLS.
+    let (resp_hdr, resp_payload) = tokio::time::timeout(Duration::from_secs(5), read_smp_frame(&mut tls))
+        .await
+        .expect("timed out reading MARS+TLS SMP_DATA response")
+        .expect("failed reading MARS+TLS SMP_DATA response");
+    assert_eq!(resp_hdr.flags, SMP_DATA);
+    assert_eq!(resp_hdr.sid, 1);
+    assert_eq!(resp_hdr.length as usize, SMP_HEADER_SIZE + resp_payload.len());
+    assert!(resp_payload.len() > 8);
+    assert_eq!(resp_payload[0], TABULAR_RESULT);
+    assert!(resp_payload.contains(&tsql_lite_server::tds::tokens::COLMETADATA_TOKEN));
+    assert!(resp_payload.contains(&tsql_lite_server::tds::tokens::ROW_TOKEN));
+    assert!(!resp_payload.contains(&tsql_lite_server::tds::tokens::ERROR_TOKEN));
+}
+
+#[tokio::test]
+async fn test_tds80_strict_tls_before_prelogin_with_alpn() {
+    use std::sync::Arc;
+    use tsql_lite_server::tds::packet::{SQL_BATCH, TDS7_LOGIN};
+    use tsql_lite_server::tds::prelogin::{build_prelogin_response_with_mars, ENCRYPT_OFF};
+
+    #[derive(Debug)]
+    struct AcceptAnyCert;
+    impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    let (cert, key) = temp_cert_paths("tds80_strict");
+    let config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        auth: None,
+        database: "master".to_string(),
+        packet_size: 4096,
+        tls_enabled: true,
+        tls_cert_path: Some(cert.to_string_lossy().to_string()),
+        tls_key_path: Some(key.to_string_lossy().to_string()),
+        pool_min_size: 1,
+        pool_max_size: 50,
+        pool_idle_timeout_secs: 300,
+        data_dir: None,
+    };
+    let port = start_server_with_config(config).await;
+
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+
+    // TDS 8.0 Encrypt=Strict: raw TLS handshake with ALPN "tds/8.0" BEFORE PRELOGIN.
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+    .with_no_client_auth();
+    tls_cfg.alpn_protocols = vec![b"tds/8.0".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut tls = tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
+        .await
+        .expect("TDS 8.0 TLS handshake timed out")
+        .expect("TDS 8.0 TLS handshake failed");
+
+    let _ = std::fs::remove_file(&cert);
+    let _ = std::fs::remove_file(&key);
+
+    assert_eq!(
+        tls.get_ref().1.alpn_protocol(),
+        Some(b"tds/8.0".as_slice()),
+        "server must negotiate ALPN tds/8.0 for TDS 8.0 strict clients"
+    );
+
+    // PRELOGIN now runs INSIDE TLS; server must NOT attempt a second TLS handshake.
+    let prelogin = build_prelogin_response_with_mars(ENCRYPT_OFF, false);
+    packet::write_packet(&mut tls, TDS7_PRELOGIN, &prelogin)
+        .await
+        .unwrap();
+    let (_, prelogin_resp) = packet::read_message(&mut tls).await.unwrap();
+    let parsed = parse_prelogin(&prelogin_resp).unwrap();
+    assert_eq!(parsed.encryption, tsql_lite_server::tds::prelogin::ENCRYPT_ON);
+
+    // LOGIN7 inside the same TLS stream.
+    let mut login = vec![0u8; 94];
+    login[0..4].copy_from_slice(&94u32.to_le_bytes());
+    login[4..8].copy_from_slice(&0x7400_0004u32.to_le_bytes());
+    login[8..12].copy_from_slice(&4096u32.to_le_bytes());
+    packet::write_packet(&mut tls, TDS7_LOGIN, &login)
+        .await
+        .unwrap();
+    let (_, login_resp) = packet::read_message(&mut tls).await.unwrap();
+    assert!(login_resp.contains(&tsql_lite_server::tds::tokens::LOGINACK_TOKEN));
+
+    // SQL_BATCH inside the same TLS stream.
+    let sql = "SELECT 42";
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&4u32.to_le_bytes());
+    for u in sql.encode_utf16() {
+        batch.extend_from_slice(&u.to_le_bytes());
+    }
+    packet::write_packet(&mut tls, SQL_BATCH, &batch)
+        .await
+        .unwrap();
+    let (_, resp) = packet::read_message(&mut tls).await.unwrap();
+    assert!(resp.contains(&tsql_lite_server::tds::tokens::COLMETADATA_TOKEN));
+    assert!(resp.contains(&tsql_lite_server::tds::tokens::ROW_TOKEN));
+    assert!(!resp.contains(&tsql_lite_server::tds::tokens::ERROR_TOKEN));
+}
+
+#[tokio::test]
+async fn test_tds80_strict_tls_rejected_cleanly_when_server_tls_disabled() {
+    let port = start_server().await;
+    let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+
+    // Send a minimal TLS ClientHello lead byte (0x16).
+    tcp.write_all(&[0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00])
+        .await
+        .unwrap();
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::io::AsyncReadExt::read(&mut tcp, &mut buf),
+    )
+    .await
+    .expect("server must close cleanly instead of hanging on 0x16 when TLS is disabled")
+    .unwrap_or(0);
+    assert_eq!(n, 0, "no-TLS server should drop TDS 8.0 strict ClientHello cleanly");
+}

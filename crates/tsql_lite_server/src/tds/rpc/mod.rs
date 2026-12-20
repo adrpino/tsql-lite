@@ -244,5 +244,11 @@ mod tests {
             RpcRequest::Catalog(cat) => assert_eq!(cat.proc, CatalogProc::StoredProcedures),
             other => panic!("expected Catalog(StoredProcedures), got {other:?}"),
         }
+
+        let types_frame = build_catalog_rpc_frame("[sys].sp_datatype_info_100", &[]);
+        match parse_rpc(&types_frame).unwrap().unwrap() {
+            RpcRequest::Catalog(cat) => assert_eq!(cat.proc, CatalogProc::DataTypeInfo),
+            other => panic!("expected Catalog(DataTypeInfo), got {other:?}"),
+        }
     }
 }

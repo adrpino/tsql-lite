@@ -83,6 +83,21 @@ pub trait Storage: std::fmt::Debug + Send + Sync {
         Ok(false)
     }
 
+    /// Checks whether `candidate`'s key already exists under a unique constraint on
+    /// `(table_id, cols)` using a storage-maintained hash cache when available.
+    /// When `ignore_nulls` is `true` (composite PRIMARY KEY semantics), keys containing
+    /// any NULL are neither indexed nor considered duplicates.
+    /// Returns `None` if caching is unavailable or skipped (e.g. small table).
+    fn check_unique_key_cached(
+        &mut self,
+        _table_id: u32,
+        _cols: &[usize],
+        _ignore_nulls: bool,
+        _candidate: &StoredRow,
+    ) -> Option<bool> {
+        None
+    }
+
     fn as_index_storage(&self) -> Option<&dyn IndexStorage> {
         None
     }
@@ -114,11 +129,82 @@ pub trait CheckpointableStorage: Storage {
 /// - After `clone()` / `fork_isolated()`, mutations record only touched table IDs in
 ///   `delta` in O(1), avoiding cloning the full `base` HashMap on every fork or transaction.
 type SharedTableRows = Arc<Vec<Arc<StoredRow>>>;
+type UniqueCacheEntry = (Vec<usize>, bool, CachedUniqueKeySet);
 
-#[derive(Debug, Default, Clone)]
+const UNIQUE_CACHE_MIN_ROWS: usize = 16;
+
+#[derive(Debug)]
+enum CachedUniqueKeySet {
+    Single(std::collections::HashSet<crate::executor::value_ops::SqlHashKey>),
+    Multi(std::collections::HashSet<Vec<crate::executor::value_ops::SqlHashKey>>),
+}
+
+impl CachedUniqueKeySet {
+    fn new(arity: usize) -> Self {
+        if arity == 1 {
+            Self::Single(std::collections::HashSet::new())
+        } else {
+            Self::Multi(std::collections::HashSet::new())
+        }
+    }
+
+    fn contains_row(&self, row: &StoredRow, cols: &[usize], ignore_nulls: bool) -> bool {
+        if ignore_nulls && cols.iter().any(|&ci| row.values[ci].is_null()) {
+            return false;
+        }
+        match self {
+            Self::Single(set) => set.contains(&crate::executor::value_ops::SqlHashKey::from_value(
+                &row.values[cols[0]],
+            )),
+            Self::Multi(set) => {
+                let tuple: Vec<_> = cols
+                    .iter()
+                    .map(|&ci| crate::executor::value_ops::SqlHashKey::from_value(&row.values[ci]))
+                    .collect();
+                set.contains(&tuple)
+            }
+        }
+    }
+
+    fn insert_row(&mut self, row: &StoredRow, cols: &[usize], ignore_nulls: bool) {
+        if ignore_nulls && cols.iter().any(|&ci| row.values[ci].is_null()) {
+            return;
+        }
+        match self {
+            Self::Single(set) => {
+                set.insert(crate::executor::value_ops::SqlHashKey::from_value(
+                    &row.values[cols[0]],
+                ));
+            }
+            Self::Multi(set) => {
+                let tuple: Vec<_> = cols
+                    .iter()
+                    .map(|&ci| crate::executor::value_ops::SqlHashKey::from_value(&row.values[ci]))
+                    .collect();
+                set.insert(tuple);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct InMemoryStorage {
     base: Arc<HashMap<u32, SharedTableRows>>,
     delta: HashMap<u32, Option<SharedTableRows>>,
+    /// Lazily populated per-table hash sets accelerating repeated single-row
+    /// `INSERT` unique/PK checks from O(N^2) to O(N). Cleared on clone, snapshot
+    /// restore, and any non-insert mutation on the table.
+    unique_cache: HashMap<u32, Vec<UniqueCacheEntry>>,
+}
+
+impl Clone for InMemoryStorage {
+    fn clone(&self) -> Self {
+        Self {
+            base: Arc::clone(&self.base),
+            delta: self.delta.clone(),
+            unique_cache: HashMap::new(),
+        }
+    }
 }
 
 impl InMemoryStorage {
@@ -209,6 +295,7 @@ impl<'de> Deserialize<'de> for InMemoryStorage {
                     .collect(),
             ),
             delta: HashMap::new(),
+            unique_cache: HashMap::new(),
         })
     }
 }
@@ -233,7 +320,13 @@ impl Storage for InMemoryStorage {
         let rows = self
             .get_table_mut_arc(table_id)
             .ok_or_else(|| DbError::Storage(format!("table {} not found in storage", table_id)))?;
-        Arc::make_mut(rows).push(Arc::new(row));
+        let arc_row = Arc::new(row);
+        Arc::make_mut(rows).push(Arc::clone(&arc_row));
+        if let Some(entries) = self.unique_cache.get_mut(&table_id) {
+            for (cols, ignore_nulls, set) in entries {
+                set.insert_row(&arc_row, cols, *ignore_nulls);
+            }
+        }
         Ok(())
     }
 
@@ -248,6 +341,7 @@ impl Storage for InMemoryStorage {
             )));
         }
         Arc::make_mut(rows)[index] = Arc::new(row);
+        self.unique_cache.remove(&table_id);
         Ok(())
     }
 
@@ -272,6 +366,7 @@ impl Storage for InMemoryStorage {
                 deleted: true,
             });
         }
+        self.unique_cache.remove(&table_id);
         Ok(())
     }
 
@@ -288,6 +383,7 @@ impl Storage for InMemoryStorage {
         } else {
             self.delta.insert(table_id, Some(Arc::new(arc_rows)));
         }
+        self.unique_cache.remove(&table_id);
         Ok(())
     }
 
@@ -305,6 +401,7 @@ impl Storage for InMemoryStorage {
         } else {
             self.delta.insert(table_id, Some(Arc::new(Vec::new())));
         }
+        self.unique_cache.remove(&table_id);
         Ok(())
     }
 
@@ -331,6 +428,7 @@ impl Storage for InMemoryStorage {
         } else {
             self.delta.remove(&table_id);
         }
+        self.unique_cache.remove(&table_id);
         Ok(())
     }
 
@@ -384,7 +482,41 @@ impl Storage for InMemoryStorage {
         for (tid, rows) in overrides {
             self.delta.insert(tid, Some(rows));
         }
+        self.unique_cache.clear();
         Ok(true)
+    }
+
+    fn check_unique_key_cached(
+        &mut self,
+        table_id: u32,
+        cols: &[usize],
+        ignore_nulls: bool,
+        candidate: &StoredRow,
+    ) -> Option<bool> {
+        if let Some(entries) = self.unique_cache.get(&table_id) {
+            if let Some((_, _, set)) = entries
+                .iter()
+                .find(|(c, ign, _)| c.as_slice() == cols && *ign == ignore_nulls)
+            {
+                return Some(set.contains_row(candidate, cols, ignore_nulls));
+            }
+        }
+        let rows = self.get_table(table_id)?;
+        if rows.len() < UNIQUE_CACHE_MIN_ROWS {
+            return None;
+        }
+        let mut set = CachedUniqueKeySet::new(cols.len());
+        for existing in rows.iter() {
+            if !existing.deleted {
+                set.insert_row(existing, cols, ignore_nulls);
+            }
+        }
+        let exists = set.contains_row(candidate, cols, ignore_nulls);
+        self.unique_cache
+            .entry(table_id)
+            .or_default()
+            .push((cols.to_vec(), ignore_nulls, set));
+        Some(exists)
     }
 
     fn as_index_storage(&self) -> Option<&dyn IndexStorage> {
@@ -616,5 +748,97 @@ mod tests {
         let snap_slice = snap.get_table_slice(1).unwrap();
         assert!(!snap_slice[1].deleted);
         assert_eq!(snap_slice[1].values.len(), 2);
+    }
+
+    #[test]
+    fn unique_cache_tracks_inserts_and_invalidates_on_mutations_and_clone() {
+        let mut storage = InMemoryStorage::default();
+        storage.ensure_table(1).unwrap();
+        let make_row = |a: Value, b: Value| StoredRow {
+            values: vec![a, b],
+            deleted: false,
+        };
+
+        // Below threshold (< 16 rows): returns None without building cache.
+        for i in 0..10 {
+            storage
+                .insert_row(1, make_row(Value::Int(i), Value::Int(i * 10)))
+                .unwrap();
+        }
+        assert_eq!(
+            storage.check_unique_key_cached(1, &[0], false, &make_row(Value::Int(0), Value::Int(0))),
+            None
+        );
+
+        // Push past threshold (>= 16 rows): builds cache and detects duplicates.
+        for i in 10..20 {
+            storage
+                .insert_row(1, make_row(Value::Int(i), Value::Int(i * 10)))
+                .unwrap();
+        }
+        assert_eq!(
+            storage.check_unique_key_cached(1, &[0], false, &make_row(Value::Int(5), Value::Int(0))),
+            Some(true)
+        );
+        assert_eq!(
+            storage.check_unique_key_cached(1, &[0], false, &make_row(Value::Int(99), Value::Int(0))),
+            Some(false)
+        );
+
+        // insert_row updates warm cache directly.
+        storage
+            .insert_row(1, make_row(Value::Int(99), Value::Int(990)))
+            .unwrap();
+        assert_eq!(
+            storage.check_unique_key_cached(1, &[0], false, &make_row(Value::Int(99), Value::Int(0))),
+            Some(true)
+        );
+
+        // delete_row invalidates cache so freed key is no longer reported as present.
+        storage.delete_row(1, 5).unwrap();
+        assert_eq!(
+            storage.check_unique_key_cached(1, &[0], false, &make_row(Value::Int(5), Value::Int(0))),
+            Some(false)
+        );
+
+        // update_row invalidates cache.
+        storage
+            .update_row(1, 0, make_row(Value::Int(500), Value::Int(0)))
+            .unwrap();
+        assert_eq!(
+            storage.check_unique_key_cached(1, &[0], false, &make_row(Value::Int(0), Value::Int(0))),
+            Some(false)
+        );
+        assert_eq!(
+            storage.check_unique_key_cached(1, &[0], false, &make_row(Value::Int(500), Value::Int(0))),
+            Some(true)
+        );
+
+        // clone starts with an empty cache (zero stale rollback leakage).
+        let mut cloned = storage.clone();
+        assert!(cloned.unique_cache.is_empty());
+        assert_eq!(
+            cloned.check_unique_key_cached(1, &[0], false, &make_row(Value::Int(500), Value::Int(0))),
+            Some(true)
+        );
+
+        // Composite NULL handling: ignore_nulls=true (PK) skips NULL tuples; false (UNIQUE) treats NULLs equal.
+        storage
+            .insert_row(1, make_row(Value::Int(700), Value::Null))
+            .unwrap();
+        assert_eq!(
+            storage.check_unique_key_cached(1, &[0, 1], true, &make_row(Value::Int(700), Value::Null)),
+            Some(false)
+        );
+        assert_eq!(
+            storage.check_unique_key_cached(1, &[0, 1], false, &make_row(Value::Int(700), Value::Null)),
+            Some(true)
+        );
+
+        // clear_table and remove_table invalidate cache.
+        storage.clear_table(1).unwrap();
+        assert!(!storage.unique_cache.contains_key(&1));
+        storage.remove_table(1).unwrap();
+        assert!(!storage.unique_cache.contains_key(&1));
     }
 }

@@ -219,7 +219,7 @@ impl<'a> MutationExecutor<'a> {
             None
         };
 
-        let mut unique_index_batch = if has_unique_index {
+        let mut unique_index_batch = if has_unique_index && use_batch_validators {
             Some(
                 crate::executor::mutation::validation::UniqueIndexBatchValidator::new(
                     table,
@@ -279,8 +279,8 @@ impl<'a> MutationExecutor<'a> {
                         &row,
                     )?;
                 }
-                if let Some(ref mut validator) = unique_index_batch {
-                    validator.validate_and_record_insert(
+                if has_unique_index {
+                    crate::executor::mutation::validation::enforce_unique_indexes_on_single_insert(
                         table,
                         self.catalog,
                         self.storage,

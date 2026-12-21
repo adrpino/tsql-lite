@@ -13,8 +13,8 @@ use super::query_source::{
     resolve_table_for_mutation,
 };
 
-use super::output::build_output_result;
-use super::shared::{rowcount_limit, visit_target_rows};
+use super::output::{build_output_result_with_context, validate_output_target_alias};
+use super::shared::{extract_output_source_context, rowcount_limit, visit_target_rows};
 use super::validation::enforce_foreign_keys_on_delete_batch;
 use super::MutationExecutor;
 
@@ -173,6 +173,9 @@ impl<'a> MutationExecutor<'a> {
         };
 
         let table_id = table.id;
+        if let Some(ref output) = stmt.output {
+            validate_output_target_alias(output, &target_alias)?;
+        }
 
         // Check for INSTEAD OF DELETE trigger
         let instead_of_triggers = if ctx.frame.skip_instead_of {
@@ -186,6 +189,8 @@ impl<'a> MutationExecutor<'a> {
 
         if !instead_of_triggers.is_empty() {
             let mut deleted_rows = Vec::new();
+            let mut output_source_rows = Vec::new();
+            let collect_output_source = stmt.output.is_some();
             let rowcount_limit = rowcount_limit(ctx);
             let mut deleted_indices = HashSet::new();
             let deleted_count = visit_target_rows(
@@ -194,8 +199,15 @@ impl<'a> MutationExecutor<'a> {
                 &target_alias,
                 rowcount_limit,
                 &mut deleted_indices,
-                |stored_row, _idx, _joined_row| {
+                |stored_row, _idx, joined_row| {
                     deleted_rows.push(stored_row.clone());
+                    if collect_output_source {
+                        output_source_rows.push(extract_output_source_context(
+                            joined_row,
+                            table_id,
+                            &target_alias,
+                        ));
+                    }
                     Ok(())
                 },
             )?;
@@ -212,11 +224,12 @@ impl<'a> MutationExecutor<'a> {
 
             if let Some(ref output) = stmt.output {
                 let output_rows: Vec<&crate::storage::StoredRow> = deleted_rows.iter().collect();
-                let result = build_output_result(
+                let result = build_output_result_with_context(
                     output,
                     &table,
                     &[],
                     &output_rows,
+                    Some(&output_source_rows),
                     ctx,
                     self.catalog,
                     self.storage,
@@ -262,6 +275,8 @@ impl<'a> MutationExecutor<'a> {
             .collect();
         let has_dirty = ctx.session.dirty_buffer.is_some();
         let mut deleted_rows_for_output = Vec::new();
+        let mut output_source_rows = Vec::new();
+        let collect_output_source = stmt.output.is_some();
         let mut deleted_rows_for_fk = Vec::new();
         let rowcount_limit = rowcount_limit(ctx);
         let mut deleted_indices = HashSet::new();
@@ -271,7 +286,7 @@ impl<'a> MutationExecutor<'a> {
             &target_alias,
             rowcount_limit,
             &mut deleted_indices,
-            |stored_row, idx, _joined_row| {
+            |stored_row, idx, joined_row| {
                 if let Some(ref rt) = ctx.session.extras.row_locks {
                     rt.acquire_write_row_lock_and_check_snapshot(
                         table_id,
@@ -301,6 +316,13 @@ impl<'a> MutationExecutor<'a> {
                 )?;
                 if collect_rows {
                     deleted_rows_for_output.push(stored_row.clone());
+                    if collect_output_source {
+                        output_source_rows.push(extract_output_source_context(
+                            joined_row,
+                            table_id,
+                            &target_alias,
+                        ));
+                    }
                 }
                 Ok(())
             },
@@ -365,11 +387,12 @@ impl<'a> MutationExecutor<'a> {
         if let Some(ref output) = stmt.output {
             let output_rows: Vec<&crate::storage::StoredRow> =
                 deleted_rows_for_output.iter().collect();
-            let result = build_output_result(
+            let result = build_output_result_with_context(
                 output,
                 &table,
                 &[],
                 &output_rows,
+                Some(&output_source_rows),
                 ctx,
                 self.catalog,
                 self.storage,

@@ -12,8 +12,8 @@ use super::query_source::{
     resolve_table_for_mutation,
 };
 
-use super::output::build_output_result;
-use super::shared::{rowcount_limit, visit_target_rows};
+use super::output::{build_output_result_with_context, validate_output_target_alias};
+use super::shared::{extract_output_source_context, rowcount_limit, visit_target_rows};
 use super::validation::{
     apply_assignments, enforce_checks_on_row, enforce_foreign_keys_on_insert,
     enforce_foreign_keys_on_update, enforce_unique_on_update, validate_row_against_table,
@@ -192,6 +192,9 @@ impl<'a> MutationExecutor<'a> {
         };
 
         let table_id = table.id;
+        if let Some(ref output) = stmt.output {
+            validate_output_target_alias(output, &target_alias)?;
+        }
 
         // Check for INSTEAD OF UPDATE trigger
         let instead_of_triggers = if ctx.frame.skip_instead_of {
@@ -206,6 +209,8 @@ impl<'a> MutationExecutor<'a> {
         if !instead_of_triggers.is_empty() {
             let mut inserted_rows = Vec::new();
             let mut deleted_rows = Vec::new();
+            let mut output_source_rows = Vec::new();
+            let collect_output_source = stmt.output.is_some();
             let rowcount_limit = rowcount_limit(ctx);
             let mut updated_indices = HashSet::new();
             let updated_count = visit_target_rows(
@@ -228,6 +233,13 @@ impl<'a> MutationExecutor<'a> {
                     )?;
                     inserted_rows.push(new_row);
                     deleted_rows.push(stored_row.clone());
+                    if collect_output_source {
+                        output_source_rows.push(extract_output_source_context(
+                            joined_row,
+                            table_id,
+                            &target_alias,
+                        ));
+                    }
                     Ok(())
                 },
             )?;
@@ -252,11 +264,12 @@ impl<'a> MutationExecutor<'a> {
             if let Some(ref output) = stmt.output {
                 let inserted: Vec<&crate::storage::StoredRow> = inserted_rows.iter().collect();
                 let deleted: Vec<&crate::storage::StoredRow> = deleted_rows.iter().collect();
-                let result = build_output_result(
+                let result = build_output_result_with_context(
                     output,
                     &table,
                     &inserted,
                     &deleted,
+                    Some(&output_source_rows),
                     ctx,
                     self.catalog,
                     self.storage,
@@ -322,6 +335,8 @@ impl<'a> MutationExecutor<'a> {
             .collect();
         let mut inserted_rows_for_output = Vec::new();
         let mut deleted_rows_for_output = Vec::new();
+        let mut output_source_rows = Vec::new();
+        let collect_output_source = stmt.output.is_some();
         let rowcount_limit = rowcount_limit(ctx);
         // Atomic pre-validation of view WITH CHECK OPTION and RLS BEFORE/AFTER UPDATE block predicates
         // before any storage mutation.
@@ -491,6 +506,13 @@ impl<'a> MutationExecutor<'a> {
                 if collect_rows {
                     inserted_rows_for_output.push(new_row);
                     deleted_rows_for_output.push(stored_row.clone());
+                    if collect_output_source {
+                        output_source_rows.push(extract_output_source_context(
+                            joined_row,
+                            table_id,
+                            &target_alias,
+                        ));
+                    }
                 }
                 Ok(())
             },
@@ -517,11 +539,12 @@ impl<'a> MutationExecutor<'a> {
             let inserted: Vec<&crate::storage::StoredRow> =
                 inserted_rows_for_output.iter().collect();
             let deleted: Vec<&crate::storage::StoredRow> = deleted_rows_for_output.iter().collect();
-            let result = build_output_result(
+            let result = build_output_result_with_context(
                 output,
                 &table,
                 &inserted,
                 &deleted,
+                Some(&output_source_rows),
                 ctx,
                 self.catalog,
                 self.storage,

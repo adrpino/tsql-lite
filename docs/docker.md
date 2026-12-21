@@ -1,15 +1,15 @@
 # Docker and Testcontainers
 
-The official tsql-lite image uses the native Rust TDS server on TCP port
+The tsql-lite image packages the pure-Rust TDS 7.x/8.0 server in a minimal
+distroless container (`gcr.io/distroless/cc-debian12:nonroot`) on TCP port
 `1433`. It is intended for local development and isolated integration tests;
-it is **not** a complete Microsoft SQL Server implementation. Check the
-[compatibility matrix](compatibility-matrix.md) for supported T-SQL and TDS
-behavior.
+check the [compatibility matrix](compatibility-matrix.md) for supported T-SQL
+and TDS behavior.
 
 ## Run an isolated database
 
-After the [Docker image workflow](../.github/workflows/docker-image.yml) has
-successfully published the image, start an ephemeral instance:
+Once published by the [Docker workflow](../.github/workflows/docker.yml) on a
+`v*` release tag, start an ephemeral instance:
 
 ```sh
 docker run --rm --name tsql-lite -p 127.0.0.1:1433:1433 \
@@ -28,18 +28,15 @@ to `127.0.0.1` on your host to avoid exposing this test server on the network.
 
 **Security:** The image generates a self-signed certificate at startup and
 starts with TLS enabled, but without authentication for isolated integration
-tests. Set `Encrypt=True;TrustServerCertificate=True` in .NET test clients.
-Trusting a self-signed certificate disables server-certificate validation;
-only use this configuration for isolated tests. The server accepts any login
-while authentication is disabled; do not expose it to an untrusted network.
-You may supply server flags such as `--user sa --password ...` and
-`--tls-cert ... --tls-key ...` if your environment needs them; do not place
-production passwords in container command-line arguments.
+tests. Set `Encrypt=True;TrustServerCertificate=True` in `.NET` test clients.
+The server accepts any login while authentication is disabled; do not expose
+it to an untrusted network. You may pass `--user sa --password ...` and
+`--tls-cert ... --tls-key ...` when needed.
 
 ## Persist data
 
-The image defaults to native persistent storage in `/var/lib/tsql-lite`.
-Mount a named volume when data must survive container removal:
+The image defaults to persistent storage in `/var/lib/tsql-lite`. Mount a
+named volume when data must survive container removal:
 
 ```sh
 docker volume create tsql-lite-data
@@ -49,19 +46,17 @@ docker run --rm --name tsql-lite -p 127.0.0.1:1433:1433 \
 ```
 
 For disposable tests, pass `--memory`: no database files are created. The
-container runs as the non-root user/group `10001:10001`. If you bind-mount
-a host directory, make it writable by that UID.
+container runs as distroless `nonroot` (UID/GID `65532:65532`). If you
+bind-mount a host directory, make it writable by that UID.
 
-The image contains a Docker health check that verifies TCP port 1433 is
-accepting connections. This is a readiness signal, not proof of full SQL
-Server protocol or query compatibility.
+The image includes a `HEALTHCHECK` running `tsql-lite-server --healthcheck`
+against port `1433`.
 
 ## Testcontainers for .NET
 
 Use the generic `ContainerBuilder` rather than `MsSqlBuilder`: the latter
-targets Microsoft's SQL Server image and may assume Microsoft-specific
-environment variables and startup behavior. The following example uses
-`Testcontainers` and `Microsoft.Data.SqlClient` NuGet packages:
+targets Microsoft's SQL Server image and assumes Microsoft-specific
+environment variables and startup behavior.
 
 ```csharp
 using DotNet.Testcontainers.Builders;
@@ -89,16 +84,13 @@ if (Convert.ToInt32(value) != 1)
     throw new Exception("tsql-lite smoke query failed");
 ```
 
-The password above is illustrative: the default image does not validate it.
-For application test suites, substitute this connection string for the
-SQL Server endpoint and validate the actual SQL features your tests need.
-Port readiness alone does not guarantee a query will work.
+## Image tags and publishing
 
-## Image tags and checks
+[`.github/workflows/docker.yml`](../.github/workflows/docker.yml) runs on
+`v*` release tags and publishes a multi-arch manifest (`linux/amd64` and
+`linux/arm64`) to `ghcr.io/adrpino/tsql-lite` using native runners (no QEMU
+emulation):
 
-The workflow builds and tests the image on pull requests and publishes
-`ghcr.io/adrpino/tsql-lite:latest` and a `sha-<12-character-sha>` tag
-for successful builds on `main`. Git version tags are published with their
-same tag name. The workflow exercises a real `Microsoft.Data.SqlClient`
-`SELECT 1` against both persistent and `--memory` container modes before
-publishing. Image builds currently target Linux/amd64.
+- `ghcr.io/adrpino/tsql-lite:<semver>` (e.g. `0.3.38`)
+- `ghcr.io/adrpino/tsql-lite:sha-<short>`
+- `ghcr.io/adrpino/tsql-lite:latest`

@@ -119,7 +119,9 @@ impl RowIterator for NestedLoopJoinIterator {
             }
 
             while let Some(right_row) = self.right.next_row(ctx, catalog, storage, clock)? {
-                let mut candidate = self.current_left.as_ref().unwrap().clone();
+                let left_row = self.current_left.as_ref().unwrap();
+                let mut candidate = Vec::with_capacity(left_row.len() + right_row.len());
+                candidate.extend_from_slice(left_row);
                 candidate.extend(right_row);
 
                 let matches = if let Some(on_expr) = &self.on {

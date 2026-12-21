@@ -1,0 +1,91 @@
+name: Java JDBC
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/tsql_lite_server/**'
+      - 'crates/tsql_lite_core/src/executor/script/procedural/system_procedures/**'
+      - 'tests/driver_compat/java/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/jdbc-compat.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/tsql_lite_server/**'
+      - 'crates/tsql_lite_core/src/executor/script/procedural/system_procedures/**'
+      - 'tests/driver_compat/java/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/jdbc-compat.yml'
+
+env:
+  CARGO_TERM_COLOR: always
+  MSSQL_JDBC_VERSION: '12.8.1.jre11'
+
+jobs:
+  jdbc-compat:
+    name: Java mssql-jdbc (TLS 7.x, TDS 8.0 Strict, DatabaseMetaData)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build tsql-lite-server
+        run: cargo build -p tsql-lite-server --bin tsql-lite-server
+
+      - name: Run mssql-jdbc suite (tls, strict, plain)
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d "${RUNNER_TEMP}/tsql-lite-jdbc.XXXXXX")"
+          TLS_PID=""
+          PLAIN_PID=""
+          cleanup() {
+            [ -n "$PLAIN_PID" ] && kill "$PLAIN_PID" 2>/dev/null || true
+            [ -n "$TLS_PID" ] && kill "$TLS_PID" 2>/dev/null || true
+            rm -rf "$TMP_DIR"
+          }
+          trap cleanup EXIT
+
+          JAR="$TMP_DIR/mssql-jdbc-${MSSQL_JDBC_VERSION}.jar"
+          curl -fsSL "https://repo1.maven.org/maven2/com/microsoft/sqlserver/mssql-jdbc/${MSSQL_JDBC_VERSION}/mssql-jdbc-${MSSQL_JDBC_VERSION}.jar" -o "$JAR"
+
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$TMP_DIR/server.key" \
+            -out "$TMP_DIR/server.crt" \
+            -days 1 \
+            -subj "/CN=localhost" \
+            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
+
+          mkdir -p "$TMP_DIR/classes"
+          javac -cp "$JAR" -d "$TMP_DIR/classes" tests/driver_compat/java/JdbcCompat.java
+
+          PASS="CiJdbcPass!2026"
+          BIN="$PWD/target/debug/tsql-lite-server"
+
+          "$BIN" --memory --tls-cert "$TMP_DIR/server.crt" --tls-key "$TMP_DIR/server.key" \
+            --host 127.0.0.1 --port 14533 -u sa -P "$PASS" -d master >"$TMP_DIR/tls.log" 2>&1 &
+          TLS_PID=$!
+          for _ in $(seq 1 50); do nc -z 127.0.0.1 14533 && break; sleep 0.2; done
+
+          java -Djdbc.host=127.0.0.1 -Djdbc.port=14533 -Djdbc.user=sa -Djdbc.pass="$PASS" -Djdbc.mode=tls \
+            -cp "$TMP_DIR/classes:$JAR" JdbcCompat
+          java -Djdbc.host=127.0.0.1 -Djdbc.port=14533 -Djdbc.user=sa -Djdbc.pass="$PASS" -Djdbc.mode=strict \
+            -Djdbc.serverCert="$TMP_DIR/server.crt" \
+            -cp "$TMP_DIR/classes:$JAR" JdbcCompat
+
+          "$BIN" --memory --no-tls --host 127.0.0.1 --port 14534 -u sa -P "$PASS" -d master >"$TMP_DIR/plain.log" 2>&1 &
+          PLAIN_PID=$!
+          for _ in $(seq 1 50); do nc -z 127.0.0.1 14534 && break; sleep 0.2; done
+
+          java -Djdbc.host=127.0.0.1 -Djdbc.port=14534 -Djdbc.user=sa -Djdbc.pass="$PASS" -Djdbc.mode=plain \
+            -cp "$TMP_DIR/classes:$JAR" JdbcCompat

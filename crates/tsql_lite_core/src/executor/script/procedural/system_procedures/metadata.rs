@@ -433,6 +433,7 @@ pub(crate) fn execute_sp_helpconstraint(
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn execute_sp_tables(exec: &mut ScriptExecutor<'_>) -> Result<QueryResult, DbError> {
     let rows: Vec<Vec<Value>> = exec
         .catalog

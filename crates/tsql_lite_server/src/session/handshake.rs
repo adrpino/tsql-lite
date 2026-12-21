@@ -147,6 +147,41 @@ fn build_catalog_sql(proc: CatalogProc, params: &[crate::tds::rpc::RpcParam]) ->
                 table_name, table_owner
             )
         }
+        CatalogProc::ForeignKeys => {
+            let pk_table = catalog_like_pattern(params, 0, &["@pktable_name"]);
+            let pk_owner = catalog_like_pattern(params, 1, &["@pktable_owner"]);
+            let fk_table = catalog_like_pattern(params, 3, &["@fktable_name"]);
+            let fk_owner = catalog_like_pattern(params, 4, &["@fktable_owner"]);
+            format!(
+                "EXEC sys.sp_fkeys @pktable_name = N'{}', @pktable_owner = N'{}', @fktable_name = N'{}', @fktable_owner = N'{}'",
+                pk_table, pk_owner, fk_table, fk_owner
+            )
+        }
+        CatalogProc::Statistics => {
+            let table_name = catalog_like_pattern(params, 0, &["@table_name"]);
+            let table_owner = catalog_like_pattern(params, 1, &["@table_owner"]);
+            format!(
+                "EXEC sys.sp_statistics_100 @table_name = N'{}', @table_owner = N'{}'",
+                table_name, table_owner
+            )
+        }
+        CatalogProc::TablePrivileges => {
+            let table_name = catalog_like_pattern(params, 0, &["@table_name"]);
+            let table_owner = catalog_like_pattern(params, 1, &["@table_owner"]);
+            format!(
+                "EXEC sys.sp_table_privileges @table_name = N'{}', @table_owner = N'{}'",
+                table_name, table_owner
+            )
+        }
+        CatalogProc::ColumnPrivileges => {
+            let table_name = catalog_like_pattern(params, 0, &["@table_name"]);
+            let table_owner = catalog_like_pattern(params, 1, &["@table_owner"]);
+            let col_name = catalog_like_pattern(params, 3, &["@column_name"]);
+            format!(
+                "EXEC sys.sp_column_privileges @table_name = N'{}', @table_owner = N'{}', @column_name = N'{}'",
+                table_name, table_owner, col_name
+            )
+        }
         CatalogProc::StoredProcedures => {
             let sp_name = catalog_like_pattern(params, 0, &["@sp_name"]);
             let sp_owner = catalog_like_pattern(params, 1, &["@sp_owner"]);
@@ -161,6 +196,20 @@ fn build_catalog_sql(proc: CatalogProc, params: &[crate::tds::rpc::RpcParam]) ->
 }
 
 impl TdsSession {
+    async fn resolve_tds7_tls_acceptor(&self) -> Result<Arc<tokio_rustls::TlsAcceptor>, String> {
+        if let (Some(cert_path), Some(key_path)) =
+            (&self.config.tls_cert_path, &self.config.tls_key_path)
+        {
+            let tls_config = tls::load_tls12_config(cert_path, key_path)
+                .map_err(|e| format!("Failed to load TDS 7.x TLS 1.2 config: {}", e))?;
+            Ok(Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(
+                tls_config,
+            ))))
+        } else {
+            self.resolve_tls_acceptor().await
+        }
+    }
+
     async fn resolve_tls_acceptor(&self) -> Result<Arc<tokio_rustls::TlsAcceptor>, String> {
         if let Some(cached) = self.tls_acceptor.clone() {
             Ok(cached)
@@ -305,7 +354,7 @@ impl TdsSession {
                 self.connection_id
             );
 
-            let acceptor = self.resolve_tls_acceptor().await?;
+            let acceptor = self.resolve_tds7_tls_acceptor().await?;
 
             let raw_mode = Arc::new(AtomicBool::new(false));
             let tds_io = TdsTlsIo::new(stream, raw_mode.clone());

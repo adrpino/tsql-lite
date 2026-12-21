@@ -317,9 +317,14 @@ impl Storage for InMemoryStorage {
     }
 
     fn insert_row(&mut self, table_id: u32, row: StoredRow) -> Result<(), DbError> {
+        let has_cache = !self.unique_cache.is_empty();
         let rows = self
             .get_table_mut_arc(table_id)
             .ok_or_else(|| DbError::Storage(format!("table {} not found in storage", table_id)))?;
+        if !has_cache {
+            Arc::make_mut(rows).push(Arc::new(row));
+            return Ok(());
+        }
         let arc_row = Arc::new(row);
         Arc::make_mut(rows).push(Arc::clone(&arc_row));
         if let Some(entries) = self.unique_cache.get_mut(&table_id) {
@@ -341,7 +346,9 @@ impl Storage for InMemoryStorage {
             )));
         }
         Arc::make_mut(rows)[index] = Arc::new(row);
-        self.unique_cache.remove(&table_id);
+        if !self.unique_cache.is_empty() {
+            self.unique_cache.remove(&table_id);
+        }
         Ok(())
     }
 
@@ -366,7 +373,9 @@ impl Storage for InMemoryStorage {
                 deleted: true,
             });
         }
-        self.unique_cache.remove(&table_id);
+        if !self.unique_cache.is_empty() {
+            self.unique_cache.remove(&table_id);
+        }
         Ok(())
     }
 

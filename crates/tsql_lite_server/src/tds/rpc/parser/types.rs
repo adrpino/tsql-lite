@@ -31,8 +31,12 @@ pub enum CatalogProc {
     Columns,
     SprocColumns,
     PrimaryKeys,
+    ForeignKeys,
+    Statistics,
     StoredProcedures,
     DataTypeInfo,
+    TablePrivileges,
+    ColumnPrivileges,
     DescribeCursor,
 }
 
@@ -123,6 +127,10 @@ pub enum RpcProc {
     SpColumns,
     SpSprocColumns,
     SpPkeys,
+    SpFkeys,
+    SpStatistics,
+    SpTablePrivileges,
+    SpColumnPrivileges,
     SpStoredProcedures,
     SpDataTypeInfo,
     SpDescribeCursor,

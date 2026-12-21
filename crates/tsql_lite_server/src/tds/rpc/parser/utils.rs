@@ -42,8 +42,12 @@ impl RpcProc {
             "sp_reset_connection" => Some(RpcProc::ResetConnection),
             "sp_tables" => Some(RpcProc::SpTables),
             "sp_columns" | "sp_columns_100" => Some(RpcProc::SpColumns),
-            "sp_sproc_columns" => Some(RpcProc::SpSprocColumns),
+            "sp_sproc_columns" | "sp_sproc_columns_100" => Some(RpcProc::SpSprocColumns),
             "sp_pkeys" => Some(RpcProc::SpPkeys),
+            "sp_fkeys" => Some(RpcProc::SpFkeys),
+            "sp_statistics" | "sp_statistics_100" => Some(RpcProc::SpStatistics),
+            "sp_table_privileges" => Some(RpcProc::SpTablePrivileges),
+            "sp_column_privileges" => Some(RpcProc::SpColumnPrivileges),
             "sp_stored_procedures" => Some(RpcProc::SpStoredProcedures),
             "sp_datatype_info" | "sp_datatype_info_90" | "sp_datatype_info_100" => {
                 Some(RpcProc::SpDataTypeInfo)

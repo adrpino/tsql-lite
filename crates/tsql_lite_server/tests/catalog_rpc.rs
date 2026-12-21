@@ -741,4 +741,74 @@ async fn test_odbc_catalog_rpcs_over_wire_and_loginack_tds_version() {
     assert!(view_cols_resp
         .windows(title_u16.len())
         .any(|w| w == title_u16.as_slice()));
+
+    // Verify new ODBC/JDBC catalog RPCs (sp_fkeys, sp_statistics_100, sp_table_privileges,
+    // sp_column_privileges, sp_sproc_columns_100) over raw TDS RPC.
+    for (proc_name, params, expected_marker) in [
+        (
+            "[sys].sp_statistics_100",
+            vec![("", Some("RpcCatItems")), ("", Some("dbo"))],
+            "RpcCatItems",
+        ),
+        (
+            "[sys].sp_table_privileges",
+            vec![("", Some("RpcCatItems")), ("", Some("dbo"))],
+            "SELECT",
+        ),
+        (
+            "[sys].sp_column_privileges",
+            vec![("", Some("RpcCatItems")), ("", Some("dbo")), ("", None), ("", Some("Title"))],
+            "Title",
+        ),
+        (
+            "[sys].sp_sproc_columns_100",
+            vec![("", Some("usp_RpcCatHello")), ("", Some("dbo"))],
+            "@Name",
+        ),
+    ] {
+        let pkt = build_rpc_catalog_packet(proc_name, &params);
+        packet::write_packet(&mut tcp, RPC, &pkt).await.unwrap();
+        let (_, resp) = packet::read_message(&mut tcp).await.unwrap();
+        assert!(
+            !resp.contains(&ERROR_TOKEN),
+            "{proc_name} returned ERROR token"
+        );
+        assert!(
+            resp.contains(&COLMETADATA_TOKEN) && resp.contains(&ROW_TOKEN),
+            "{proc_name} should return COLMETADATA and ROW"
+        );
+        let marker_u16: Vec<u8> = expected_marker
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let marker_ascii = expected_marker.as_bytes();
+        assert!(
+            resp.windows(marker_u16.len()).any(|w| w == marker_u16.as_slice())
+                || resp.windows(marker_ascii.len()).any(|w| w == marker_ascii),
+            "{proc_name} missing marker '{expected_marker}'"
+        );
+    }
+
+    // Seed a child FK table and verify sp_fkeys returns the FK relationship.
+    let mut fk_seed = connect(port).await;
+    fk_seed
+        .execute(
+            "CREATE TABLE dbo.RpcCatChild (ChildId INT PRIMARY KEY, ItemId INT NOT NULL CONSTRAINT FK_RpcCatChild_Item FOREIGN KEY REFERENCES dbo.RpcCatItems(Id))",
+            &[],
+        )
+        .await
+        .unwrap();
+    drop(fk_seed);
+    let fk_pkt = build_rpc_catalog_packet(
+        "[sys].sp_fkeys",
+        &[("", Some("RpcCatItems")), ("", Some("dbo"))],
+    );
+    packet::write_packet(&mut tcp, RPC, &fk_pkt).await.unwrap();
+    let (_, fk_resp) = packet::read_message(&mut tcp).await.unwrap();
+    assert!(!fk_resp.contains(&ERROR_TOKEN));
+    let fk_u16: Vec<u8> = "FK_RpcCatChild_Item"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    assert!(fk_resp.windows(fk_u16.len()).any(|w| w == fk_u16.as_slice()));
 }

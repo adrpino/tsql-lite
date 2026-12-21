@@ -5,11 +5,13 @@ use crate::executor::context::ExecutionContext;
 use crate::executor::evaluator::eval_expr;
 use crate::executor::result::QueryResult;
 use crate::types::{DataType, Value};
+pub mod catalog_odbc;
 pub mod describe;
 pub mod metadata;
 pub mod security;
 pub mod session;
 
+use catalog_odbc::*;
 use describe::*;
 use metadata::*;
 use security::*;
@@ -20,7 +22,20 @@ const SYSTEM_PROCEDURES: &[&str] = &[
     "sp_help",
     "sp_helptext",
     "sp_columns",
+    "sp_columns_100",
     "sp_tables",
+    "sp_pkeys",
+    "sp_fkeys",
+    "sp_statistics",
+    "sp_statistics_100",
+    "sp_stored_procedures",
+    "sp_sproc_columns",
+    "sp_sproc_columns_100",
+    "sp_datatype_info",
+    "sp_datatype_info_90",
+    "sp_datatype_info_100",
+    "sp_table_privileges",
+    "sp_column_privileges",
     "sp_tablecollations_100",
     "sp_tablecollations",
     "sp_helpindex",
@@ -79,8 +94,43 @@ pub(crate) fn execute_system_procedure(
         execute_sp_helptext(exec, &args)?
     } else if name.eq_ignore_ascii_case("sp_columns") {
         execute_sp_columns(exec, &args)?
+    } else if name.eq_ignore_ascii_case("sp_columns_100") {
+        let named = eval_named_args(exec, &stmt.args, ctx)?;
+        execute_sp_columns_100(exec, &named, ctx)?
     } else if name.eq_ignore_ascii_case("sp_tables") {
-        execute_sp_tables(exec)?
+        let named = eval_named_args(exec, &stmt.args, ctx)?;
+        execute_sp_tables_odbc(exec, &named, ctx)?
+    } else if name.eq_ignore_ascii_case("sp_pkeys") {
+        let named = eval_named_args(exec, &stmt.args, ctx)?;
+        execute_sp_pkeys(exec, &named, ctx)?
+    } else if name.eq_ignore_ascii_case("sp_fkeys") {
+        let named = eval_named_args(exec, &stmt.args, ctx)?;
+        execute_sp_fkeys(exec, &named, ctx)?
+    } else if name.eq_ignore_ascii_case("sp_statistics")
+        || name.eq_ignore_ascii_case("sp_statistics_100")
+    {
+        let named = eval_named_args(exec, &stmt.args, ctx)?;
+        execute_sp_statistics_100(exec, &named, ctx)?
+    } else if name.eq_ignore_ascii_case("sp_stored_procedures") {
+        let named = eval_named_args(exec, &stmt.args, ctx)?;
+        execute_sp_stored_procedures(exec, &named, ctx)?
+    } else if name.eq_ignore_ascii_case("sp_sproc_columns")
+        || name.eq_ignore_ascii_case("sp_sproc_columns_100")
+    {
+        let named = eval_named_args(exec, &stmt.args, ctx)?;
+        execute_sp_sproc_columns_100(exec, &named, ctx)?
+    } else if name.eq_ignore_ascii_case("sp_datatype_info")
+        || name.eq_ignore_ascii_case("sp_datatype_info_90")
+        || name.eq_ignore_ascii_case("sp_datatype_info_100")
+    {
+        let named = eval_named_args(exec, &stmt.args, ctx)?;
+        execute_sp_datatype_info_100(&named)
+    } else if name.eq_ignore_ascii_case("sp_table_privileges") {
+        let named = eval_named_args(exec, &stmt.args, ctx)?;
+        execute_sp_table_privileges(exec, &named, ctx)?
+    } else if name.eq_ignore_ascii_case("sp_column_privileges") {
+        let named = eval_named_args(exec, &stmt.args, ctx)?;
+        execute_sp_column_privileges(exec, &named, ctx)?
     } else if name.eq_ignore_ascii_case("sp_tablecollations_100")
         || name.eq_ignore_ascii_case("sp_tablecollations")
     {

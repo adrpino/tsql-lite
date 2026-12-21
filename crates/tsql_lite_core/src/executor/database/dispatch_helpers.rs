@@ -380,9 +380,12 @@ pub(crate) fn update_transaction_state<C, S>(
             session_options,
         );
     } else if out.is_err() {
-        // SQL Server error 1222 (lock timeout / NOWAIT) does NOT doom an active transaction
-        // when XACT_ABORT is OFF.
-        if !out.as_ref().is_err_and(|e| e.number() == 1222) {
+        // Statement-level constraint, truncation, and lock-timeout errors do NOT doom
+        // an active transaction when XACT_ABORT is OFF (matches SQL Server).
+        if !out
+            .as_ref()
+            .is_err_and(|e| matches!(e.number(), 515 | 547 | 1222 | 2601 | 2627 | 2628))
+        {
             tx_manager.xact_state = -1;
         }
     }

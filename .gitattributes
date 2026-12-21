@@ -9,3 +9,5 @@
 *.css text eol=lf
 *.sql text eol=lf
 *.wasm binary
+tests/driver_compat/** linguist-detectable=false
+scripts/** linguist-detectable=false

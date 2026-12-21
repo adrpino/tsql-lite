@@ -121,6 +121,8 @@ pub(crate) fn lookup(schema: &str, name: &str) -> Option<Box<dyn VirtualTable>> 
         Some(Box::new(tables::SysMessages))
     } else if name.eq_ignore_ascii_case("syslanguages") {
         Some(Box::new(tables::SysSysLanguages))
+    } else if name.eq_ignore_ascii_case("assemblies") {
+        Some(Box::new(tables::SysAssemblies))
     } else if name.eq_ignore_ascii_case("assembly_modules") {
         Some(Box::new(tables::SysAssemblyModules))
     } else if name.eq_ignore_ascii_case("assembly_types") {

@@ -64,6 +64,56 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let mut playground_mode = false;
     let mut memory_mode = false;
     let mut database_arg_provided = false;
+    let mut init_sql_path: Option<PathBuf> = None;
+
+    // Apply environment-variable defaults before parsing CLI flags (CLI wins).
+    if let Ok(v) = std::env::var("TSQL_LITE_HOST") {
+        if !v.trim().is_empty() {
+            config.host = v;
+        }
+    }
+    if let Ok(v) = std::env::var("TSQL_LITE_PORT") {
+        if let Ok(p) = v.trim().parse::<u16>() {
+            config.port = p;
+        }
+    }
+    if let Ok(v) = std::env::var("TSQL_LITE_DB") {
+        if !v.trim().is_empty() {
+            config.database = v;
+            database_arg_provided = true;
+        }
+    }
+    if let Ok(v) = std::env::var("TSQL_LITE_DATA_DIR") {
+        if !v.trim().is_empty() {
+            config.data_dir = Some(PathBuf::from(v));
+        }
+    }
+    if let Ok(v) = std::env::var("TSQL_LITE_MEMORY") {
+        memory_mode = tsql_lite_server::init_sql::parse_env_bool(&v);
+    }
+    if let Ok(v) = std::env::var("TSQL_LITE_NO_TLS") {
+        if tsql_lite_server::init_sql::parse_env_bool(&v) {
+            config.tls_enabled = false;
+        }
+    }
+    if let Ok(v) = std::env::var("TSQL_LITE_INIT_SQL") {
+        if !v.trim().is_empty() {
+            init_sql_path = Some(PathBuf::from(v));
+        }
+    }
+    let env_user = std::env::var("TSQL_LITE_USER")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let env_pass = std::env::var("TSQL_LITE_PASSWORD")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("MSSQL_SA_PASSWORD").ok().filter(|v| !v.is_empty()));
+    if env_user.is_some() || env_pass.is_some() {
+        config.auth = Some(Credentials {
+            user: env_user.unwrap_or_else(|| "sa".to_string()),
+            password: env_pass.unwrap_or_default(),
+        });
+    }
 
     let mut i = 0;
     while i < args.len() {
@@ -165,6 +215,15 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             "--memory" => {
                 memory_mode = true;
             }
+            "--init-sql" => {
+                i += 1;
+                if let Some(path) = args.get(i) {
+                    init_sql_path = Some(PathBuf::from(path));
+                } else {
+                    eprintln!("Error: --init-sql requires a file or directory path.");
+                    std::process::exit(1);
+                }
+            }
             "--help" => {
                 print_help();
                 return Ok(());
@@ -241,6 +300,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             log::info!("Sample tables: dbo.Customers, dbo.Products, dbo.Orders, dbo.OrderItems, dbo.Employees, dbo.Categories");
             log::info!("Sample views: dbo.vCustomerOrders, dbo.vOrderDetails, dbo.vProductSales, dbo.vEmployeeHierarchy, dbo.vMonthlySales");
         }
+        if let Some(ref path) = init_sql_path {
+            let n = tsql_lite_server::init_sql::run_init_sql(&db, path)?;
+            log::info!("init-sql complete ({} batches from {})", n, path.display());
+        }
         TdsServer::new_with_database(db, config)
     } else {
         let db = PersistentDatabase::new_persistent(&config.resolved_data_dir())?;
@@ -253,6 +316,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             log::info!("Playground database ready");
             log::info!("Sample tables: dbo.Customers, dbo.Products, dbo.Orders, dbo.OrderItems, dbo.Employees, dbo.Categories");
             log::info!("Sample views: dbo.vCustomerOrders, dbo.vOrderDetails, dbo.vProductSales, dbo.vEmployeeHierarchy, dbo.vMonthlySales");
+        }
+        if let Some(ref path) = init_sql_path {
+            let n = tsql_lite_server::init_sql::run_init_sql(&db, path)?;
+            log::info!("init-sql complete ({} batches from {})", n, path.display());
         }
         TdsServer::new_with_database(db, config)
     };
@@ -288,8 +355,15 @@ fn print_help() {
     println!("  --tls-gen               Generate self-signed TLS certificate");
     println!("  --playground            Start with sample tables, views, and data");
     println!("  --memory                Use ephemeral in-memory storage instead of disk");
+    println!("  --init-sql <PATH>       Run a .sql file or directory of *.sql files at startup");
     println!("  --healthcheck           Probe TCP connectivity to --host/--port and exit 0/1");
     println!("  --help                  Show this help message");
+    println!();
+    println!("ENVIRONMENT VARIABLES (CLI flags take precedence):");
+    println!("  TSQL_LITE_HOST, TSQL_LITE_PORT, TSQL_LITE_USER, TSQL_LITE_PASSWORD,");
+    println!("  MSSQL_SA_PASSWORD (password alias; defaults user to 'sa'),");
+    println!("  TSQL_LITE_DB, TSQL_LITE_DATA_DIR, TSQL_LITE_MEMORY, TSQL_LITE_NO_TLS,");
+    println!("  TSQL_LITE_INIT_SQL");
     println!();
     println!("EXAMPLES:");
     println!("  tsql-lite-server                         # TLS enabled, no auth");

@@ -1,0 +1,143 @@
+name: Migration Torture Tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/tsql_lite_server/**'
+      - 'crates/tsql_lite_core/src/executor/metadata/**'
+      - 'crates/tsql_lite_core/src/executor/database/dispatch_helpers.rs'
+      - 'tests/driver_compat/flyway/**'
+      - 'tests/driver_compat/efcore_torture/**'
+      - 'tests/driver_compat/python/alembic_torture.py'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/torture-migrations.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/tsql_lite_server/**'
+      - 'crates/tsql_lite_core/src/executor/metadata/**'
+      - 'crates/tsql_lite_core/src/executor/database/dispatch_helpers.rs'
+      - 'tests/driver_compat/flyway/**'
+      - 'tests/driver_compat/efcore_torture/**'
+      - 'tests/driver_compat/python/alembic_torture.py'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/torture-migrations.yml'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build tsql-lite-server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p tsql-lite-server --bin tsql-lite-server
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tsql-lite-server-torture
+          path: target/debug/tsql-lite-server
+          retention-days: 1
+
+  alembic:
+    name: Alembic + SQLAlchemy 2.x (8-thread torture)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: tsql-lite-server-torture
+          path: bin
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install ODBC 18, SQLAlchemy, Alembic
+        run: |
+          set -euo pipefail
+          curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/microsoft-prod.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/$(lsb_release -rs)/prod $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/mssql-release.list >/dev/null
+          sudo apt-get update -qq
+          sudo ACCEPT_EULA=Y DEBIAN_FRONTEND=noninteractive apt-get install -y -qq msodbcsql18 unixodbc-dev
+          pip install --quiet pyodbc sqlalchemy alembic
+      - name: Run Alembic torture suite
+        run: |
+          set -euo pipefail
+          chmod +x bin/tsql-lite-server
+          TMP_DIR="$(mktemp -d "${RUNNER_TEMP}/tsql-lite-alembic.XXXXXX")"
+          PID=""
+          cleanup() { [ -n "$PID" ] && kill "$PID" 2>/dev/null || true; rm -rf "$TMP_DIR"; }
+          trap cleanup EXIT
+          mkdir -p "$TMP_DIR/init"
+          printf "CREATE TABLE dbo.InitSeed (Id INT PRIMARY KEY, Name NVARCHAR(50) NOT NULL);\nGO\nINSERT INTO dbo.InitSeed VALUES (1, N'ok');\n" > "$TMP_DIR/init/01_seed.sql"
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP_DIR/server.key" -out "$TMP_DIR/server.crt" -days 1 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
+          MSSQL_SA_PASSWORD="CiTorture!2026" TSQL_LITE_MEMORY=true TSQL_LITE_INIT_SQL="$TMP_DIR/init" \
+            TSQL_LITE_HOST=127.0.0.1 TSQL_LITE_PORT=14733 \
+            bin/tsql-lite-server --tls-cert "$TMP_DIR/server.crt" --tls-key "$TMP_DIR/server.key" >"$TMP_DIR/srv.log" 2>&1 &
+          PID=$!
+          for _ in $(seq 1 50); do nc -z 127.0.0.1 14733 && break; sleep 0.2; done
+          TDS_HOST=127.0.0.1 TDS_PORT=14733 TDS_USER=sa TDS_PASS="CiTorture!2026" TDS_MODE=tls TDS_CERT="$TMP_DIR/server.crt" \
+            python3 tests/driver_compat/python/alembic_torture.py
+
+  flyway:
+    name: Flyway 10 CLI (V1-V3 + repeatable + validate)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: tsql-lite-server-torture
+          path: bin
+      - name: Run Flyway 10 migrations
+        run: |
+          set -euo pipefail
+          chmod +x bin/tsql-lite-server
+          TMP_DIR="$(mktemp -d "${RUNNER_TEMP}/tsql-lite-flyway.XXXXXX")"
+          PID=""
+          cleanup() { [ -n "$PID" ] && kill "$PID" 2>/dev/null || true; rm -rf "$TMP_DIR"; }
+          trap cleanup EXIT
+          MSSQL_SA_PASSWORD="CiTorture!2026" TSQL_LITE_MEMORY=true TSQL_LITE_HOST=127.0.0.1 TSQL_LITE_PORT=14733 \
+            bin/tsql-lite-server --tls-gen >"$TMP_DIR/srv.log" 2>&1 &
+          PID=$!
+          for _ in $(seq 1 50); do nc -z 127.0.0.1 14733 && break; sleep 0.2; done
+          docker run --rm --network host \
+            -v "$PWD/tests/driver_compat/flyway/sql:/flyway/sql:ro" \
+            flyway/flyway:10 \
+            -url="jdbc:sqlserver://127.0.0.1:14733;databaseName=master;encrypt=true;trustServerCertificate=true;" \
+            -user=sa -password="CiTorture!2026" \
+            -validateOnMigrate=true \
+            migrate info validate
+
+  efcore:
+    name: EF Core 8 (complex graph, cascade, 8-task stress)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: tsql-lite-server-torture
+          path: bin
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Run EF Core 8 torture suite
+        run: |
+          set -euo pipefail
+          chmod +x bin/tsql-lite-server
+          TMP_DIR="$(mktemp -d "${RUNNER_TEMP}/tsql-lite-ef.XXXXXX")"
+          PID=""
+          cleanup() { [ -n "$PID" ] && kill "$PID" 2>/dev/null || true; rm -rf "$TMP_DIR"; }
+          trap cleanup EXIT
+          MSSQL_SA_PASSWORD="CiTorture!2026" TSQL_LITE_MEMORY=true TSQL_LITE_HOST=127.0.0.1 TSQL_LITE_PORT=14733 \
+            bin/tsql-lite-server --tls-gen >"$TMP_DIR/srv.log" 2>&1 &
+          PID=$!
+          for _ in $(seq 1 50); do nc -z 127.0.0.1 14733 && break; sleep 0.2; done
+          dotnet run --configuration Release --project tests/driver_compat/efcore_torture/EfTorture.csproj -- \
+            "Server=127.0.0.1,14733;Database=master;User Id=sa;Password=CiTorture!2026;Encrypt=True;TrustServerCertificate=True;MultipleActiveResultSets=True;"

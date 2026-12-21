@@ -19,6 +19,7 @@ pub(crate) struct SysEdgeConstraintClauses;
 pub(crate) struct SysFiletableSystemDefinedObjects;
 pub(crate) struct SysMessages;
 pub(crate) struct SysSysLanguages;
+pub(crate) struct SysAssemblies;
 pub(crate) struct SysAssemblyModules;
 pub(crate) struct SysTriggers;
 pub(crate) struct SysSqlModules;
@@ -551,6 +552,34 @@ impl VirtualTable for SysSysLanguages {
             ],
             deleted: false,
         }]
+    }
+}
+
+impl VirtualTable for SysAssemblies {
+    fn definition(&self) -> crate::catalog::TableDef {
+        virtual_table_def(
+            "assemblies",
+            vec![
+                ("name", DataType::NVarChar { max_len: 128 }, false),
+                ("principal_id", DataType::Int, true),
+                ("assembly_id", DataType::Int, false),
+                ("clr_name", DataType::NVarChar { max_len: 4000 }, true),
+                ("permission_set", DataType::TinyInt, true),
+                (
+                    "permission_set_desc",
+                    DataType::NVarChar { max_len: 60 },
+                    true,
+                ),
+                ("is_visible", DataType::Bit, false),
+                ("create_date", DataType::DateTime, false),
+                ("modify_date", DataType::DateTime, false),
+                ("is_user_defined", DataType::Bit, true),
+            ],
+        )
+    }
+
+    fn rows(&self, _catalog: &dyn Catalog, _ctx: &ExecutionContext) -> Vec<StoredRow> {
+        Vec::new()
     }
 }
 

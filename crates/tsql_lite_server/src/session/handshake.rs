@@ -462,6 +462,11 @@ impl TdsSession {
             }
         };
 
+        // Match SQL Server's default session behavior (wait on locks instead of NOWAIT).
+        let _ = self
+            .db
+            .execute_session_batch_sql(session_id, "SET LOCK_TIMEOUT -1");
+
         if !login.database.is_empty() && !login.database.eq_ignore_ascii_case(&self.config.database)
         {
             let escaped = login.database.replace('\'', "''");
@@ -740,6 +745,9 @@ impl TdsSession {
             if let Some(sid) = self.session_id {
                 let _ = self.db.reset_session(sid);
                 let _ = self.db.set_session_database(sid, self.database.clone());
+                let _ = self
+                    .db
+                    .execute_session_batch_sql(sid, "SET LOCK_TIMEOUT -1");
             }
         }
 

@@ -1,6 +1,6 @@
 # tsql-lite Compatibility Matrix
 
-High-level status scoreboard as of **`v0.3.40`**.
+High-level status scoreboard as of **`v0.3.41`**.
 
 ## Legend
 
@@ -17,6 +17,7 @@ High-level status scoreboard as of **`v0.3.40`**.
 - Java `mssql-jdbc` 12.x (`tls`, `strict`, `plain`, `DatabaseMetaData`): `./scripts/test-jdbc.sh` · CI: `.github/workflows/jdbc-compat.yml`
 - Windows ODBC Driver 17 / 18 (`TLS`, `MARS`, `GetSchema`): `./scripts/test-windows-odbc.sh` · CI: `.github/workflows/windows-odbc.yml`
 - Node (`tedious`), Go (`go-mssqldb`), Python (`pyodbc` + SQLAlchemy on Linux ODBC 18): `./scripts/test-polyglot.sh` · CI: `.github/workflows/polyglot-compat.yml`
+- Migration torture suites (Alembic + SQLAlchemy 2.x, Flyway 10 CLI, EF Core 8, `--init-sql`/env vars): `./scripts/test-torture.sh` · CI: `.github/workflows/torture-migrations.yml`
 
 ---
 

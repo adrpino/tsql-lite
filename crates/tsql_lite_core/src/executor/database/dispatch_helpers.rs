@@ -284,6 +284,12 @@ where
                 Some((s, t)) => (s, t),
                 None => ("DBO", tname.as_str()),
             };
+            if schema.eq_ignore_ascii_case("SYS")
+                || schema.eq_ignore_ascii_case("INFORMATION_SCHEMA")
+            {
+                needs_full_scan = true;
+                break;
+            }
             if let Some(table_def) = storage_guard.catalog.find_table(schema, table) {
                 let table_ver = storage_guard
                     .table_versions
@@ -339,6 +345,13 @@ where
             if missing_in_ws || table_ver > last_ts {
                 refresh_single_table(&storage_guard.storage, workspace, table_def.as_ref())?;
             }
+        }
+        if workspace.write_tables.is_empty()
+            && workspace.catalog.get_tables().len() == workspace.base_catalog.get_tables().len()
+            && workspace.catalog.get_views().len() == workspace.base_catalog.get_views().len()
+        {
+            workspace.catalog = storage_guard.catalog.clone();
+            workspace.base_catalog = storage_guard.catalog.clone();
         }
         workspace.full_refresh_ts = current_commit_ts;
         workspace.table_refreshed_ts.clear();

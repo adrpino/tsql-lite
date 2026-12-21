@@ -35,7 +35,11 @@ pub(crate) fn resolve_virtual_table(
     } else {
         None
     };
-    vt.map(|v| (v.definition(), v.rows(catalog, ctx)))
+    vt.map(|v| {
+        let mut def = v.definition();
+        def.schema_name = schema.to_string();
+        (def, v.rows(catalog, ctx))
+    })
 }
 
 pub(crate) const DB_CATALOG: &str = "tsql_lite";

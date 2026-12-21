@@ -6,6 +6,7 @@ An embedded **SQL Server-compatible T-SQL engine** and **TDS 7.4 wire server** w
 - **19 / 19** live `.NET` `Microsoft.Data.SqlClient` + Dapper + EF Core 8 differential checks passing (`./scripts/test-drivers.sh`)
 - **Automated Windows ODBC Driver 17 / 18 CI** (`.github/workflows/windows-odbc.yml` — TLS, no-TLS, MARS, typed params/tx, non-ASCII `USE`, `GetSchema`)
 - **Automated Java `mssql-jdbc` 12.x CI** (`.github/workflows/jdbc-compat.yml` — 54/54 across TLS 7.x, TDS 8.0 `encrypt=strict`, `--no-tls`, and `DatabaseMetaData`)
+- **Automated Node / Go / Python CI** (`.github/workflows/polyglot-compat.yml` — 56/56 across `tedious`, `go-mssqldb`, and `pyodbc` + SQLAlchemy on Linux ODBC 18)
 - **Zero-copy CoW database cloning & isolated snapshots** (`fork_isolated()`, `CREATE DATABASE ... AS CLONE OF` / `AS SNAPSHOT OF`)
 - **Persistent (`redb` + WAL) or pure in-memory (`--memory`) execution**
 
@@ -13,9 +14,9 @@ An embedded **SQL Server-compatible T-SQL engine** and **TDS 7.4 wire server** w
 
 ## Highlights
 
-- **T-SQL Language Surface:** `CREATE/ALTER/DROP` tables, views, stored procedures, scalar/inline/multi-statement TVFs, `AFTER` & `INSTEAD OF` DML triggers, database-level DDL triggers (`EVENTDATA()`), `MERGE` (with error `8672`), `PIVOT`/`UNPIVOT`, recursive CTEs (`MAXRECURSION`), `GROUPING SETS`/`ROLLUP`/`CUBE`, window functions (including SQL Server 2022 named `WINDOW` clauses), `FOR JSON`, `FOR XML` + `.value()`/`.exist()`/`.query()`/`.nodes()`/`.modify()`, `OPENJSON`, `OPENXML`, `GENERATE_SERIES`, temporal tables (`FOR SYSTEM_TIME`), and native scalar/table UDTs.
+- **T-SQL Language Surface:** `CREATE/ALTER/DROP` tables, views, stored procedures, scalar/inline/multi-statement TVFs, `AFTER` & `INSTEAD OF` DML triggers, database-level DDL triggers (`EVENTDATA()`), `MERGE` (with error `8672`), `PIVOT`/`UNPIVOT`, recursive CTEs (`MAXRECURSION`), `GROUPING SETS`/`ROLLUP`/`CUBE`, window functions (including SQL Server 2022 named `WINDOW` clauses), `FOR JSON`, `FOR XML` + `.value()`/`.exist()`/`.query()`/`.nodes()`/`.modify()`, `OPENJSON`, `OPENXML`, `GENERATE_SERIES`, `fn_listextendedproperty`, temporal tables (`FOR SYSTEM_TIME`), and native scalar/table UDTs.
 - **Strict SQL Server Parity:** Exact error-code parity (see [Error Parity](docs/error-parity.md)), verbatim `sys.sql_modules` / `OBJECT_DEFINITION()` / `sp_helptext`, `WITH SCHEMABINDING` creation + drop/alter guards, 128-char/116-char identifier limits, and strict XML well-formedness & implicit-conversion enforcement.
-- **Metadata / Catalog Parity:** `sys.columns`, `sys.all_columns`, `sys.view_columns`, and `INFORMATION_SCHEMA.COLUMNS` expose typed view columns (wildcards, joins/`APPLY` nullability, nested views, CTEs, `UNION`, expressions) matching SQL Server 2019 metadata.
+- **Metadata / Catalog Parity:** `sys.columns`, `sys.all_columns`, `sys.view_columns`, and `INFORMATION_SCHEMA.COLUMNS` expose typed view columns (wildcards, joins/`APPLY` nullability, nested views, CTEs, `UNION`, expressions) matching SQL Server 2019 metadata; virtual tables preserve `sys`/`INFORMATION_SCHEMA` schema qualifiers for 3-part ORM queries (SQLAlchemy), `sys.identity_columns` exposes `is_identity`, and `fn_listextendedproperty` matches SQL Server 2019.
 - **Concurrency, Isolation & Lifecycle:** Row-locking table hints (`UPDLOCK`, `ROWLOCK`, `READPAST`, `HOLDLOCK`, `NOLOCK`, `NOWAIT`, `READCOMMITTEDLOCK`, `XLOCK`, `TABLOCK`/`TABLOCKX`), `READ_COMMITTED_SNAPSHOT` (RCSI) & `SNAPSHOT` MVCC isolation with 3-way row merge & error `3960` conflict abort, deadlock detection (`1205`), `ALTER DATABASE ... SET SINGLE_USER WITH ROLLBACK IMMEDIATE` session eviction, and `sp_MSforeachtable`.
 - **Enterprise Governance:** Multi-database isolation, Row-Level Security (`CREATE SECURITY POLICY` `FILTER` & `BLOCK` predicates), Dynamic Data Masking (`MASKED WITH` + `UNMASK`), and `GRANT`/`DENY`/`REVOKE` + `EXECUTE AS`.
 - **Backup & Restore Interoperability:** Native SQL Server 2022 `.bak` (MTF + MDF + LDF) read & write via `BACKUP DATABASE` / `RESTORE DATABASE` (`RESTORE HEADERONLY`, `FILELISTONLY`, `VERIFYONLY`, `WITH REPLACE`, `MOVE`, `FORMAT`/`INIT`), plus T-SQL `.sql` script and DacFx `.bacpac` export/import.
@@ -51,7 +52,7 @@ cargo run --release -p tsql-lite-server --bin tsql-lite-server -- --tls-gen
 cargo run --release -p tsql-lite-server --bin tsql-lite-server -- --memory --tls-gen
 ```
 
-Connect with `Microsoft.Data.SqlClient`, Dapper, EF Core 8, ODBC Driver 17/18 for SQL Server, Java `mssql-jdbc`, `tiberius`, `sqlcmd`, or SSMS on `localhost:1433`.
+Connect with `Microsoft.Data.SqlClient`, Dapper, EF Core 8, ODBC Driver 17/18, Java `mssql-jdbc`, Node `tedious`, Go `go-mssqldb`, Python `pyodbc`/SQLAlchemy, `tiberius`, `sqlcmd`, or SSMS on `localhost:1433`.
 
 ### WebAssembly (`tsql-lite-wasm`)
 

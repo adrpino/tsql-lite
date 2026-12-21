@@ -45,6 +45,10 @@ pub(super) fn bind_builtin_tvf(
         return bind_fn_my_permissions(tref);
     }
 
+    if upper.starts_with("FN_LISTEXTENDEDPROPERTY(") {
+        return bind_fn_listextendedproperty(catalog, storage, clock, tref, ctx, name);
+    }
+
     if upper.starts_with("DM_OS_VOLUME_STATS(") {
         return bind_dm_os_volume_stats(catalog, storage, clock, tref, ctx, name);
     }
@@ -1279,6 +1283,232 @@ fn bind_fn_my_permissions(tref: &TableRef) -> Result<Option<BoundTable>, DbError
         alias: std::sync::Arc::from(tref.alias.as_deref().unwrap_or("fn_my_permissions")),
         virtual_rows: Some(rows),
     }))
+}
+
+fn eval_optional_ext_prop_arg(
+    raw: Option<&str>,
+    ctx: &mut ExecutionContext,
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+) -> Result<Option<String>, DbError> {
+    let Some(arg) = raw.map(str::trim) else {
+        return Ok(None);
+    };
+    if arg.is_empty()
+        || arg.eq_ignore_ascii_case("DEFAULT")
+        || arg.eq_ignore_ascii_case("NULL")
+    {
+        return Ok(None);
+    }
+    let expr = parse_expr_subquery_aware(arg)?;
+    let val = eval_expr(&expr, &[], ctx, catalog, storage, clock)?;
+    if val.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(val.to_string_value()))
+    }
+}
+
+fn bind_fn_listextendedproperty(
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+    tref: &TableRef,
+    ctx: &mut ExecutionContext,
+    name: &str,
+) -> Result<Option<BoundTable>, DbError> {
+    let prefix_len = "FN_LISTEXTENDEDPROPERTY(".len();
+    if !name.ends_with(')') || name.len() < prefix_len + 1 {
+        return Err(DbError::Parse(
+            "fn_listextendedproperty requires 7 arguments".into(),
+        ));
+    }
+    let inner = &name[prefix_len..name.len() - 1];
+    let parts = crate::parser::utils::split_csv_top_level(inner);
+
+    let prop_name = eval_optional_ext_prop_arg(parts.first().map(String::as_str), ctx, catalog, storage, clock)?;
+    let l0_type = eval_optional_ext_prop_arg(parts.get(1).map(String::as_str), ctx, catalog, storage, clock)?;
+    let l0_name = eval_optional_ext_prop_arg(parts.get(2).map(String::as_str), ctx, catalog, storage, clock)?;
+    let l1_type = eval_optional_ext_prop_arg(parts.get(3).map(String::as_str), ctx, catalog, storage, clock)?;
+    let l1_name = eval_optional_ext_prop_arg(parts.get(4).map(String::as_str), ctx, catalog, storage, clock)?;
+    let l2_type = eval_optional_ext_prop_arg(parts.get(5).map(String::as_str), ctx, catalog, storage, clock)?;
+    let l2_name = eval_optional_ext_prop_arg(parts.get(6).map(String::as_str), ctx, catalog, storage, clock)?;
+
+    let mut rows: Vec<StoredRow> = Vec::new();
+    for p in catalog.get_extended_properties() {
+        if let Some(ref want_name) = prop_name {
+            if !p.name.eq_ignore_ascii_case(want_name) {
+                continue;
+            }
+        }
+
+        let (objtype, objname): (Option<&str>, Option<String>) = match (l0_type.as_deref(), l1_type.as_deref(), l2_type.as_deref()) {
+            // Database-level properties: class = 0.
+            (None, None, None) => {
+                if p.class != 0 {
+                    continue;
+                }
+                (None, None)
+            }
+            // Schema-level properties: class = 3.
+            (Some(t0), None, None) if t0.eq_ignore_ascii_case("SCHEMA") => {
+                if p.class != 3 {
+                    continue;
+                }
+                let Some(schema) = catalog.get_schemas().iter().find(|s| s.id as i32 == p.major_id) else {
+                    continue;
+                };
+                if let Some(ref want_s) = l0_name {
+                    if !schema.name.eq_ignore_ascii_case(want_s) {
+                        continue;
+                    }
+                }
+                (Some("SCHEMA"), Some(schema.name.clone()))
+            }
+            // Object-level properties (TABLE/VIEW/PROCEDURE/FUNCTION): class = 1, minor_id = 0.
+            (Some(t0), Some(t1), None) if t0.eq_ignore_ascii_case("SCHEMA") => {
+                if p.class != 1 || p.minor_id != 0 {
+                    continue;
+                }
+                let resolved = resolve_ext_prop_object(catalog, p.major_id, t1);
+                let Some((obj_schema, obj_name, kind_label)) = resolved else {
+                    continue;
+                };
+                if let Some(ref want_s) = l0_name {
+                    if !obj_schema.eq_ignore_ascii_case(want_s) {
+                        continue;
+                    }
+                }
+                if let Some(ref want_o) = l1_name {
+                    if !obj_name.eq_ignore_ascii_case(want_o) {
+                        continue;
+                    }
+                }
+                (Some(kind_label), Some(obj_name))
+            }
+            // Column-level properties: class = 1, minor_id > 0.
+            (Some(t0), Some(t1), Some(t2))
+                if t0.eq_ignore_ascii_case("SCHEMA") && t2.eq_ignore_ascii_case("COLUMN") =>
+            {
+                if p.class != 1 || p.minor_id <= 0 {
+                    continue;
+                }
+                let Some(tbl) = catalog.get_tables().iter().find(|t| t.id as i32 == p.major_id) else {
+                    continue;
+                };
+                if !t1.eq_ignore_ascii_case("TABLE") {
+                    continue;
+                }
+                let obj_schema = crate::executor::database_catalog::display_schema_name(&tbl.schema_name);
+                if let Some(ref want_s) = l0_name {
+                    if !obj_schema.eq_ignore_ascii_case(want_s) {
+                        continue;
+                    }
+                }
+                if let Some(ref want_o) = l1_name {
+                    if !tbl.name.eq_ignore_ascii_case(want_o) {
+                        continue;
+                    }
+                }
+                let Some(col) = tbl.columns.iter().find(|c| c.id as i32 == p.minor_id) else {
+                    continue;
+                };
+                if let Some(ref want_c) = l2_name {
+                    if !col.name.eq_ignore_ascii_case(want_c) {
+                        continue;
+                    }
+                }
+                (Some("COLUMN"), Some(col.name.clone()))
+            }
+            _ => continue,
+        };
+
+        rows.push(StoredRow {
+            values: vec![
+                objtype.map(|s| Value::NVarChar(s.to_string())).unwrap_or(Value::Null),
+                objname.map(Value::NVarChar).unwrap_or(Value::Null),
+                Value::NVarChar(p.name.clone()),
+                p.value.clone().map(Value::NVarChar).unwrap_or(Value::Null),
+            ],
+            deleted: false,
+        });
+    }
+
+    let make_col = |id: u32, col_name: &str, data_type: crate::types::DataType, nullable: bool| {
+        ColumnDef {
+            id,
+            name: col_name.to_string(),
+            data_type,
+            nullable,
+            primary_key: false,
+            unique: false,
+            identity: None,
+            default: None,
+            default_constraint_name: None,
+            check: None,
+            check_constraint_name: None,
+            computed_expr: None,
+            collation: None,
+            is_clustered: false,
+            ansi_padding_on: true,
+            is_rowversion: false,
+        }
+    };
+
+    let table_def = TableDef {
+        id: 0,
+        schema_id: 1,
+        schema_name: "sys".to_string(),
+        name: "fn_listextendedproperty".to_string(),
+        columns: vec![
+            make_col(1, "objtype", crate::types::DataType::NVarChar { max_len: 60 }, true),
+            make_col(2, "objname", crate::types::DataType::NVarChar { max_len: 128 }, true),
+            make_col(3, "name", crate::types::DataType::NVarChar { max_len: 128 }, false),
+            make_col(4, "value", crate::types::DataType::SqlVariant, true),
+        ],
+        check_constraints: vec![],
+        foreign_keys: vec![],
+        unique_constraints: vec![],
+    };
+
+    Ok(Some(BoundTable {
+        table: std::sync::Arc::new(table_def),
+        alias: std::sync::Arc::from(tref.alias.as_deref().unwrap_or("fn_listextendedproperty")),
+        virtual_rows: Some(rows),
+    }))
+}
+
+fn resolve_ext_prop_object(
+    catalog: &dyn Catalog,
+    major_id: i32,
+    want_type: &str,
+) -> Option<(String, String, &'static str)> {
+    if want_type.eq_ignore_ascii_case("TABLE") {
+        let tbl = catalog.get_tables().iter().find(|t| t.id as i32 == major_id)?;
+        let schema = crate::executor::database_catalog::display_schema_name(&tbl.schema_name);
+        return Some((schema.to_string(), tbl.name.clone(), "TABLE"));
+    }
+    if want_type.eq_ignore_ascii_case("VIEW") {
+        let v = catalog.get_views().iter().find(|v| v.object_id == major_id)?;
+        let schema = crate::executor::database_catalog::display_schema_name(&v.schema);
+        return Some((schema.to_string(), v.name.clone(), "VIEW"));
+    }
+    if want_type.eq_ignore_ascii_case("PROCEDURE") {
+        let r = catalog.get_routines().iter().find(|r| {
+            r.object_id == major_id && matches!(r.kind, RoutineKind::Procedure { .. })
+        })?;
+        let schema = crate::executor::database_catalog::display_schema_name(&r.schema);
+        return Some((schema.to_string(), r.name.clone(), "PROCEDURE"));
+    }
+    if want_type.eq_ignore_ascii_case("FUNCTION") {
+        let r = catalog.get_routines().iter().find(|r| {
+            r.object_id == major_id && matches!(r.kind, RoutineKind::Function { .. })
+        })?;
+        let schema = crate::executor::database_catalog::display_schema_name(&r.schema);
+        return Some((schema.to_string(), r.name.clone(), "FUNCTION"));
+    }
+    None
 }
 
 fn bind_generate_series(

@@ -296,6 +296,7 @@ Security), see [`docs/compatibility-matrix.md`](compatibility-matrix.md).
 | `STRING_SPLIT` | ✅ | Supports 2-arg and 3-arg `enable_ordinal` |
 | `GENERATE_SERIES` | ✅ | SQL Server 2022 (`start, stop [, step]`) |
 | `OPENXML` | ✅ | Legacy XML shredding with `sp_xml_preparedocument`/`sp_xml_removedocument` |
+| `FN_LISTEXTENDEDPROPERTY` | ✅ | Lists database, schema, object, and column extended properties (`DEFAULT`/`NULL` wildcards) |
 | `OPENROWSET` | ❌ | External data source TVF |
 | `OPENQUERY` | ❌ | Linked-server TVF |
 | `CHANGETABLE` | ❌ | Change Tracking TVF |

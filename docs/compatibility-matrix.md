@@ -1,6 +1,6 @@
 # tsql-lite Compatibility Matrix
 
-High-level status scoreboard as of **`v0.3.39`**.
+High-level status scoreboard as of **`v0.3.40`**.
 
 ## Legend
 
@@ -16,6 +16,7 @@ High-level status scoreboard as of **`v0.3.39`**.
 - `.NET` (`Microsoft.Data.SqlClient`, Dapper, EF Core 8): `./scripts/test-drivers.sh`
 - Java `mssql-jdbc` 12.x (`tls`, `strict`, `plain`, `DatabaseMetaData`): `./scripts/test-jdbc.sh` · CI: `.github/workflows/jdbc-compat.yml`
 - Windows ODBC Driver 17 / 18 (`TLS`, `MARS`, `GetSchema`): `./scripts/test-windows-odbc.sh` · CI: `.github/workflows/windows-odbc.yml`
+- Node (`tedious`), Go (`go-mssqldb`), Python (`pyodbc` + SQLAlchemy on Linux ODBC 18): `./scripts/test-polyglot.sh` · CI: `.github/workflows/polyglot-compat.yml`
 
 ---
 
@@ -27,7 +28,9 @@ High-level status scoreboard as of **`v0.3.39`**.
 | Windows ODBC Driver 17 / 18 | `✅` | CI: `windows-odbc.yml` (TLS, no-TLS, MARS, `GetSchema`) |
 | Java `mssql-jdbc` 12.x | `✅` | CI: `jdbc-compat.yml` (54/54 across `tls`, `strict`, `plain`, `DatabaseMetaData`) |
 | `sqlcmd` / `tiberius` (Rust) | `✅` | Exercised by CI and server integration tests |
-| Python (`pyodbc`), Node (`tedious`), Go (`go-mssqldb`) | `🟡` | No automated differential suites yet |
+| Node `tedious` 18.x | `✅` | CI: `polyglot-compat.yml` (14/14: TLS 7.x, plain, `OUTPUT` RPC, 40 KB LOB, catalog procs) |
+| Go `go-mssqldb` 1.8.x | `✅` | CI: `polyglot-compat.yml` (21/21: TLS 7.x, TDS 8.0 strict, plain, `ATTENTION` cancel) |
+| Python `pyodbc` + SQLAlchemy (Linux ODBC 18) | `✅` | CI: `polyglot-compat.yml` (21/21: TLS 7.x, TDS 8.0 strict, plain, ODBC catalog, `inspect()`) |
 | TDS 7.2 / 7.3 / 7.4 login & batches | `✅` | `LOGINACK` echoes negotiated client version; rejects packets `< 8` bytes |
 | TDS 8.0 (`Encrypt=Strict`) | `✅` | Raw TLS-first (`0x16`), TLS 1.3/1.2 + ALPN `tds/8.0` |
 | TDS 7.x TLS (`0x12`-wrapped) | `✅` | TLS 1.2 (avoids Java 17 `bad_record_mac`); TLS 1.0/1.1 unsupported |
@@ -112,7 +115,6 @@ Only features with partial or lexical-only support are listed here:
 ## Known Gaps & Out of Scope
 
 **Worth building next:**
-- Automated CI suites for Python (`pyodbc`), Node (`tedious`), and Go (`go-mssqldb`).
 - Concurrent MARS execution and `ATTENTION` cancellation inside `SMP_DATA`.
 - `STATUS_RESET` / `sp_reset_connection` emitting `ENVCHANGE_DATABASE`.
 - Multi-login server authentication tied directly to `sys.database_principals`.

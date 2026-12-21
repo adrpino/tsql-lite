@@ -172,7 +172,7 @@ pub(super) fn object_definition_from_id(catalog: &dyn Catalog, object_id: i32) -
 pub(super) fn resolve_object<'a>(
     catalog: &'a dyn Catalog,
     object_id: i32,
-    ctx: &ExecutionContext,
+    _ctx: &ExecutionContext,
 ) -> Option<ResolvedObject<'a>> {
     if let Some(table) = table_by_object_id(catalog, object_id) {
         return Some(ResolvedObject::Table(table));
@@ -239,8 +239,8 @@ pub(super) fn resolve_object<'a>(
             let hash_id = (hasher.finish() as i32).abs();
 
             if hash_id == object_id {
-                if let Some((table, _)) =
-                    crate::executor::metadata::resolve_virtual_table(schema, name, catalog, ctx)
+                if let Some(table) =
+                    crate::executor::metadata::resolve_virtual_table_def(schema, name)
                 {
                     return Some(ResolvedObject::VirtualTable(table));
                 }

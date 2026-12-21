@@ -314,6 +314,6 @@ pub(crate) fn bind_temporal_table(
     Ok(BoundTable {
         alias: std::sync::Arc::from(tref.alias.as_deref().unwrap_or(table.name.as_str())),
         table,
-        virtual_rows: Some(filtered),
+        virtual_rows: Some(crate::executor::model::wrap_virtual_rows(filtered)),
     })
 }

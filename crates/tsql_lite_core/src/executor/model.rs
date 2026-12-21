@@ -9,11 +9,17 @@ pub struct Group {
     pub rows: Vec<JoinedRow>,
 }
 
+pub(crate) type SharedVirtualRows = Arc<Vec<Arc<StoredRow>>>;
+
+pub(crate) fn wrap_virtual_rows(rows: Vec<StoredRow>) -> SharedVirtualRows {
+    Arc::new(rows.into_iter().map(Arc::new).collect())
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct BoundTable {
     pub(crate) table: Arc<TableDef>,
     pub(crate) alias: Arc<str>,
-    pub(crate) virtual_rows: Option<Vec<StoredRow>>,
+    pub(crate) virtual_rows: Option<SharedVirtualRows>,
 }
 
 #[derive(Debug, Clone)]

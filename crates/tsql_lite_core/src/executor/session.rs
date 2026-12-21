@@ -191,6 +191,12 @@ impl DiagnosticsState {
     }
 }
 
+pub(crate) type VirtualTableCacheEntry = (
+    std::sync::Arc<crate::catalog::TableDef>,
+    super::model::SharedVirtualRows,
+);
+pub(crate) type VirtualTableCache = HashMap<(String, String), VirtualTableCacheEntry>;
+
 #[derive(Debug, Clone, Default)]
 pub struct SessionExtras {
     pub(crate) impersonation_stack: Vec<String>,
@@ -202,6 +208,9 @@ pub struct SessionExtras {
     pub(crate) row_locks: Option<super::locks::row_runtime::RowLockRuntime>,
     pub(crate) host_temp_scopes: Vec<Vec<(String, Option<String>, String)>>,
     pub(crate) in_rls_predicate: bool,
+    /// Statement-scoped cache of virtual metadata tables (e.g. `sys.objects`, `sys.all_columns`),
+    /// active only during a single query or DML statement so DDL changes are always visible.
+    pub(crate) virtual_table_cache: Option<VirtualTableCache>,
 }
 
 impl SessionExtras {
@@ -216,6 +225,7 @@ impl SessionExtras {
             row_locks: None,
             host_temp_scopes: Vec::new(),
             in_rls_predicate: false,
+            virtual_table_cache: None,
         }
     }
 
@@ -229,6 +239,7 @@ impl SessionExtras {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.row_locks = None;
         self.in_rls_predicate = false;
+        self.virtual_table_cache = None;
     }
 }
 

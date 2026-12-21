@@ -258,8 +258,16 @@ fn select_is_uncorrelated(
         for_xml: None,
         for_json: None,
     };
-    let probe_from = from::execute_from_stage(executor, &probe_query, ctx)?;
-    let inner_shape = &probe_from.shape;
+    let inner_shape: Vec<ContextTable> = if let Some(shape) = subquery
+        .from_clause
+        .as_ref()
+        .and_then(|fc| from_tree::resolve_from_shape(executor, fc, ctx))
+    {
+        shape
+    } else {
+        from::execute_from_stage(executor, &probe_query, ctx)?.shape
+    };
+    let inner_shape: &[ContextTable] = &inner_shape;
 
     if expr_references_outer(&subquery.projection[0].expr, inner_shape, outer_shape) {
         return Ok(false);
@@ -475,8 +483,16 @@ fn try_build_hash_semi_join(
         for_xml: None,
         for_json: None,
     };
-    let probe_from = from::execute_from_stage(executor, &probe_query, ctx)?;
-    let inner_shape = &probe_from.shape;
+    let inner_shape: Vec<ContextTable> = if let Some(shape) = subquery
+        .from_clause
+        .as_ref()
+        .and_then(|fc| from_tree::resolve_from_shape(executor, fc, ctx))
+    {
+        shape
+    } else {
+        from::execute_from_stage(executor, &probe_query, ctx)?.shape
+    };
+    let inner_shape: &[ContextTable] = &inner_shape;
 
     let mut conjuncts = Vec::new();
     split_and_owned(inner_where, &mut conjuncts);

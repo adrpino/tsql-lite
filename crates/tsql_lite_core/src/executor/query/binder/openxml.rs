@@ -663,7 +663,7 @@ pub(super) fn bind_openxml(
         return Ok(Some(BoundTable {
             alias: Arc::from(tref.alias.as_deref().unwrap_or("OPENXML")),
             table: Arc::new(table_def),
-            virtual_rows: Some(rows),
+            virtual_rows: Some(crate::executor::model::wrap_virtual_rows(rows)),
         }));
     }
 
@@ -744,6 +744,6 @@ pub(super) fn bind_openxml(
     Ok(Some(BoundTable {
         alias: Arc::from(tref.alias.as_deref().unwrap_or("OPENXML")),
         table: Arc::new(table_def),
-        virtual_rows: Some(rows),
+        virtual_rows: Some(crate::executor::model::wrap_virtual_rows(rows)),
     }))
 }

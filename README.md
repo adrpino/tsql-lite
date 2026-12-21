@@ -4,7 +4,8 @@ An embedded **SQL Server-compatible T-SQL engine** and **TDS 7.4 wire server** w
 
 - **Live SQL Server differential parity checks** (`./scripts/test-compat.sh` — 163/163 on SQL Server 2022 before the new `view_columns_metadata_parity` 9-check suite; 194/194 SQL Server 2019-compatible checks verified against live SQL Server 2019)
 - **19 / 19** live `.NET` `Microsoft.Data.SqlClient` + Dapper + EF Core 8 differential checks passing (`./scripts/test-drivers.sh`)
-- **Automated Windows ODBC Driver 17 / 18 CI** (`.github/workflows/windows-odbc.yml` — TLS 1.3/1.2, TDS 8.0 `Encrypt=Strict`, MARS, typed params/tx, non-ASCII `USE`, `GetSchema`)
+- **Automated Windows ODBC Driver 17 / 18 CI** (`.github/workflows/windows-odbc.yml` — TLS, no-TLS, MARS, typed params/tx, non-ASCII `USE`, `GetSchema`)
+- **Automated Java `mssql-jdbc` 12.x CI** (`.github/workflows/jdbc-compat.yml` — 54/54 across TLS 7.x, TDS 8.0 `encrypt=strict`, `--no-tls`, and `DatabaseMetaData`)
 - **Zero-copy CoW database cloning & isolated snapshots** (`fork_isolated()`, `CREATE DATABASE ... AS CLONE OF` / `AS SNAPSHOT OF`)
 - **Persistent (`redb` + WAL) or pure in-memory (`--memory`) execution**
 
@@ -18,7 +19,7 @@ An embedded **SQL Server-compatible T-SQL engine** and **TDS 7.4 wire server** w
 - **Concurrency, Isolation & Lifecycle:** Row-locking table hints (`UPDLOCK`, `ROWLOCK`, `READPAST`, `HOLDLOCK`, `NOLOCK`, `NOWAIT`, `READCOMMITTEDLOCK`, `XLOCK`, `TABLOCK`/`TABLOCKX`), `READ_COMMITTED_SNAPSHOT` (RCSI) & `SNAPSHOT` MVCC isolation with 3-way row merge & error `3960` conflict abort, deadlock detection (`1205`), `ALTER DATABASE ... SET SINGLE_USER WITH ROLLBACK IMMEDIATE` session eviction, and `sp_MSforeachtable`.
 - **Enterprise Governance:** Multi-database isolation, Row-Level Security (`CREATE SECURITY POLICY` `FILTER` & `BLOCK` predicates), Dynamic Data Masking (`MASKED WITH` + `UNMASK`), and `GRANT`/`DENY`/`REVOKE` + `EXECUTE AS`.
 - **Backup & Restore Interoperability:** Native SQL Server 2022 `.bak` (MTF + MDF + LDF) read & write via `BACKUP DATABASE` / `RESTORE DATABASE` (`RESTORE HEADERONLY`, `FILELISTONLY`, `VERIFYONLY`, `WITH REPLACE`, `MOVE`, `FORMAT`/`INIT`), plus T-SQL `.sql` script and DacFx `.bacpac` export/import.
-- **TDS 7.x / 8.0 Wire Server (`tsql-lite-server`):** TDS 7.2/7.3/7.4 `LOGINACK` negotiation, TDS 8.0 (`Encrypt=Strict`, ALPN `tds/8.0`), TLS 1.3/1.2, atomic MARS (`SMP 0x53`), Transaction Manager (`0x0E`), RPC (`sp_executesql`, `sp_prepare`/`sp_prepexec`/`sp_execute`, cursors, named stored procedures with `OUTPUT` & TVPs), ODBC catalog RPCs (`sp_tables`, 29-column `sp_columns_100` for tables & views, 37-row `sp_datatype_info_100`, `sp_stored_procedures`, `sp_sproc_columns`, `sp_pkeys`), `SqlBulkCopy`, `ATTENTION` cancellation, and SSMS Object Explorer probes.
+- **TDS 7.x / 8.0 Wire Server (`tsql-lite-server`):** TDS 7.2/7.3/7.4 `LOGINACK` negotiation, TDS 8.0 (`Encrypt=Strict`, TLS 1.3 + ALPN `tds/8.0`), TDS 7.x TLS 1.2, atomic MARS (`SMP 0x53`), Transaction Manager (`0x0E`), RPC (`sp_executesql`, `sp_prepare`/`sp_prepexec`/`sp_execute`, cursors, named stored procedures with `OUTPUT` & TVPs), catalog procs & RPCs (`sp_tables`, 29-column `sp_columns_100` for tables & views, `sp_pkeys`, `sp_fkeys`, `sp_statistics_100`, `sp_stored_procedures`, 28-column `sp_sproc_columns_100`, 37-row `sp_datatype_info_100`, `sp_table_privileges`, `sp_column_privileges`), `SqlBulkCopy`, `ATTENTION` cancellation, and SSMS Object Explorer probes.
 
 ---
 
@@ -50,7 +51,7 @@ cargo run --release -p tsql-lite-server --bin tsql-lite-server -- --tls-gen
 cargo run --release -p tsql-lite-server --bin tsql-lite-server -- --memory --tls-gen
 ```
 
-Connect with `Microsoft.Data.SqlClient`, Dapper, EF Core 8, ODBC Driver 17/18 for SQL Server, `tiberius`, `sqlcmd`, or SSMS on `localhost:1433`.
+Connect with `Microsoft.Data.SqlClient`, Dapper, EF Core 8, ODBC Driver 17/18 for SQL Server, Java `mssql-jdbc`, `tiberius`, `sqlcmd`, or SSMS on `localhost:1433`.
 
 ### WebAssembly (`tsql-lite-wasm`)
 

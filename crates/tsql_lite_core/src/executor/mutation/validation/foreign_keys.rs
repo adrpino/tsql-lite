@@ -350,19 +350,25 @@ pub(crate) fn enforce_foreign_keys_on_delete_batch(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn enforce_foreign_keys_on_update(
+pub(crate) struct IncomingForeignKey {
+    other_table_id: u32,
+    other_schema: String,
+    other_name: String,
+    fk_name: String,
+    first_col: String,
+    on_update: crate::ast::ReferentialAction,
+    col_indices: Vec<usize>,
+    ref_col_indices: Vec<usize>,
+}
+
+/// Resolves all enabled foreign keys across the catalog that reference `table`.
+/// Run once per `UPDATE` statement to avoid scanning every catalog table per row.
+pub(crate) fn collect_incoming_foreign_keys(
     table: &TableDef,
-    catalog: &mut dyn Catalog,
-    storage: &mut dyn Storage,
-    old_row: &StoredRow,
-    new_row: &StoredRow,
-    updated_idx: usize,
-    ctx: &mut ExecutionContext<'_>,
-    clock: &dyn Clock,
-) -> Result<(), DbError> {
-    let tables = catalog.get_tables();
-    for other_table in tables {
+    catalog: &dyn Catalog,
+) -> Result<Vec<IncomingForeignKey>, DbError> {
+    let mut incoming = Vec::new();
+    for other_table in catalog.get_tables() {
         for fk in &other_table.foreign_keys {
             if !fk.enabled {
                 continue;
@@ -375,138 +381,214 @@ pub(crate) fn enforce_foreign_keys_on_update(
             {
                 continue;
             }
-
             let ref_col_indices = resolve_col_indices(table, &fk.referenced_columns)?;
-            // Skip child table scan entirely if none of the referenced parent columns changed.
-            if ref_col_indices.iter().all(|&rci| {
-                compare_values(&old_row.values[rci], &new_row.values[rci]) == Ordering::Equal
-            }) {
-                continue;
-            }
             let col_indices = resolve_col_indices(other_table, &fk.columns)?;
+            incoming.push(IncomingForeignKey {
+                other_table_id: other_table.id,
+                other_schema: other_table.schema_or_dbo().to_string(),
+                other_name: other_table.name.clone(),
+                fk_name: fk.name.clone(),
+                first_col: fk.columns[0].clone(),
+                on_update: fk.on_update,
+                col_indices,
+                ref_col_indices,
+            });
+        }
+    }
+    Ok(incoming)
+}
 
-            let mut matching_indices: Vec<usize> = Vec::new();
-            let check_child = |other_row: &StoredRow| -> bool {
-                if other_row.deleted {
-                    return false;
-                }
-                if col_indices.iter().any(|&ci| other_row.values[ci].is_null()) {
-                    return false;
-                }
-                row_matches_row_cols(other_row, &col_indices, old_row, &ref_col_indices)
-                    && !row_matches_row_cols(other_row, &col_indices, new_row, &ref_col_indices)
-            };
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enforce_foreign_keys_on_update(
+    table: &TableDef,
+    catalog: &mut dyn Catalog,
+    storage: &mut dyn Storage,
+    old_row: &StoredRow,
+    new_row: &StoredRow,
+    updated_idx: usize,
+    ctx: &mut ExecutionContext<'_>,
+    clock: &dyn Clock,
+) -> Result<(), DbError> {
+    let incoming = collect_incoming_foreign_keys(table, catalog)?;
+    if incoming.is_empty() {
+        return Ok(());
+    }
+    enforce_foreign_keys_on_update_with_plan(
+        table,
+        &incoming,
+        catalog,
+        storage,
+        old_row,
+        new_row,
+        updated_idx,
+        ctx,
+        clock,
+    )
+}
 
-            if let Some(slice) = storage.get_table_slice(other_table.id) {
-                for (idx, other_row) in slice.iter().enumerate() {
-                    if check_child(other_row) {
-                        matching_indices.push(idx);
-                    }
-                }
-            } else {
-                for (idx, other_row) in storage.scan_rows(other_table.id)?.enumerate() {
-                    let other_row = other_row?;
-                    if check_child(&other_row) {
-                        matching_indices.push(idx);
-                    }
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enforce_foreign_keys_on_update_with_plan(
+    table: &TableDef,
+    incoming_fks: &[IncomingForeignKey],
+    catalog: &mut dyn Catalog,
+    storage: &mut dyn Storage,
+    old_row: &StoredRow,
+    new_row: &StoredRow,
+    updated_idx: usize,
+    ctx: &mut ExecutionContext<'_>,
+    clock: &dyn Clock,
+) -> Result<(), DbError> {
+    for entry in incoming_fks {
+        // Skip child table scan entirely if none of the referenced parent columns changed.
+        if entry.ref_col_indices.iter().all(|&rci| {
+            compare_values(&old_row.values[rci], &new_row.values[rci]) == Ordering::Equal
+        }) {
+            continue;
+        }
+
+        let mut matching_indices: Vec<usize> = Vec::new();
+        let check_child = |other_row: &StoredRow| -> bool {
+            if other_row.deleted {
+                return false;
+            }
+            if entry
+                .col_indices
+                .iter()
+                .any(|&ci| other_row.values[ci].is_null())
+            {
+                return false;
+            }
+            row_matches_row_cols(other_row, &entry.col_indices, old_row, &entry.ref_col_indices)
+                && !row_matches_row_cols(
+                    other_row,
+                    &entry.col_indices,
+                    new_row,
+                    &entry.ref_col_indices,
+                )
+        };
+
+        if let Some(slice) = storage.get_table_slice(entry.other_table_id) {
+            for (idx, other_row) in slice.iter().enumerate() {
+                if check_child(other_row) {
+                    matching_indices.push(idx);
                 }
             }
-
-            if matching_indices.is_empty() {
-                continue;
+        } else {
+            for (idx, other_row) in storage.scan_rows(entry.other_table_id)?.enumerate() {
+                let other_row = other_row?;
+                if check_child(&other_row) {
+                    matching_indices.push(idx);
+                }
             }
+        }
 
-            match fk.on_update {
-                crate::ast::ReferentialAction::NoAction => {
-                    return Err(DbError::Execution(format!(
-                        "The UPDATE statement conflicted with the REFERENCE constraint \"{}\". The conflict occurred in database \"master\", table \"{}.{}\", column '{}'.",
-                        fk.name,
-                        other_table.schema_or_dbo(),
-                        other_table.name,
-                        fk.columns[0]
-                    )));
-                }
-                crate::ast::ReferentialAction::Cascade => {
-                    let mut rows_to_update = Vec::with_capacity(matching_indices.len());
-                    for idx in matching_indices {
-                        if let Some(mut updated_row) = storage.get_row(other_table.id, idx)? {
-                            for (&ci, &rci) in col_indices.iter().zip(ref_col_indices.iter()) {
-                                updated_row.values[ci] = new_row.values[rci].clone();
-                            }
-                            rows_to_update.push((idx, updated_row));
+        if matching_indices.is_empty() {
+            continue;
+        }
+
+        match entry.on_update {
+            crate::ast::ReferentialAction::NoAction => {
+                return Err(DbError::Execution(format!(
+                    "The UPDATE statement conflicted with the REFERENCE constraint \"{}\". The conflict occurred in database \"master\", table \"{}.{}\", column '{}'.",
+                    entry.fk_name,
+                    entry.other_schema,
+                    entry.other_name,
+                    entry.first_col
+                )));
+            }
+            crate::ast::ReferentialAction::Cascade => {
+                let mut rows_to_update = Vec::with_capacity(matching_indices.len());
+                for idx in matching_indices {
+                    if let Some(mut updated_row) = storage.get_row(entry.other_table_id, idx)? {
+                        for (&ci, &rci) in
+                            entry.col_indices.iter().zip(entry.ref_col_indices.iter())
+                        {
+                            updated_row.values[ci] = new_row.values[rci].clone();
                         }
-                    }
-                    for (idx, row) in rows_to_update {
-                        storage.update_row(other_table.id, idx, row)?;
-                    }
-                }
-                crate::ast::ReferentialAction::SetNull => {
-                    for &ci in &col_indices {
-                        if !other_table.columns[ci].nullable {
-                            return Err(DbError::Execution(format!(
-                                "Cannot insert the value NULL into column '{}', table '{}.{}'; column does not allow nulls. UPDATE fails.",
-                                other_table.columns[ci].name,
-                                other_table.schema_or_dbo(),
-                                other_table.name
-                            )));
-                        }
-                    }
-                    let mut rows_to_update = Vec::with_capacity(matching_indices.len());
-                    for idx in matching_indices {
-                        if let Some(mut updated_row) = storage.get_row(other_table.id, idx)? {
-                            for &ci in &col_indices {
-                                updated_row.values[ci] = Value::Null;
-                            }
-                            rows_to_update.push((idx, updated_row));
-                        }
-                    }
-                    for (idx, row) in rows_to_update {
-                        storage.update_row(other_table.id, idx, row)?;
+                        rows_to_update.push((idx, updated_row));
                     }
                 }
-                crate::ast::ReferentialAction::SetDefault => {
-                    let mut default_vals = Vec::with_capacity(col_indices.len());
-                    for &ci in &col_indices {
-                        default_vals.push(eval_fk_default_value(
-                            other_table,
-                            &other_table.columns[ci],
-                            ctx,
-                            catalog,
-                            storage,
-                            clock,
-                        )?);
-                    }
-                    let any_null = default_vals.iter().any(|v| v.is_null());
-                    if !any_null
-                        && !parent_key_exists(
-                            storage,
-                            table.id,
-                            &ref_col_indices,
-                            &default_vals,
-                            None,
-                            Some((updated_idx, new_row)),
-                        )?
-                    {
+                for (idx, row) in rows_to_update {
+                    storage.update_row(entry.other_table_id, idx, row)?;
+                }
+            }
+            crate::ast::ReferentialAction::SetNull => {
+                let other_table = catalog
+                    .get_tables()
+                    .iter()
+                    .find(|t| t.id == entry.other_table_id)
+                    .ok_or_else(|| DbError::table_not_found(&entry.other_schema, &entry.other_name))?;
+                for &ci in &entry.col_indices {
+                    if !other_table.columns[ci].nullable {
                         return Err(DbError::Execution(format!(
-                            "The UPDATE statement conflicted with the REFERENCE constraint \"{}\". The conflict occurred in database \"master\", table \"{}.{}\", column '{}'.",
-                            fk.name,
-                            other_table.schema_or_dbo(),
-                            other_table.name,
-                            fk.columns[0]
+                            "Cannot insert the value NULL into column '{}', table '{}.{}'; column does not allow nulls. UPDATE fails.",
+                            other_table.columns[ci].name,
+                            entry.other_schema,
+                            entry.other_name
                         )));
                     }
-                    let mut rows_to_update = Vec::with_capacity(matching_indices.len());
-                    for idx in matching_indices {
-                        if let Some(mut updated_row) = storage.get_row(other_table.id, idx)? {
-                            for (&ci, val) in col_indices.iter().zip(default_vals.iter()) {
-                                updated_row.values[ci] = val.clone();
-                            }
-                            rows_to_update.push((idx, updated_row));
+                }
+                let mut rows_to_update = Vec::with_capacity(matching_indices.len());
+                for idx in matching_indices {
+                    if let Some(mut updated_row) = storage.get_row(entry.other_table_id, idx)? {
+                        for &ci in &entry.col_indices {
+                            updated_row.values[ci] = Value::Null;
                         }
+                        rows_to_update.push((idx, updated_row));
                     }
-                    for (idx, row) in rows_to_update {
-                        storage.update_row(other_table.id, idx, row)?;
+                }
+                for (idx, row) in rows_to_update {
+                    storage.update_row(entry.other_table_id, idx, row)?;
+                }
+            }
+            crate::ast::ReferentialAction::SetDefault => {
+                let other_table = catalog
+                    .get_tables()
+                    .iter()
+                    .find(|t| t.id == entry.other_table_id)
+                    .ok_or_else(|| DbError::table_not_found(&entry.other_schema, &entry.other_name))?
+                    .clone();
+                let mut default_vals = Vec::with_capacity(entry.col_indices.len());
+                for &ci in &entry.col_indices {
+                    default_vals.push(eval_fk_default_value(
+                        &other_table,
+                        &other_table.columns[ci],
+                        ctx,
+                        catalog,
+                        storage,
+                        clock,
+                    )?);
+                }
+                let any_null = default_vals.iter().any(|v| v.is_null());
+                if !any_null
+                    && !parent_key_exists(
+                        storage,
+                        table.id,
+                        &entry.ref_col_indices,
+                        &default_vals,
+                        None,
+                        Some((updated_idx, new_row)),
+                    )?
+                {
+                    return Err(DbError::Execution(format!(
+                        "The UPDATE statement conflicted with the REFERENCE constraint \"{}\". The conflict occurred in database \"master\", table \"{}.{}\", column '{}'.",
+                        entry.fk_name,
+                        entry.other_schema,
+                        entry.other_name,
+                        entry.first_col
+                    )));
+                }
+                let mut rows_to_update = Vec::with_capacity(matching_indices.len());
+                for idx in matching_indices {
+                    if let Some(mut updated_row) = storage.get_row(entry.other_table_id, idx)? {
+                        for (&ci, val) in entry.col_indices.iter().zip(default_vals.iter()) {
+                            updated_row.values[ci] = val.clone();
+                        }
+                        rows_to_update.push((idx, updated_row));
                     }
+                }
+                for (idx, row) in rows_to_update {
+                    storage.update_row(entry.other_table_id, idx, row)?;
                 }
             }
         }
@@ -811,4 +893,256 @@ pub(crate) fn validate_foreign_key_on_rows(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{ObjectName, ReferentialAction};
+    use crate::catalog::{CatalogImpl, ForeignKeyDef, TableRegistry};
+    use crate::executor::clock::SystemClock;
+    use crate::executor::session::SessionRuntime;
+    use crate::storage::InMemoryStorage;
+
+    fn col(id: u32, name: &str, primary_key: bool, nullable: bool) -> ColumnDef {
+        ColumnDef {
+            id,
+            name: name.to_string(),
+            data_type: DataType::Int,
+            nullable,
+            primary_key,
+            unique: primary_key,
+            identity: None,
+            default: None,
+            default_constraint_name: None,
+            check: None,
+            check_constraint_name: None,
+            computed_expr: None,
+            collation: None,
+            is_clustered: false,
+            ansi_padding_on: true,
+            is_rowversion: false,
+        }
+    }
+
+    fn base_table(
+        id: u32,
+        name: &str,
+        columns: Vec<ColumnDef>,
+        fks: Vec<ForeignKeyDef>,
+    ) -> TableDef {
+        TableDef {
+            id,
+            schema_id: 1,
+            schema_name: "dbo".to_string(),
+            name: name.to_string(),
+            columns,
+            check_constraints: vec![],
+            foreign_keys: fks,
+            unique_constraints: vec![],
+        }
+    }
+
+    fn fk_def(name: &str, on_update: ReferentialAction, enabled: bool) -> ForeignKeyDef {
+        ForeignKeyDef {
+            name: name.to_string(),
+            columns: vec!["ParentId".to_string()],
+            referenced_table: ObjectName {
+                database: None,
+                schema: Some("dbo".to_string()),
+                name: "Parent".to_string(),
+            },
+            referenced_columns: vec!["Id".to_string()],
+            on_delete: ReferentialAction::NoAction,
+            on_update,
+            enabled,
+            is_not_trusted: false,
+        }
+    }
+
+    #[test]
+    fn incoming_fk_plan_filters_enabled_and_skips_unchanged_key() {
+        let mut catalog = CatalogImpl::new();
+        let mut storage = InMemoryStorage::default();
+        let clock = SystemClock;
+
+        let parent = base_table(
+            1,
+            "Parent",
+            vec![col(1, "Id", true, false), col(2, "Flag", false, false)],
+            vec![],
+        );
+        let child_no_action = base_table(
+            2,
+            "ChildBlock",
+            vec![col(1, "Id", true, false), col(2, "ParentId", false, false)],
+            vec![fk_def("FK_ChildBlock", ReferentialAction::NoAction, true)],
+        );
+        let child_disabled = base_table(
+            3,
+            "ChildDisabled",
+            vec![col(1, "Id", true, false), col(2, "ParentId", false, false)],
+            vec![fk_def("FK_ChildDisabled", ReferentialAction::NoAction, false)],
+        );
+        catalog.register_table(parent.clone());
+        catalog.register_table(child_no_action);
+        catalog.register_table(child_disabled);
+        storage.ensure_table(1).unwrap();
+        storage.ensure_table(2).unwrap();
+
+        storage
+            .insert_row(
+                1,
+                StoredRow {
+                    values: vec![Value::Int(1), Value::Int(0)],
+                    deleted: false,
+                },
+            )
+            .unwrap();
+        storage
+            .insert_row(
+                2,
+                StoredRow {
+                    values: vec![Value::Int(10), Value::Int(1)],
+                    deleted: false,
+                },
+            )
+            .unwrap();
+
+        let plan = collect_incoming_foreign_keys(&parent, &catalog).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].fk_name, "FK_ChildBlock");
+
+        let mut rt = SessionRuntime::<CatalogImpl, InMemoryStorage>::new();
+        let mut ctx = ExecutionContext::from_session(&mut rt, 1, None);
+        enforce_foreign_keys_on_update_with_plan(
+            &parent,
+            &plan,
+            &mut catalog,
+            &mut storage,
+            &StoredRow {
+                values: vec![Value::Int(1), Value::Int(0)],
+                deleted: false,
+            },
+            &StoredRow {
+                values: vec![Value::Int(1), Value::Int(1)],
+                deleted: false,
+            },
+            0,
+            &mut ctx,
+            &clock,
+        )
+        .unwrap();
+
+        let err = enforce_foreign_keys_on_update_with_plan(
+            &parent,
+            &plan,
+            &mut catalog,
+            &mut storage,
+            &StoredRow {
+                values: vec![Value::Int(1), Value::Int(0)],
+                deleted: false,
+            },
+            &StoredRow {
+                values: vec![Value::Int(2), Value::Int(0)],
+                deleted: false,
+            },
+            0,
+            &mut ctx,
+            &clock,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("FK_ChildBlock"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn incoming_fk_plan_cascades_and_sets_null_on_key_update() {
+        let mut catalog = CatalogImpl::new();
+        let mut storage = InMemoryStorage::default();
+        let clock = SystemClock;
+
+        let parent = base_table(1, "Parent", vec![col(1, "Id", true, false)], vec![]);
+        let child_cascade = base_table(
+            2,
+            "ChildCascade",
+            vec![col(1, "Id", true, false), col(2, "ParentId", false, false)],
+            vec![fk_def("FK_Cascade", ReferentialAction::Cascade, true)],
+        );
+        let child_set_null = base_table(
+            3,
+            "ChildSetNull",
+            vec![col(1, "Id", true, false), col(2, "ParentId", false, true)],
+            vec![fk_def("FK_SetNull", ReferentialAction::SetNull, true)],
+        );
+        catalog.register_table(parent.clone());
+        catalog.register_table(child_cascade);
+        catalog.register_table(child_set_null);
+        storage.ensure_table(1).unwrap();
+        storage.ensure_table(2).unwrap();
+        storage.ensure_table(3).unwrap();
+
+        storage
+            .insert_row(
+                1,
+                StoredRow {
+                    values: vec![Value::Int(1)],
+                    deleted: false,
+                },
+            )
+            .unwrap();
+        storage
+            .insert_row(
+                2,
+                StoredRow {
+                    values: vec![Value::Int(10), Value::Int(1)],
+                    deleted: false,
+                },
+            )
+            .unwrap();
+        storage
+            .insert_row(
+                3,
+                StoredRow {
+                    values: vec![Value::Int(20), Value::Int(1)],
+                    deleted: false,
+                },
+            )
+            .unwrap();
+
+        let plan = collect_incoming_foreign_keys(&parent, &catalog).unwrap();
+        assert_eq!(plan.len(), 2);
+
+        let mut rt = SessionRuntime::<CatalogImpl, InMemoryStorage>::new();
+        let mut ctx = ExecutionContext::from_session(&mut rt, 1, None);
+        enforce_foreign_keys_on_update_with_plan(
+            &parent,
+            &plan,
+            &mut catalog,
+            &mut storage,
+            &StoredRow {
+                values: vec![Value::Int(1)],
+                deleted: false,
+            },
+            &StoredRow {
+                values: vec![Value::Int(99)],
+                deleted: false,
+            },
+            0,
+            &mut ctx,
+            &clock,
+        )
+        .unwrap();
+
+        assert_eq!(
+            storage.get_row(2, 0).unwrap().unwrap().values[1],
+            Value::Int(99)
+        );
+        assert_eq!(
+            storage.get_row(3, 0).unwrap().unwrap().values[1],
+            Value::Null
+        );
+    }
 }

@@ -277,3 +277,129 @@ fn bench_11_window_row_number_const_order_2000_rows(bencher: divan::Bencher) {
         ))
     });
 }
+
+fn seed_temp_unique_rows(db: &Database, sid: SessionId, row_count: usize) {
+    exec_sql(
+        db,
+        sid,
+        "CREATE TABLE dbo.EventBatch (
+            GroupId INT NOT NULL,
+            EventTime DATETIME2(0) NOT NULL,
+            PublishedTime DATETIME2(0) NOT NULL,
+            Amount DECIMAL(12, 4) NOT NULL
+        );",
+    );
+    let mut i = 1usize;
+    while i <= row_count {
+        let end = (i + 499).min(row_count);
+        let vals: Vec<String> = (i..=end)
+            .map(|k| {
+                let day = ((k - 1) / 60) + 1;
+                let min = (k - 1) % 60;
+                format!(
+                    "(1, '2026-01-{day:02}T00:{min:02}:00', '2026-01-{day:02}T00:{min:02}:00', {k}.2500)"
+                )
+            })
+            .collect();
+        exec_sql(
+            db,
+            sid,
+            &format!(
+                "INSERT INTO dbo.EventBatch (GroupId, EventTime, PublishedTime, Amount) VALUES {};",
+                vals.join(",")
+            ),
+        );
+        i = end + 1;
+    }
+}
+
+#[divan::bench]
+fn bench_12_create_unique_index_1500_rows(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(|| {
+            let (db, sid) = new_db_and_session();
+            seed_temp_unique_rows(&db, sid, 1_500);
+            (db, sid)
+        })
+        .bench_local_values(|(db, sid)| {
+            exec_sql(
+                &db,
+                sid,
+                "CREATE UNIQUE CLUSTERED INDEX CX ON dbo.EventBatch (GroupId, EventTime, PublishedTime);",
+            );
+            black_box(db);
+        });
+}
+
+#[divan::bench]
+fn bench_13_insert_1500_rows_with_unique_index(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(|| {
+            let (db, sid) = new_db_and_session();
+            seed_temp_unique_rows(&db, sid, 1_500);
+            exec_sql(
+                &db,
+                sid,
+                "CREATE TABLE dbo.EventBatchCopy (
+                    GroupId INT NOT NULL,
+                    EventTime DATETIME2(0) NOT NULL,
+                    PublishedTime DATETIME2(0) NOT NULL,
+                    Amount DECIMAL(12, 4) NOT NULL
+                );
+                CREATE UNIQUE CLUSTERED INDEX CX ON dbo.EventBatchCopy (GroupId, EventTime, PublishedTime);",
+            );
+            (db, sid)
+        })
+        .bench_local_values(|(db, sid)| {
+            exec_sql(
+                &db,
+                sid,
+                "INSERT INTO dbo.EventBatchCopy (GroupId, EventTime, PublishedTime, Amount)
+                 SELECT GroupId, EventTime, PublishedTime, Amount FROM dbo.EventBatch;",
+            );
+            black_box(db);
+        });
+}
+
+#[divan::bench]
+fn bench_14_update_1500_rows_with_incoming_fk_catalog(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(|| {
+            let (db, sid) = new_db_and_session();
+            let mut ddl = String::from(
+                "CREATE TABLE dbo.ParentEvents (
+                    Id INT NOT NULL PRIMARY KEY,
+                    IsActive BIT NOT NULL
+                );
+                CREATE TABLE dbo.ChildRefs (
+                    Id INT NOT NULL PRIMARY KEY,
+                    ParentId INT NOT NULL REFERENCES dbo.ParentEvents(Id)
+                );",
+            );
+            for i in 0..200 {
+                ddl.push_str(&format!(
+                    "CREATE TABLE dbo.AuxCatalog_{i} (Id INT PRIMARY KEY, Val INT);\n"
+                ));
+            }
+            exec_sql(&db, sid, &ddl);
+            let mut i = 1usize;
+            while i <= 1_500 {
+                let end = (i + 499).min(1_500);
+                let vals: Vec<String> = (i..=end).map(|k| format!("({k}, 0)")).collect();
+                exec_sql(
+                    &db,
+                    sid,
+                    &format!(
+                        "INSERT INTO dbo.ParentEvents (Id, IsActive) VALUES {};",
+                        vals.join(",")
+                    ),
+                );
+                i = end + 1;
+            }
+            (db, sid)
+        })
+        .bench_local_values(|(db, sid)| {
+            exec_sql(&db, sid, "UPDATE dbo.ParentEvents SET IsActive = 1;");
+            black_box(db);
+        });
+}

@@ -338,6 +338,12 @@ impl<'a> MutationExecutor<'a> {
             Some(indices)
         };
 
+        let mut unique_index_validator = validation::UniqueIndexBatchValidator::new(
+            &table,
+            self.catalog,
+            self.storage,
+            table.id,
+        )?;
         for row_values in &output_result.rows {
             let mut final_values = vec![crate::types::Value::Null; table.columns.len()];
             if let Some(ref col_indices) = target_col_indices {
@@ -360,13 +366,12 @@ impl<'a> MutationExecutor<'a> {
 
             // Re-validate constraints on the target table
             validation::enforce_unique_on_insert(&table, self.storage, table.id, &stored_row)?;
-            validation::enforce_unique_indexes_on_write(
+            unique_index_validator.validate_and_record_insert(
                 &table,
                 self.catalog,
                 self.storage,
                 table.id,
                 &stored_row,
-                None,
                 ctx,
                 self.clock,
             )?;

@@ -3596,3 +3596,162 @@ fn matrix_16_update_delete_output_from_join_aliases() {
     assert_eq!(qr_io_del.rows[0][1].to_integer_i64(), Some(1));
     assert_eq!(qr_io_del.rows[0][2].to_string_value(), "Init");
 }
+
+// ============================================================================
+// Matrix 17: Unique index creation/writes & incoming FK UPDATE validation
+//            (regression tests for O(N^2) unique checks & O(rows*tables) FK scan)
+// ============================================================================
+#[test]
+fn matrix_17_unique_index_and_incoming_fk_update_regression() {
+    let engine = Engine::new();
+
+    // 1. Bulk 1,500 rows + CREATE UNIQUE CLUSTERED INDEX + duplicate rejection on INSERT/UPDATE
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M17_Source (Id INT NOT NULL);
+         CREATE TABLE dbo.M17_Events (
+             Grp INT NOT NULL,
+             Seq INT NOT NULL,
+             Label NVARCHAR(20) NULL
+         );",
+    )
+    .unwrap();
+    let mut i = 1usize;
+    while i <= 1_500 {
+        let end = (i + 499).min(1_500);
+        let vals: Vec<String> = (i..=end).map(|k| format!("(1, {k}, N'R{k}')")).collect();
+        exec_batch(
+            &engine,
+            &format!(
+                "INSERT INTO dbo.M17_Events (Grp, Seq, Label) VALUES {};",
+                vals.join(",")
+            ),
+        )
+        .unwrap();
+        i = end + 1;
+    }
+    exec_batch(
+        &engine,
+        "CREATE UNIQUE CLUSTERED INDEX CX_M17_Events ON dbo.M17_Events (Grp, Seq);",
+    )
+    .unwrap();
+
+    // Duplicate INSERT rejected
+    assert!(
+        exec_batch(
+            &engine,
+            "INSERT INTO dbo.M17_Events (Grp, Seq, Label) VALUES (1, 750, N'DUP');"
+        )
+        .is_err(),
+        "duplicate insert must violate unique index"
+    );
+
+    // Batch INSERT ... SELECT atomicity: row 2 collides with existing Seq=1, so 0 new rows commit
+    assert!(
+        exec_batch(
+            &engine,
+            "INSERT INTO dbo.M17_Events (Grp, Seq, Label)
+             SELECT 1, 9999, N'NEW1'
+             UNION ALL
+             SELECT 1, 1, N'COLLIDE';"
+        )
+        .is_err(),
+        "batch insert containing duplicate key must fail"
+    );
+    let cnt = engine
+        .query("SELECT COUNT(*) FROM dbo.M17_Events;")
+        .unwrap();
+    assert_eq!(cnt.rows[0][0].to_integer_i64(), Some(1_500));
+
+    // Non-key UPDATE succeeds cleanly across all 1,500 rows
+    exec_batch(&engine, "UPDATE dbo.M17_Events SET Label = N'UPDATED';").unwrap();
+
+    // Key UPDATE collision rejected; moving to a free key succeeds
+    assert!(
+        exec_batch(
+            &engine,
+            "UPDATE dbo.M17_Events SET Seq = 2 WHERE Seq = 1;"
+        )
+        .is_err(),
+        "colliding unique index key update must fail"
+    );
+    exec_batch(
+        &engine,
+        "UPDATE dbo.M17_Events SET Seq = 5000 WHERE Seq = 1;
+         UPDATE dbo.M17_Events SET Seq = 1 WHERE Seq = 2;",
+    )
+    .unwrap();
+
+    // 2. CREATE UNIQUE INDEX rejects existing duplicates (NULLs, case-insensitive strings, composite)
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M17_NullDup (Code NVARCHAR(20) NULL);
+         INSERT INTO dbo.M17_NullDup VALUES (NULL), (NULL);",
+    )
+    .unwrap();
+    assert!(
+        exec_batch(&engine, "CREATE UNIQUE INDEX UX_NullDup ON dbo.M17_NullDup (Code);").is_err(),
+        "duplicate NULLs must fail CREATE UNIQUE INDEX"
+    );
+
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M17_Filtered (Code NVARCHAR(20) NULL);
+         INSERT INTO dbo.M17_Filtered VALUES (NULL), (NULL), (N'A'), (N'B');
+         CREATE UNIQUE INDEX UX_Filtered ON dbo.M17_Filtered (Code) WHERE Code IS NOT NULL;",
+    )
+    .unwrap();
+    assert!(
+        exec_batch(&engine, "INSERT INTO dbo.M17_Filtered VALUES (N'a');").is_err(),
+        "case-insensitive duplicate must fail filtered unique index"
+    );
+    exec_batch(&engine, "INSERT INTO dbo.M17_Filtered VALUES (NULL);").unwrap();
+
+    // 3. Parent table with incoming FK: non-key bulk UPDATE succeeds; key UPDATE enforces NO ACTION & CASCADE
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M17_Parent (Id INT NOT NULL PRIMARY KEY, IsActive BIT NOT NULL);
+         CREATE TABLE dbo.M17_ChildBlock (
+             Id INT NOT NULL PRIMARY KEY,
+             ParentId INT NOT NULL REFERENCES dbo.M17_Parent(Id)
+         );
+         CREATE TABLE dbo.M17_ParentCascade (Id INT NOT NULL PRIMARY KEY, IsActive BIT NOT NULL);
+         CREATE TABLE dbo.M17_ChildCascade (
+             Id INT NOT NULL PRIMARY KEY,
+             ParentId INT NOT NULL REFERENCES dbo.M17_ParentCascade(Id) ON UPDATE CASCADE
+         );",
+    )
+    .unwrap();
+    let mut j = 1usize;
+    while j <= 1_500 {
+        let end = (j + 499).min(1_500);
+        let vals: Vec<String> = (j..=end).map(|k| format!("({k}, 0)")).collect();
+        exec_batch(
+            &engine,
+            &format!(
+                "INSERT INTO dbo.M17_Parent (Id, IsActive) VALUES {};",
+                vals.join(",")
+            ),
+        )
+        .unwrap();
+        j = end + 1;
+    }
+    exec_batch(
+        &engine,
+        "INSERT INTO dbo.M17_ChildBlock VALUES (1, 1);
+         INSERT INTO dbo.M17_ParentCascade VALUES (10, 0);
+         INSERT INTO dbo.M17_ChildCascade VALUES (1, 10);",
+    )
+    .unwrap();
+
+    exec_batch(&engine, "UPDATE dbo.M17_Parent SET IsActive = 1;").unwrap();
+    assert!(
+        exec_batch(&engine, "UPDATE dbo.M17_Parent SET Id = 9999 WHERE Id = 1;").is_err(),
+        "NO ACTION incoming FK must block referenced key update"
+    );
+    exec_batch(&engine, "UPDATE dbo.M17_ParentCascade SET Id = 20 WHERE Id = 10;").unwrap();
+    let cascaded = engine
+        .query("SELECT ParentId FROM dbo.M17_ChildCascade WHERE Id = 1;")
+        .unwrap();
+    assert_eq!(cascaded.rows[0][0].to_integer_i64(), Some(20));
+}

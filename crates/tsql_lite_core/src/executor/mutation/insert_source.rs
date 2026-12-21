@@ -173,8 +173,7 @@ impl<'a> MutationExecutor<'a> {
             .any(|i| i.table_id == table_id && i.is_unique);
         let has_unique = table.columns.iter().any(|c| c.unique)
             || !table.unique_constraints.is_empty()
-            || table.columns.iter().filter(|c| c.primary_key).count() >= 2
-            || has_unique_index;
+            || table.columns.iter().filter(|c| c.primary_key).count() >= 2;
         let has_fks = table.foreign_keys.iter().any(|fk| fk.enabled);
         let has_checks =
             !table.check_constraints.is_empty() || table.columns.iter().any(|c| c.check.is_some());
@@ -220,12 +219,36 @@ impl<'a> MutationExecutor<'a> {
             None
         };
 
+        let mut unique_index_batch = if has_unique_index {
+            Some(
+                crate::executor::mutation::validation::UniqueIndexBatchValidator::new(
+                    table,
+                    self.catalog,
+                    self.storage,
+                    table_id,
+                )?,
+            )
+        } else {
+            None
+        };
+
         if use_batch_validators {
             // Validate all rows before mutating storage so a constraint failure on row K
             // never leaves rows 0..K-1 committed (SQL Server statement atomicity).
             for row in &rows {
                 if let Some(ref mut validator) = unique_batch {
                     validator.validate_and_record(table, self.storage, table_id, row)?;
+                }
+                if let Some(ref mut validator) = unique_index_batch {
+                    validator.validate_and_record_insert(
+                        table,
+                        self.catalog,
+                        self.storage,
+                        table_id,
+                        row,
+                        ctx,
+                        self.clock,
+                    )?;
                 }
                 if let Some(ref validator) = fk_batch {
                     validator.validate_row(row, self.storage)?;
@@ -256,6 +279,17 @@ impl<'a> MutationExecutor<'a> {
                         &row,
                     )?;
                 }
+                if let Some(ref mut validator) = unique_index_batch {
+                    validator.validate_and_record_insert(
+                        table,
+                        self.catalog,
+                        self.storage,
+                        table_id,
+                        &row,
+                        ctx,
+                        self.clock,
+                    )?;
+                }
                 if has_fks {
                     crate::executor::mutation::validation::enforce_foreign_keys_on_insert(
                         table,
@@ -274,18 +308,6 @@ impl<'a> MutationExecutor<'a> {
                         self.clock,
                     )?;
                 }
-            }
-            if has_unique_index {
-                crate::executor::mutation::validation::enforce_unique_indexes_on_write(
-                    table,
-                    self.catalog,
-                    self.storage,
-                    table_id,
-                    &row,
-                    None,
-                    ctx,
-                    self.clock,
-                )?;
             }
 
             if !collect_rows && table_indexes.is_empty() && !has_dirty {

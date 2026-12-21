@@ -15,8 +15,9 @@ use super::query_source::{
 use super::output::{build_output_result_with_context, validate_output_target_alias};
 use super::shared::{extract_output_source_context, rowcount_limit, visit_target_rows};
 use super::validation::{
-    apply_assignments, enforce_checks_on_row, enforce_foreign_keys_on_insert,
-    enforce_foreign_keys_on_update, enforce_unique_on_update, validate_row_against_table,
+    apply_assignments, collect_incoming_foreign_keys, enforce_checks_on_row,
+    enforce_foreign_keys_on_insert, enforce_foreign_keys_on_update_with_plan,
+    validate_row_against_table, UniqueBatchValidator, UniqueIndexBatchValidator,
 };
 use super::MutationExecutor;
 
@@ -296,16 +297,7 @@ impl<'a> MutationExecutor<'a> {
             .is_empty();
 
         let collect_rows = stmt.output.is_some() || has_after_triggers;
-        let has_incoming_fks = self.catalog.get_tables().iter().any(|other| {
-            other.foreign_keys.iter().any(|fk| {
-                fk.enabled
-                    && fk
-                        .referenced_table
-                        .schema_or_dbo()
-                        .eq_ignore_ascii_case(table.schema_or_dbo())
-                    && fk.referenced_table.name.eq_ignore_ascii_case(&table.name)
-            })
-        });
+        let incoming_fks = collect_incoming_foreign_keys(&table, self.catalog)?;
         let has_outgoing_fks = table.foreign_keys.iter().any(|fk| fk.enabled);
         let has_checks =
             !table.check_constraints.is_empty() || table.columns.iter().any(|c| c.check.is_some());
@@ -317,15 +309,16 @@ impl<'a> MutationExecutor<'a> {
             &table.name,
             table_id as i32,
         )?;
-        let has_unique_index = self
-            .catalog
-            .get_indexes()
-            .iter()
-            .any(|i| i.table_id == table_id && i.is_unique);
-        let has_unique = table.columns.iter().any(|c| c.unique)
+        let has_unique_constraints = table.columns.iter().any(|c| c.unique)
             || !table.unique_constraints.is_empty()
-            || table.columns.iter().filter(|c| c.primary_key).count() >= 2
-            || has_unique_index;
+            || table.columns.iter().filter(|c| c.primary_key).count() >= 2;
+        let mut unique_batch_validator = if has_unique_constraints {
+            Some(UniqueBatchValidator::new(&table, self.storage, table_id)?)
+        } else {
+            None
+        };
+        let mut unique_index_validator =
+            UniqueIndexBatchValidator::new(&table, self.catalog, self.storage, table_id)?;
         let table_indexes: Vec<u32> = self
             .catalog
             .get_indexes()
@@ -438,9 +431,10 @@ impl<'a> MutationExecutor<'a> {
                     self.storage,
                     self.clock,
                 )?;
-                if has_incoming_fks {
-                    enforce_foreign_keys_on_update(
+                if !incoming_fks.is_empty() {
+                    enforce_foreign_keys_on_update_with_plan(
                         &table,
+                        &incoming_fks,
                         self.catalog,
                         self.storage,
                         stored_row,
@@ -464,20 +458,28 @@ impl<'a> MutationExecutor<'a> {
                         self.clock,
                     )?;
                 }
-                if has_unique {
-                    enforce_unique_on_update(&table, self.storage, table_id, &new_row, idx)?;
-                    if has_unique_index {
-                        super::validation::enforce_unique_indexes_on_write(
-                            &table,
-                            self.catalog,
-                            self.storage,
-                            table_id,
-                            &new_row,
-                            Some(idx),
-                            ctx,
-                            self.clock,
-                        )?;
-                    }
+                if let Some(ref mut validator) = unique_batch_validator {
+                    validator.validate_and_record_update(
+                        &table,
+                        self.storage,
+                        table_id,
+                        stored_row,
+                        &new_row,
+                        idx,
+                    )?;
+                }
+                if !unique_index_validator.is_empty() {
+                    unique_index_validator.validate_and_record_update(
+                        &table,
+                        self.catalog,
+                        self.storage,
+                        table_id,
+                        stored_row,
+                        &new_row,
+                        idx,
+                        ctx,
+                        self.clock,
+                    )?;
                 }
 
                 crate::executor::temporal::archive_old_row_on_update(

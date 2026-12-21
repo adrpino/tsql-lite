@@ -33,7 +33,7 @@ fn compute_early_materialize_limit(
         return None;
     }
     let state = super::super::pipeline::analysis::PipelineState::new(query);
-    if state.has_aggregate || state.has_window {
+    if state.has_aggregate || (state.has_window && !state.all_windows_early_top_safe) {
         return None;
     }
     let mut cap: Option<usize> = None;

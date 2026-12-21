@@ -222,3 +222,58 @@ fn bench_09_read_committed_select_in_tx(bencher: divan::Bencher) {
     });
     exec_sql(&db, sid, "ROLLBACK TRANSACTION;");
 }
+
+#[divan::bench]
+fn bench_10_top_row_number_const_order_cross_join(bencher: divan::Bencher) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(&db, sid, "CREATE TABLE dbo.NumSource (Id INT NOT NULL);");
+    let mut i = 1usize;
+    while i <= 1_000 {
+        let end = (i + 499).min(1_000);
+        let vals: Vec<String> = (i..=end).map(|k| format!("({k})")).collect();
+        exec_sql(
+            &db,
+            sid,
+            &format!("INSERT INTO dbo.NumSource (Id) VALUES {};", vals.join(",")),
+        );
+        i = end + 1;
+    }
+    bencher.bench_local(|| {
+        black_box(query_rows(
+            &db,
+            sid,
+            "SELECT TOP (1500)
+                 DATEADD(
+                     MINUTE,
+                     CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS INT),
+                     '2026-01-01T00:00:00'
+                 )
+             FROM dbo.NumSource A
+             CROSS JOIN dbo.NumSource B;",
+        ))
+    });
+}
+
+#[divan::bench]
+fn bench_11_window_row_number_const_order_2000_rows(bencher: divan::Bencher) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(&db, sid, "CREATE TABLE dbo.NumSource (Id INT NOT NULL);");
+    let mut i = 1usize;
+    while i <= 2_000 {
+        let end = (i + 499).min(2_000);
+        let vals: Vec<String> = (i..=end).map(|k| format!("({k})")).collect();
+        exec_sql(
+            &db,
+            sid,
+            &format!("INSERT INTO dbo.NumSource (Id) VALUES {};", vals.join(",")),
+        );
+        i = end + 1;
+    }
+    bencher.bench_local(|| {
+        black_box(query_rows(
+            &db,
+            sid,
+            "SELECT ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS rn FROM dbo.NumSource;",
+        ))
+    });
+}

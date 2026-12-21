@@ -91,6 +91,33 @@ impl<'a> WindowExecutor<'a> {
 
         // Process each window specification group
         for (spec, win_exprs) in &window_specs {
+            let is_partitionless = spec.partition_by.is_empty();
+            let is_const_order = spec
+                .order_by
+                .iter()
+                .all(|o| is_constant_window_order_expr(&o.expr));
+            let is_partitionless_const_order = is_partitionless && is_const_order;
+
+            // Fast path: partitionless ROW_NUMBER() with constant/empty ORDER BY
+            // preserves input order and yields 1..=N without evaluating ORDER BY,
+            // allocating WindowRow wrappers, sorting, or scanning partitions.
+            if is_partitionless_const_order
+                && win_exprs.iter().all(|e| {
+                    matches!(
+                        e,
+                        Expr::WindowFunction(wf) if matches!(wf.func, WindowFunc::RowNumber)
+                    )
+                })
+            {
+                let n = rows.len();
+                for win_expr in win_exprs {
+                    let key = format!("{:?}", win_expr);
+                    let vals = (1..=n).map(|i| Value::Int(i as i32)).collect();
+                    results_map.insert(key, vals);
+                }
+                continue;
+            }
+
             // 1. Pre-evaluate all partition and order expressions (Schwartzian Transform)
             let mut window_rows: Vec<WindowRow> = rows
                 .iter()
@@ -99,22 +126,28 @@ impl<'a> WindowExecutor<'a> {
                     if let Some(gs) = groups {
                         ctx.row.current_group = Some(gs[idx].clone());
                     }
-                    let p_vals = spec
-                        .partition_by
-                        .iter()
-                        .map(|e| {
-                            eval_expr(e, row, ctx, self.catalog, self.storage, self.clock)
-                                .unwrap_or(Value::Null)
-                        })
-                        .collect();
-                    let o_vals = spec
-                        .order_by
-                        .iter()
-                        .map(|o| {
-                            eval_expr(&o.expr, row, ctx, self.catalog, self.storage, self.clock)
-                                .unwrap_or(Value::Null)
-                        })
-                        .collect();
+                    let p_vals = if is_partitionless {
+                        Vec::new()
+                    } else {
+                        spec.partition_by
+                            .iter()
+                            .map(|e| {
+                                eval_expr(e, row, ctx, self.catalog, self.storage, self.clock)
+                                    .unwrap_or(Value::Null)
+                            })
+                            .collect()
+                    };
+                    let o_vals = if is_const_order {
+                        Vec::new()
+                    } else {
+                        spec.order_by
+                            .iter()
+                            .map(|o| {
+                                eval_expr(&o.expr, row, ctx, self.catalog, self.storage, self.clock)
+                                    .unwrap_or(Value::Null)
+                            })
+                            .collect()
+                    };
 
                     WindowRow {
                         original_idx: idx,
@@ -127,28 +160,36 @@ impl<'a> WindowExecutor<'a> {
             ctx.row.current_group = None;
 
             // 2. Sort rows based on cached PARTITION BY and ORDER BY values
-            window_rows.sort_by(|a, b| {
-                // First by partition
-                for i in 0..spec.partition_by.len() {
-                    let ord = compare_values(&a.partition_values[i], &b.partition_values[i]);
-                    if ord != Ordering::Equal {
-                        return ord;
+            if !is_partitionless_const_order {
+                window_rows.sort_by(|a, b| {
+                    // First by partition
+                    for i in 0..spec.partition_by.len() {
+                        let ord = compare_values(&a.partition_values[i], &b.partition_values[i]);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
                     }
-                }
-                // Then by order
-                for (i, order_expr) in spec.order_by.iter().enumerate() {
-                    let ord = compare_values(&a.order_values[i], &b.order_values[i]);
-                    if ord != Ordering::Equal {
-                        return if order_expr.asc { ord } else { ord.reverse() };
+                    // Then by order
+                    if !is_const_order {
+                        for (i, order_expr) in spec.order_by.iter().enumerate() {
+                            let ord = compare_values(&a.order_values[i], &b.order_values[i]);
+                            if ord != Ordering::Equal {
+                                return if order_expr.asc { ord } else { ord.reverse() };
+                            }
+                        }
                     }
-                }
-                // Stable sort by original index
-                a.original_idx.cmp(&b.original_idx)
-            });
+                    // Stable sort by original index
+                    a.original_idx.cmp(&b.original_idx)
+                });
+            }
 
             // 3. Identify partition boundaries
             let mut partition_starts = Vec::new();
-            if !window_rows.is_empty() {
+            if is_partitionless {
+                if !window_rows.is_empty() {
+                    partition_starts.push(0);
+                }
+            } else if !window_rows.is_empty() {
                 partition_starts.push(0);
                 for i in 1..window_rows.len() {
                     let mut in_same_partition = true;
@@ -187,7 +228,11 @@ impl<'a> WindowExecutor<'a> {
                 }
 
                 // Precompute peer group bounds [peer_start, peer_end) in O(n) once per partition.
-                let peer_bounds = self.compute_peer_bounds(partition, &spec.order_by);
+                let peer_bounds = if is_const_order {
+                    vec![(0, part_len); part_len]
+                } else {
+                    self.compute_peer_bounds(partition, &spec.order_by)
+                };
                 let part_rows: Vec<&JoinedRow> = partition.iter().map(|w| w.row).collect();
 
                 for (win_expr, key) in win_exprs.iter().zip(win_keys.iter()) {
@@ -955,5 +1000,117 @@ pub fn has_window_function(expr: &Expr) -> bool {
         } => has_window_function(inner) || has_window_function(pattern),
         Expr::InSubquery { expr: inner, .. } => has_window_function(inner),
         _ => false,
+    }
+}
+
+/// Returns `true` if `expr` is provably row-independent and side-effect-free for
+/// ordering inside a window `OVER (ORDER BY ...)` clause (e.g. `(SELECT NULL)`,
+/// `(SELECT 1)`, or literal constants).
+pub fn is_constant_window_order_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Null
+        | Expr::Integer(_)
+        | Expr::FloatLiteral(_)
+        | Expr::BinaryLiteral(_)
+        | Expr::String(_)
+        | Expr::UnicodeString(_) => true,
+        Expr::Unary { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::TryCast { expr: inner, .. }
+        | Expr::Convert { expr: inner, .. }
+        | Expr::TryConvert { expr: inner, .. }
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner) => is_constant_window_order_expr(inner),
+        Expr::Binary { left, right, .. } => {
+            is_constant_window_order_expr(left) && is_constant_window_order_expr(right)
+        }
+        Expr::Subquery(sub) => {
+            sub.from_clause.is_none()
+                && sub.applies.is_empty()
+                && sub.selection.is_none()
+                && sub.group_by.is_empty()
+                && sub.having.is_none()
+                && sub.order_by.is_empty()
+                && sub.offset.is_none()
+                && sub.fetch.is_none()
+                && sub.top.is_none()
+                && sub.set_op.is_none()
+                && sub.projection.len() == 1
+                && is_constant_window_order_expr(&sub.projection[0].expr)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when every window expression reachable in `expr` can be
+/// truncated safely by an outer `TOP (N)` / `SET ROWCOUNT` (specifically,
+/// partitionless `ROW_NUMBER()` with no frame and constant/empty `ORDER BY`).
+pub fn all_windows_safe_for_early_top(expr: &Expr) -> bool {
+    match expr {
+        Expr::WindowFunction(wf) => {
+            matches!(wf.func, WindowFunc::RowNumber)
+                && wf.args.is_empty()
+                && wf.partition_by.is_empty()
+                && wf.frame.is_none()
+                && wf
+                    .order_by
+                    .iter()
+                    .all(|o| is_constant_window_order_expr(&o.expr))
+        }
+        Expr::Binary { left, right, .. } => {
+            all_windows_safe_for_early_top(left) && all_windows_safe_for_early_top(right)
+        }
+        Expr::Unary { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Convert { expr: inner, .. }
+        | Expr::TryCast { expr: inner, .. }
+        | Expr::TryConvert { expr: inner, .. }
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::InSubquery { expr: inner, .. } => all_windows_safe_for_early_top(inner),
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_result,
+        } => {
+            operand
+                .as_deref()
+                .is_none_or(all_windows_safe_for_early_top)
+                && when_clauses.iter().all(|wc| {
+                    all_windows_safe_for_early_top(&wc.condition)
+                        && all_windows_safe_for_early_top(&wc.result)
+                })
+                && else_result
+                    .as_deref()
+                    .is_none_or(all_windows_safe_for_early_top)
+        }
+        Expr::FunctionCall { args, .. } => args.iter().all(all_windows_safe_for_early_top),
+        Expr::InList {
+            expr: inner, list, ..
+        } => {
+            all_windows_safe_for_early_top(inner)
+                && list.iter().all(all_windows_safe_for_early_top)
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            all_windows_safe_for_early_top(inner)
+                && all_windows_safe_for_early_top(low)
+                && all_windows_safe_for_early_top(high)
+        }
+        Expr::Like {
+            expr: inner,
+            pattern,
+            escape,
+            ..
+        } => {
+            all_windows_safe_for_early_top(inner)
+                && all_windows_safe_for_early_top(pattern)
+                && escape.as_deref().is_none_or(all_windows_safe_for_early_top)
+        }
+        _ => true,
     }
 }

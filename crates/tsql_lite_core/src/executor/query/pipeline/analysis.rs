@@ -3,12 +3,13 @@ use crate::ast::Expr;
 use crate::executor::aggregates::is_aggregate_function;
 use crate::executor::projection::{expand_projection_columns, resolve_projected_order_index};
 use crate::executor::query::plan::RelationalQuery;
-use crate::executor::window::has_window_function;
+use crate::executor::window::{all_windows_safe_for_early_top, has_window_function};
 
 #[derive(Debug, Clone)]
 pub(crate) struct PipelineState {
     pub(crate) has_aggregate: bool,
     pub(crate) has_window: bool,
+    pub(crate) all_windows_early_top_safe: bool,
     pub(crate) needs_pre_sort: bool,
 }
 
@@ -77,6 +78,13 @@ impl PipelineState {
             .iter()
             .any(|item| has_window_function(&item.expr));
 
+        let all_windows_early_top_safe = has_window
+            && query
+                .projection
+                .items
+                .iter()
+                .all(|item| all_windows_safe_for_early_top(&item.expr));
+
         let projection_columns: Vec<String> = query
             .projection
             .items
@@ -89,6 +97,7 @@ impl PipelineState {
         Self {
             has_aggregate,
             has_window,
+            all_windows_early_top_safe,
             needs_pre_sort,
         }
     }

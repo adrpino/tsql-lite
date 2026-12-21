@@ -1,0 +1,167 @@
+name: Polyglot Drivers
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/tsql_lite_server/**'
+      - 'crates/tsql_lite_core/src/executor/metadata/**'
+      - 'tests/driver_compat/node/**'
+      - 'tests/driver_compat/go/**'
+      - 'tests/driver_compat/python/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/polyglot-compat.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/tsql_lite_server/**'
+      - 'crates/tsql_lite_core/src/executor/metadata/**'
+      - 'tests/driver_compat/node/**'
+      - 'tests/driver_compat/go/**'
+      - 'tests/driver_compat/python/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/polyglot-compat.yml'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build tsql-lite-server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p tsql-lite-server --bin tsql-lite-server
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tsql-lite-server-linux
+          path: target/debug/tsql-lite-server
+          retention-days: 1
+
+  node-tedious:
+    name: Node tedious (TLS 7.x, plain, RPC, LOB)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: tsql-lite-server-linux
+          path: bin
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run tedious suite
+        run: |
+          set -euo pipefail
+          chmod +x bin/tsql-lite-server
+          TMP_DIR="$(mktemp -d "${RUNNER_TEMP}/tsql-lite-node.XXXXXX")"
+          TLS_PID=""; PLAIN_PID=""
+          cleanup() {
+            [ -n "$PLAIN_PID" ] && kill "$PLAIN_PID" 2>/dev/null || true
+            [ -n "$TLS_PID" ] && kill "$TLS_PID" 2>/dev/null || true
+            rm -rf "$TMP_DIR"
+          }
+          trap cleanup EXIT
+          PASS="CiPolyPass!2026"
+          bin/tsql-lite-server --memory --tls-gen --host 127.0.0.1 --port 14633 -u sa -P "$PASS" -d master >"$TMP_DIR/tls.log" 2>&1 &
+          TLS_PID=$!
+          bin/tsql-lite-server --memory --no-tls --host 127.0.0.1 --port 14634 -u sa -P "$PASS" -d master >"$TMP_DIR/plain.log" 2>&1 &
+          PLAIN_PID=$!
+          for _ in $(seq 1 50); do nc -z 127.0.0.1 14633 && nc -z 127.0.0.1 14634 && break; sleep 0.2; done
+          cd tests/driver_compat/node
+          npm install --silent --no-audit --no-fund
+          TDS_HOST=127.0.0.1 TDS_PORT=14633 TDS_USER=sa TDS_PASS="$PASS" TDS_MODE=tls node tedious_compat.mjs
+          TDS_HOST=127.0.0.1 TDS_PORT=14634 TDS_USER=sa TDS_PASS="$PASS" TDS_MODE=plain node tedious_compat.mjs
+
+  go-mssqldb:
+    name: Go go-mssqldb (TLS 7.x, TDS 8.0 Strict, ATTENTION)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: tsql-lite-server-linux
+          path: bin
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Run go-mssqldb suite
+        run: |
+          set -euo pipefail
+          chmod +x bin/tsql-lite-server
+          TMP_DIR="$(mktemp -d "${RUNNER_TEMP}/tsql-lite-go.XXXXXX")"
+          TLS_PID=""; PLAIN_PID=""
+          cleanup() {
+            [ -n "$PLAIN_PID" ] && kill "$PLAIN_PID" 2>/dev/null || true
+            [ -n "$TLS_PID" ] && kill "$TLS_PID" 2>/dev/null || true
+            rm -rf "$TMP_DIR"
+          }
+          trap cleanup EXIT
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$TMP_DIR/server.key" -out "$TMP_DIR/server.pem" \
+            -days 1 -subj "/CN=localhost" \
+            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
+          PASS="CiPolyPass!2026"
+          bin/tsql-lite-server --memory --tls-cert "$TMP_DIR/server.pem" --tls-key "$TMP_DIR/server.key" --host 127.0.0.1 --port 14633 -u sa -P "$PASS" -d master >"$TMP_DIR/tls.log" 2>&1 &
+          TLS_PID=$!
+          bin/tsql-lite-server --memory --no-tls --host 127.0.0.1 --port 14634 -u sa -P "$PASS" -d master >"$TMP_DIR/plain.log" 2>&1 &
+          PLAIN_PID=$!
+          for _ in $(seq 1 50); do nc -z 127.0.0.1 14633 && nc -z 127.0.0.1 14634 && break; sleep 0.2; done
+          cd tests/driver_compat/go
+          go mod tidy
+          TDS_HOST=127.0.0.1 TDS_PORT=14633 TDS_USER=sa TDS_PASS="$PASS" TDS_MODE=tls TDS_CERT="$TMP_DIR/server.pem" go run .
+          TDS_HOST=127.0.0.1 TDS_PORT=14633 TDS_USER=sa TDS_PASS="$PASS" TDS_MODE=strict TDS_CERT="$TMP_DIR/server.pem" go run .
+          TDS_HOST=127.0.0.1 TDS_PORT=14634 TDS_USER=sa TDS_PASS="$PASS" TDS_MODE=plain TDS_CERT="$TMP_DIR/server.pem" go run .
+
+  python-pyodbc:
+    name: Python pyodbc + SQLAlchemy (Linux ODBC 18, TDS 8.0 Strict)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: tsql-lite-server-linux
+          path: bin
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install ODBC Driver 18, pyodbc, and SQLAlchemy
+        run: |
+          set -euo pipefail
+          curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo gpg --dearmor -o /usr/share/keyrings/microsoft-prod.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/debian/$(lsb_release -rs)/prod $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/mssql-release.list >/dev/null
+          sudo apt-get update -qq
+          sudo ACCEPT_EULA=Y DEBIAN_FRONTEND=noninteractive apt-get install -y -qq msodbcsql18 unixodbc-dev
+          pip install --quiet pyodbc sqlalchemy
+      - name: Run pyodbc + SQLAlchemy suite
+        run: |
+          set -euo pipefail
+          chmod +x bin/tsql-lite-server
+          TMP_DIR="$(mktemp -d "${RUNNER_TEMP}/tsql-lite-py.XXXXXX")"
+          TLS_PID=""; PLAIN_PID=""
+          cleanup() {
+            [ -n "$PLAIN_PID" ] && kill "$PLAIN_PID" 2>/dev/null || true
+            [ -n "$TLS_PID" ] && kill "$TLS_PID" 2>/dev/null || true
+            rm -rf "$TMP_DIR"
+          }
+          trap cleanup EXIT
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$TMP_DIR/server.key" -out "$TMP_DIR/server.crt" \
+            -days 1 -subj "/CN=localhost" \
+            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
+          PASS="CiPolyPass!2026"
+          bin/tsql-lite-server --memory --tls-cert "$TMP_DIR/server.crt" --tls-key "$TMP_DIR/server.key" --host 127.0.0.1 --port 14633 -u sa -P "$PASS" -d master >"$TMP_DIR/tls.log" 2>&1 &
+          TLS_PID=$!
+          bin/tsql-lite-server --memory --no-tls --host 127.0.0.1 --port 14634 -u sa -P "$PASS" -d master >"$TMP_DIR/plain.log" 2>&1 &
+          PLAIN_PID=$!
+          for _ in $(seq 1 50); do nc -z 127.0.0.1 14633 && nc -z 127.0.0.1 14634 && break; sleep 0.2; done
+          TDS_HOST=127.0.0.1 TDS_PORT=14633 TDS_USER=sa TDS_PASS="$PASS" TDS_MODE=tls TDS_CERT="$TMP_DIR/server.crt" python3 tests/driver_compat/python/pyodbc_compat.py
+          TDS_HOST=127.0.0.1 TDS_PORT=14633 TDS_USER=sa TDS_PASS="$PASS" TDS_MODE=strict TDS_CERT="$TMP_DIR/server.crt" python3 tests/driver_compat/python/pyodbc_compat.py
+          TDS_HOST=127.0.0.1 TDS_PORT=14634 TDS_USER=sa TDS_PASS="$PASS" TDS_MODE=plain TDS_CERT="$TMP_DIR/server.crt" python3 tests/driver_compat/python/pyodbc_compat.py

@@ -534,6 +534,25 @@ fn test_sys_columns_view_types_nullability_and_multidb() {
 }
 
 #[test]
+fn test_sqlalchemy_bracketed_information_schema_tables_query() {
+    let mut e = Engine::new();
+    exec(&mut e, "CREATE TABLE dbo.PyOrders (OrderId INT PRIMARY KEY)");
+    let stmts = tsql_lite_core::parser::parse_batch(
+        "DECLARE @P1 nvarchar(max) = N'dbo';
+         DECLARE @P2 nvarchar(max) = N'BASE TABLE';
+         SELECT [INFORMATION_SCHEMA].[TABLES].[TABLE_NAME]
+         FROM [INFORMATION_SCHEMA].[TABLES]
+         WHERE [INFORMATION_SCHEMA].[TABLES].[TABLE_SCHEMA] = CAST(@P1 AS NVARCHAR(max))
+           AND [INFORMATION_SCHEMA].[TABLES].[TABLE_TYPE] = CAST(@P2 AS NVARCHAR(max))
+         ORDER BY [INFORMATION_SCHEMA].[TABLES].[TABLE_NAME];",
+    )
+    .unwrap();
+    let r = e.execute_batch(stmts).unwrap().unwrap();
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(val(&r, 0, 0), "PyOrders");
+}
+
+#[test]
 fn test_sys_index_columns_with_alias() {
     let mut e = Engine::new();
     exec(

@@ -6,6 +6,7 @@ An embedded **SQL Server-compatible T-SQL engine** and **TDS 7.4 wire server** w
 - **19 / 19** live `.NET` `Microsoft.Data.SqlClient` + Dapper + EF Core 8 differential checks passing (`./scripts/test-drivers.sh`)
 - **Automated Windows ODBC Driver 17 / 18 CI** (`.github/workflows/windows-odbc.yml` — TLS, no-TLS, MARS, typed params/tx, non-ASCII `USE`, `GetSchema`)
 - **Automated Java `mssql-jdbc` 12.x CI** (`.github/workflows/jdbc-compat.yml` — 54/54 across TLS 7.x, TDS 8.0 `encrypt=strict`, `--no-tls`, and `DatabaseMetaData`)
+- **Automated Node / Go / Python CI** (`.github/workflows/polyglot-compat.yml` — 56/56 across `tedious`, `go-mssqldb`, and `pyodbc` + SQLAlchemy on Linux ODBC 18)
 - **Zero-copy CoW database cloning & isolated snapshots** (`fork_isolated()`, `CREATE DATABASE ... AS CLONE OF` / `AS SNAPSHOT OF`)
 - **Persistent (`redb` + WAL) or pure in-memory (`--memory`) execution**
 
@@ -51,7 +52,7 @@ cargo run --release -p tsql-lite-server --bin tsql-lite-server -- --tls-gen
 cargo run --release -p tsql-lite-server --bin tsql-lite-server -- --memory --tls-gen
 ```
 
-Connect with `Microsoft.Data.SqlClient`, Dapper, EF Core 8, ODBC Driver 17/18 for SQL Server, Java `mssql-jdbc`, `tiberius`, `sqlcmd`, or SSMS on `localhost:1433`.
+Connect with `Microsoft.Data.SqlClient`, Dapper, EF Core 8, ODBC Driver 17/18, Java `mssql-jdbc`, Node `tedious`, Go `go-mssqldb`, Python `pyodbc`/SQLAlchemy, `tiberius`, `sqlcmd`, or SSMS on `localhost:1433`.
 
 ### WebAssembly (`tsql-lite-wasm`)
 

@@ -39,6 +39,7 @@ impl VirtualTable for SysIdentityColumns {
                     },
                     true,
                 ),
+                ("is_identity", DataType::Bit, false),
                 ("is_not_for_replication", DataType::Bit, false),
             ],
         )
@@ -57,6 +58,7 @@ impl VirtualTable for SysIdentityColumns {
                             Value::Decimal(identity.seed as i128, 0),
                             Value::Decimal(identity.increment as i128, 0),
                             Value::Decimal(identity.current as i128, 0),
+                            Value::Bit(true),
                             Value::Bit(false),
                         ],
                         deleted: false,

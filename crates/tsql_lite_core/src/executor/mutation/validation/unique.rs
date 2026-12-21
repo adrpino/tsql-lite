@@ -330,57 +330,98 @@ pub(crate) fn enforce_unique_on_insert(
     new_row: &StoredRow,
 ) -> Result<(), DbError> {
     let composite_uniques = composite_unique_positions(table);
-    if let Some(slice) = storage.get_table_slice(table_id) {
+    let pk_cols: Vec<usize> = table
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.primary_key)
+        .map(|(i, _)| i)
+        .collect();
+
+    if storage.get_table_slice(table_id).is_some() {
         for (col_idx, col) in table.columns.iter().enumerate().filter(|(_, c)| c.unique) {
-            let new_val = &new_row.values[col_idx];
-            for existing in slice {
-                if existing.deleted {
+            if can_hash_unique_columns(table, &[col_idx]) {
+                if let Some(exists) =
+                    storage.check_unique_key_cached(table_id, &[col_idx], false, new_row)
+                {
+                    if exists {
+                        return Err(DbError::Execution(format!(
+                            "Violation of UNIQUE KEY constraint on column '{}'. Cannot insert duplicate key.",
+                            col.name
+                        )));
+                    }
                     continue;
                 }
-                let existing_val = &existing.values[col_idx];
-                if unique_values_equal(new_val, existing_val) {
-                    return Err(DbError::Execution(format!(
-                        "Violation of UNIQUE KEY constraint on column '{}'. Cannot insert duplicate key.",
-                        col.name
-                    )));
+            }
+            let new_val = &new_row.values[col_idx];
+            if let Some(slice) = storage.get_table_slice(table_id) {
+                for existing in slice {
+                    if existing.deleted {
+                        continue;
+                    }
+                    if unique_values_equal(new_val, &existing.values[col_idx]) {
+                        return Err(DbError::Execution(format!(
+                            "Violation of UNIQUE KEY constraint on column '{}'. Cannot insert duplicate key.",
+                            col.name
+                        )));
+                    }
                 }
             }
         }
         for (uq_name, uq_cols) in &composite_uniques {
-            for existing in slice {
-                if existing.deleted {
+            if can_hash_unique_columns(table, uq_cols) {
+                if let Some(exists) =
+                    storage.check_unique_key_cached(table_id, uq_cols, false, new_row)
+                {
+                    if exists {
+                        return Err(composite_unique_error(*uq_name));
+                    }
                     continue;
                 }
-                if key_tuples_equal(new_row, existing, uq_cols) {
-                    return Err(composite_unique_error(*uq_name));
+            }
+            if let Some(slice) = storage.get_table_slice(table_id) {
+                for existing in slice {
+                    if existing.deleted {
+                        continue;
+                    }
+                    if key_tuples_equal(new_row, existing, uq_cols) {
+                        return Err(composite_unique_error(*uq_name));
+                    }
                 }
             }
         }
-        let pk_count = table.columns.iter().filter(|c| c.primary_key).count();
-        if pk_count >= 2 {
-            let pk_cols: Vec<usize> = table
-                .columns
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.primary_key)
-                .map(|(i, _)| i)
-                .collect();
-            for existing in slice {
-                if existing.deleted {
-                    continue;
+        if pk_cols.len() >= 2 {
+            if can_hash_unique_columns(table, &pk_cols) {
+                if let Some(exists) =
+                    storage.check_unique_key_cached(table_id, &pk_cols, true, new_row)
+                {
+                    if exists {
+                        return Err(DbError::Execution(
+                            "Violation of PRIMARY KEY constraint. Cannot insert duplicate key."
+                                .to_string(),
+                        ));
+                    }
+                    return Ok(());
                 }
-                let all_match = pk_cols.iter().all(|&ci| {
-                    let nv = &new_row.values[ci];
-                    let ev = &existing.values[ci];
-                    !nv.is_null()
-                        && !ev.is_null()
-                        && compare_values(nv, ev) == std::cmp::Ordering::Equal
-                });
-                if all_match {
-                    return Err(DbError::Execution(
-                        "Violation of PRIMARY KEY constraint. Cannot insert duplicate key."
-                            .to_string(),
-                    ));
+            }
+            if let Some(slice) = storage.get_table_slice(table_id) {
+                for existing in slice {
+                    if existing.deleted {
+                        continue;
+                    }
+                    let all_match = pk_cols.iter().all(|&ci| {
+                        let nv = &new_row.values[ci];
+                        let ev = &existing.values[ci];
+                        !nv.is_null()
+                            && !ev.is_null()
+                            && compare_values(nv, ev) == std::cmp::Ordering::Equal
+                    });
+                    if all_match {
+                        return Err(DbError::Execution(
+                            "Violation of PRIMARY KEY constraint. Cannot insert duplicate key."
+                                .to_string(),
+                        ));
+                    }
                 }
             }
         }
@@ -414,13 +455,6 @@ pub(crate) fn enforce_unique_on_insert(
             }
         }
     }
-    let pk_cols: Vec<usize> = table
-        .columns
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.primary_key)
-        .map(|(i, _)| i)
-        .collect();
     if pk_cols.len() >= 2 {
         for existing in storage.scan_rows(table_id)? {
             let existing = existing?;
@@ -744,6 +778,64 @@ impl UniqueIndexBatchValidator {
     pub(crate) fn is_empty(&self) -> bool {
         self.checks.is_empty()
     }
+}
+
+/// Validates a single inserted row against every unique index on `table_id`,
+/// using `Storage::check_unique_key_cached` for unfiltered hashable indexes so
+/// repeated single-row `INSERT` loops run in O(1) amortized instead of O(N^2).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enforce_unique_indexes_on_single_insert(
+    table: &TableDef,
+    catalog: &dyn Catalog,
+    storage: &mut dyn Storage,
+    table_id: u32,
+    candidate_row: &StoredRow,
+    ctx: &mut ExecutionContext<'_>,
+    clock: &dyn Clock,
+) -> Result<(), DbError> {
+    let mut fallback_checks = Vec::new();
+    for idx in catalog
+        .get_indexes()
+        .iter()
+        .filter(|i| i.table_id == table_id && i.is_unique)
+    {
+        let Some(positions) = index_key_positions(table, idx) else {
+            continue;
+        };
+        if idx.filter_predicate.is_none() && can_hash_unique_columns(table, &positions) {
+            if let Some(exists) =
+                storage.check_unique_key_cached(table_id, &positions, false, candidate_row)
+            {
+                if exists {
+                    return Err(duplicate_unique_index_error(table, &idx.name));
+                }
+                continue;
+            }
+        }
+        fallback_checks.push(CompiledUniqueIndexCheck {
+            index_name: idx.name.clone(),
+            positions,
+            filter_predicate: idx.filter_predicate.clone(),
+            seen_keys: None,
+        });
+    }
+    for check in &fallback_checks {
+        enforce_single_unique_index_fallback(
+            table,
+            check,
+            catalog,
+            storage,
+            table_id,
+            candidate_row,
+            None,
+            ctx,
+            clock,
+        )?;
+    }
+    Ok(())
+}
+
+impl UniqueIndexBatchValidator {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate_and_record_insert(
@@ -1270,5 +1362,73 @@ mod tests {
         validator
             .validate_and_record_update(&table, &mut storage, 1, &r1, &reused, 1)
             .unwrap();
+    }
+
+    #[test]
+    fn enforce_unique_indexes_on_single_insert_uses_cache_and_rejects_dups() {
+        let mut catalog = CatalogImpl::new();
+        let mut storage = InMemoryStorage::default();
+        let clock = SystemClock;
+        let table = make_table(
+            1,
+            "IndexedItems",
+            vec![
+                make_col(1, "Id", DataType::Int, false, false),
+                make_col(2, "Val", DataType::Int, false, false),
+            ],
+        );
+        catalog.register_table(table.clone());
+        catalog.register_index(IndexDef {
+            id: 1,
+            schema_id: 1,
+            table_id: 1,
+            name: "UX_Id".to_string(),
+            column_ids: vec![1],
+            is_unique: true,
+            is_clustered: true,
+            filter_predicate: None,
+        });
+        storage.ensure_table(1).unwrap();
+
+        let mut rt = test_session();
+        let mut ctx = ExecutionContext::from_session(&mut rt, 1, None);
+        for i in 0..40 {
+            let r = row(vec![Value::Int(i), Value::Int(i * 2)]);
+            enforce_unique_indexes_on_single_insert(
+                &table,
+                &catalog,
+                &mut storage,
+                1,
+                &r,
+                &mut ctx,
+                &clock,
+            )
+            .unwrap();
+            storage.insert_row(1, r).unwrap();
+        }
+        // Duplicate rejected via warm cache.
+        assert!(enforce_unique_indexes_on_single_insert(
+            &table,
+            &catalog,
+            &mut storage,
+            1,
+            &row(vec![Value::Int(25), Value::Int(999)]),
+            &mut ctx,
+            &clock,
+        )
+        .is_err());
+
+        // Delete frees the key.
+        storage.delete_row(1, 25).unwrap();
+        enforce_unique_indexes_on_single_insert(
+            &table,
+            &catalog,
+            &mut storage,
+            1,
+            &row(vec![Value::Int(25), Value::Int(999)]),
+            &mut ctx,
+            &clock,
+        )
+        .unwrap();
     }
 }

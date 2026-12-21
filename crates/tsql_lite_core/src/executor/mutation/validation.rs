@@ -16,6 +16,6 @@ pub(crate) use foreign_keys::{
 };
 pub(crate) use padding::{apply_ansi_padding, enforce_string_length};
 pub(crate) use unique::{
-    enforce_unique_on_insert, validate_existing_rows_for_unique_index, UniqueBatchValidator,
-    UniqueIndexBatchValidator,
+    enforce_unique_indexes_on_single_insert, enforce_unique_on_insert,
+    validate_existing_rows_for_unique_index, UniqueBatchValidator, UniqueIndexBatchValidator,
 };

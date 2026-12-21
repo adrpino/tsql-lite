@@ -505,3 +505,66 @@ fn bench_16_sys_all_columns_cross_join_top_1500(bencher: divan::Bencher) {
         ));
     });
 }
+
+#[divan::bench]
+fn bench_17_insert_900_single_rows_into_pk_table(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(new_db_and_session)
+        .bench_local_values(|(db, sid)| {
+            exec_sql(
+                &db,
+                sid,
+                "DECLARE @tbl TABLE (listpos INT IDENTITY(1, 1) NOT NULL, number INT NOT NULL PRIMARY KEY);
+                 DECLARE @i INT = 1;
+                 WHILE @i <= 900
+                 BEGIN
+                     INSERT INTO @tbl (number) VALUES (@i);
+                     SET @i = @i + 1;
+                 END
+                 SELECT COUNT(*) FROM @tbl;",
+            );
+            black_box(db);
+        });
+}
+
+#[divan::bench]
+fn bench_17b_insert_900_single_rows_no_pk(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(new_db_and_session)
+        .bench_local_values(|(db, sid)| {
+            exec_sql(
+                &db,
+                sid,
+                "DECLARE @tbl TABLE (listpos INT IDENTITY(1, 1) NOT NULL, number INT NOT NULL);
+                 DECLARE @i INT = 1;
+                 WHILE @i <= 900
+                 BEGIN
+                     INSERT INTO @tbl (number) VALUES (@i);
+                     SET @i = @i + 1;
+                 END
+                 SELECT COUNT(*) FROM @tbl;",
+            );
+            black_box(db);
+        });
+}
+
+#[divan::bench]
+fn bench_17c_insert_2500_single_rows_into_pk_table(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(new_db_and_session)
+        .bench_local_values(|(db, sid)| {
+            exec_sql(
+                &db,
+                sid,
+                "DECLARE @tbl TABLE (listpos INT IDENTITY(1, 1) NOT NULL, number INT NOT NULL PRIMARY KEY);
+                 DECLARE @i INT = 1;
+                 WHILE @i <= 2500
+                 BEGIN
+                     INSERT INTO @tbl (number) VALUES (@i);
+                     SET @i = @i + 1;
+                 END
+                 SELECT COUNT(*) FROM @tbl;",
+            );
+            black_box(db);
+        });
+}

@@ -3875,3 +3875,74 @@ fn matrix_18_semi_join_shape_probe_and_virtual_table_cache_freshness() {
         .unwrap();
     assert_eq!(missing_cnt.rows[0][0].to_integer_i64(), Some(1));
 }
+
+// ============================================================================
+// Matrix 19: Single-row loop INSERTs into PRIMARY KEY / UNIQUE tables
+//            (regression test for O(N^2) unique checks + cache invalidation)
+// ============================================================================
+#[test]
+fn matrix_19_single_row_pk_loop_inserts_and_invalidation() {
+    let engine = Engine::new();
+
+    // 1. 900 single-row INSERTs inside a WHILE loop into a PRIMARY KEY table variable
+    let qr = exec_batch(
+        &engine,
+        "DECLARE @tbl TABLE (listpos INT IDENTITY(1, 1) NOT NULL, number INT NOT NULL PRIMARY KEY);
+         DECLARE @i INT = 1;
+         WHILE @i <= 900
+         BEGIN
+             INSERT INTO @tbl (number) VALUES (@i);
+             SET @i = @i + 1;
+         END
+         SELECT COUNT(*), MIN(number), MAX(number) FROM @tbl;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(qr.rows[0][0].to_integer_i64(), Some(900));
+    assert_eq!(qr.rows[0][1].to_integer_i64(), Some(1));
+    assert_eq!(qr.rows[0][2].to_integer_i64(), Some(900));
+
+    // 2. Duplicate detection, DELETE/UPDATE invalidation, CHECK-failure non-poisoning, and ROLLBACK safety
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M19_Pk (
+             Id INT NOT NULL PRIMARY KEY,
+             Val INT NOT NULL CHECK (Val > 0)
+         );
+         DECLARE @k INT = 1;
+         WHILE @k <= 50
+         BEGIN
+             INSERT INTO dbo.M19_Pk (Id, Val) VALUES (@k, @k);
+             SET @k = @k + 1;
+         END",
+    )
+    .unwrap();
+
+    // Duplicate fails
+    assert!(exec_batch(&engine, "INSERT INTO dbo.M19_Pk (Id, Val) VALUES (25, 25);").is_err());
+
+    // Failed CHECK does not poison cache for Id=100
+    assert!(exec_batch(&engine, "INSERT INTO dbo.M19_Pk (Id, Val) VALUES (100, -5);").is_err());
+    exec_batch(&engine, "INSERT INTO dbo.M19_Pk (Id, Val) VALUES (100, 100);").unwrap();
+
+    // DELETE invalidates cache -> re-inserting Id=25 succeeds
+    exec_batch(&engine, "DELETE FROM dbo.M19_Pk WHERE Id = 25;").unwrap();
+    exec_batch(&engine, "INSERT INTO dbo.M19_Pk (Id, Val) VALUES (25, 250);").unwrap();
+
+    // UPDATE invalidates cache -> re-inserting old Id=30 succeeds
+    exec_batch(&engine, "UPDATE dbo.M19_Pk SET Id = 300 WHERE Id = 30;").unwrap();
+    exec_batch(&engine, "INSERT INTO dbo.M19_Pk (Id, Val) VALUES (30, 30);").unwrap();
+
+    // ROLLBACK does not leak Id=400 into cache
+    exec_batch(
+        &engine,
+        "BEGIN TRANSACTION;
+         INSERT INTO dbo.M19_Pk (Id, Val) VALUES (400, 400);
+         ROLLBACK TRANSACTION;",
+    )
+    .unwrap();
+    exec_batch(&engine, "INSERT INTO dbo.M19_Pk (Id, Val) VALUES (400, 400);").unwrap();
+
+    let final_cnt = engine.query("SELECT COUNT(*) FROM dbo.M19_Pk;").unwrap();
+    assert_eq!(final_cnt.rows[0][0].to_integer_i64(), Some(53));
+}

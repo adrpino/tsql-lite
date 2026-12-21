@@ -2,8 +2,9 @@
 
 An embedded **SQL Server-compatible T-SQL engine** and **TDS 7.4 wire server** written in pure Rust — designed for millisecond local development, CI integration testing, and embedded/WASM workflows without Docker or a full SQL Server installation.
 
-- **163 / 163** live SQL Server 2022 differential parity checks passing (`./scripts/test-compat.sh`)
+- **Live SQL Server differential parity checks** (`./scripts/test-compat.sh` — 163/163 on SQL Server 2022 before the new `view_columns_metadata_parity` 9-check suite; 194/194 SQL Server 2019-compatible checks verified against live SQL Server 2019)
 - **19 / 19** live `.NET` `Microsoft.Data.SqlClient` + Dapper + EF Core 8 differential checks passing (`./scripts/test-drivers.sh`)
+- **Automated Windows ODBC Driver 17 / 18 CI** (`.github/workflows/windows-odbc.yml` — TLS 1.3/1.2, TDS 8.0 `Encrypt=Strict`, MARS, typed params/tx, non-ASCII `USE`, `GetSchema`)
 - **Zero-copy CoW database cloning & isolated snapshots** (`fork_isolated()`, `CREATE DATABASE ... AS CLONE OF` / `AS SNAPSHOT OF`)
 - **Persistent (`redb` + WAL) or pure in-memory (`--memory`) execution**
 
@@ -12,11 +13,12 @@ An embedded **SQL Server-compatible T-SQL engine** and **TDS 7.4 wire server** w
 ## Highlights
 
 - **T-SQL Language Surface:** `CREATE/ALTER/DROP` tables, views, stored procedures, scalar/inline/multi-statement TVFs, `AFTER` & `INSTEAD OF` DML triggers, database-level DDL triggers (`EVENTDATA()`), `MERGE` (with error `8672`), `PIVOT`/`UNPIVOT`, recursive CTEs (`MAXRECURSION`), `GROUPING SETS`/`ROLLUP`/`CUBE`, window functions (including SQL Server 2022 named `WINDOW` clauses), `FOR JSON`, `FOR XML` + `.value()`/`.exist()`/`.query()`/`.nodes()`/`.modify()`, `OPENJSON`, `OPENXML`, `GENERATE_SERIES`, temporal tables (`FOR SYSTEM_TIME`), and native scalar/table UDTs.
-- **Strict SQL Server Parity:** Exact error-code parity (`103`, `257`, `515`, `529`, `547`, `1054`, `1205`, `1222`, `1505`, `2601`, `2627`, `2628`, `3702`, `3729`, `3906`, `3952`, `3960`, `4512`, `5074`, `8672`, `9400`/`9436`), verbatim `sys.sql_modules` / `OBJECT_DEFINITION()` / `sp_helptext`, `WITH SCHEMABINDING` creation + drop/alter guards, 128-char/116-char identifier limits, and strict XML well-formedness & implicit-conversion enforcement.
+- **Strict SQL Server Parity:** Exact error-code parity (see [Error Parity](docs/error-parity.md)), verbatim `sys.sql_modules` / `OBJECT_DEFINITION()` / `sp_helptext`, `WITH SCHEMABINDING` creation + drop/alter guards, 128-char/116-char identifier limits, and strict XML well-formedness & implicit-conversion enforcement.
+- **Metadata / Catalog Parity:** `sys.columns`, `sys.all_columns`, `sys.view_columns`, and `INFORMATION_SCHEMA.COLUMNS` expose typed view columns (wildcards, joins/`APPLY` nullability, nested views, CTEs, `UNION`, expressions) matching SQL Server 2019 metadata.
 - **Concurrency, Isolation & Lifecycle:** Row-locking table hints (`UPDLOCK`, `ROWLOCK`, `READPAST`, `HOLDLOCK`, `NOLOCK`, `NOWAIT`, `READCOMMITTEDLOCK`, `XLOCK`, `TABLOCK`/`TABLOCKX`), `READ_COMMITTED_SNAPSHOT` (RCSI) & `SNAPSHOT` MVCC isolation with 3-way row merge & error `3960` conflict abort, deadlock detection (`1205`), `ALTER DATABASE ... SET SINGLE_USER WITH ROLLBACK IMMEDIATE` session eviction, and `sp_MSforeachtable`.
 - **Enterprise Governance:** Multi-database isolation, Row-Level Security (`CREATE SECURITY POLICY` `FILTER` & `BLOCK` predicates), Dynamic Data Masking (`MASKED WITH` + `UNMASK`), and `GRANT`/`DENY`/`REVOKE` + `EXECUTE AS`.
 - **Backup & Restore Interoperability:** Native SQL Server 2022 `.bak` (MTF + MDF + LDF) read & write via `BACKUP DATABASE` / `RESTORE DATABASE` (`RESTORE HEADERONLY`, `FILELISTONLY`, `VERIFYONLY`, `WITH REPLACE`, `MOVE`, `FORMAT`/`INIT`), plus T-SQL `.sql` script and DacFx `.bacpac` export/import.
-- **TDS 7.4 Wire Server (`tsql-lite-server`):** TLS 1.3/1.2, MARS (`SMP 0x53`), Transaction Manager (`0x0E`), RPC (`sp_executesql`, `sp_prepare`/`sp_prepexec`/`sp_execute`, cursors, named stored procedures with `OUTPUT` & TVPs), `SqlBulkCopy`, `ATTENTION` cancellation, and SSMS Object Explorer probes.
+- **TDS 7.x / 8.0 Wire Server (`tsql-lite-server`):** TDS 7.2/7.3/7.4 `LOGINACK` negotiation, TDS 8.0 (`Encrypt=Strict`, ALPN `tds/8.0`), TLS 1.3/1.2, atomic MARS (`SMP 0x53`), Transaction Manager (`0x0E`), RPC (`sp_executesql`, `sp_prepare`/`sp_prepexec`/`sp_execute`, cursors, named stored procedures with `OUTPUT` & TVPs), ODBC catalog RPCs (`sp_tables`, 29-column `sp_columns_100` for tables & views, 37-row `sp_datatype_info_100`, `sp_stored_procedures`, `sp_sproc_columns`, `sp_pkeys`), `SqlBulkCopy`, `ATTENTION` cancellation, and SSMS Object Explorer probes.
 
 ---
 
@@ -48,7 +50,7 @@ cargo run --release -p tsql-lite-server --bin tsql-lite-server -- --tls-gen
 cargo run --release -p tsql-lite-server --bin tsql-lite-server -- --memory --tls-gen
 ```
 
-Connect with `Microsoft.Data.SqlClient`, Dapper, EF Core 8, `tiberius`, `sqlcmd`, or SSMS on `localhost:1433`.
+Connect with `Microsoft.Data.SqlClient`, Dapper, EF Core 8, ODBC Driver 17/18 for SQL Server, `tiberius`, `sqlcmd`, or SSMS on `localhost:1433`.
 
 ### WebAssembly (`tsql-lite-wasm`)
 
@@ -81,7 +83,6 @@ wasm-pack build crates/tsql_lite_wasm --target web --out-dir crates/tsql_lite_wa
 - [T-SQL Function Parity Reference](docs/tsql-function-parity.md)
 - [SQL Server Error Parity](docs/error-parity.md)
 - [Docker Guide](docs/docker.md)
-- [FAQ](docs/faq.md)
 
 ---
 

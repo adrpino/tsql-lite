@@ -481,6 +481,59 @@ fn test_sys_view_columns_join_with_alias() {
 }
 
 #[test]
+fn test_sys_columns_view_types_nullability_and_multidb() {
+    let mut e = Engine::new();
+    exec(
+        &mut e,
+        "CREATE TABLE dbo.VcA (Id INT NOT NULL PRIMARY KEY, Name NVARCHAR(50) NOT NULL, Note VARCHAR(80) NULL)",
+    );
+    exec(
+        &mut e,
+        "CREATE TABLE dbo.VcB (BId BIGINT NOT NULL PRIMARY KEY, AId INT NOT NULL, Amt DECIMAL(10, 2) NOT NULL)",
+    );
+    exec(
+        &mut e,
+        "CREATE VIEW dbo.vVcJoin AS SELECT a.Id, a.Name, b.BId, b.Amt FROM dbo.VcA a LEFT JOIN dbo.VcB b ON b.AId = a.Id",
+    );
+
+    // sys.view_columns now reports real types & nullability instead of zeros.
+    let vc = query(
+        &mut e,
+        "SELECT name, system_type_id, precision, scale, is_nullable FROM sys.view_columns WHERE object_id = OBJECT_ID('dbo.vVcJoin') ORDER BY column_id",
+    );
+    assert_eq!(vc.rows.len(), 4);
+    assert_eq!(val(&vc, 0, 0), "Id");
+    assert_eq!(val(&vc, 0, 1), "56"); // int
+    assert_eq!(val(&vc, 0, 4), "0"); // NOT NULL
+    assert_eq!(val(&vc, 3, 0), "Amt");
+    assert_eq!(val(&vc, 3, 1), "106"); // decimal
+    assert_eq!(val(&vc, 3, 2), "10"); // precision
+    assert_eq!(val(&vc, 3, 3), "2"); // scale
+    assert_eq!(val(&vc, 3, 4), "1"); // nullable from LEFT JOIN
+
+    // Multi-database view resolves base table inside its own database.
+    exec(&mut e, "CREATE DATABASE vc_other_db");
+    exec(&mut e, "USE vc_other_db");
+    exec(&mut e, "CREATE TABLE dbo.LocalItems (ItemId INT NOT NULL, Label NVARCHAR(40) NULL)");
+    exec(&mut e, "CREATE VIEW dbo.vLocalItems AS SELECT * FROM dbo.LocalItems");
+    let md = query(
+        &mut e,
+        "SELECT c.column_id, c.name, t.name AS type_name, c.is_nullable
+         FROM sys.columns c
+         JOIN sys.types t ON c.system_type_id = t.system_type_id AND t.user_type_id = t.system_type_id
+         WHERE c.object_id = OBJECT_ID('dbo.vLocalItems')
+         ORDER BY c.column_id",
+    );
+    assert_eq!(md.rows.len(), 2);
+    assert_eq!(val(&md, 0, 1), "ItemId");
+    assert_eq!(val(&md, 0, 2), "int");
+    assert_eq!(val(&md, 0, 3), "0");
+    assert_eq!(val(&md, 1, 1), "Label");
+    assert_eq!(val(&md, 1, 2), "nvarchar");
+    assert_eq!(val(&md, 1, 3), "1");
+}
+
+#[test]
 fn test_sys_index_columns_with_alias() {
     let mut e = Engine::new();
     exec(

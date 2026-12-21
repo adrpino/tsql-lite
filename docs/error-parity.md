@@ -26,7 +26,7 @@ This is what backs supported `THROW` and `RAISERROR` flows when the engine raise
 
 | Area | Current behavior | Parity level | Notes |
 |---|---|---|---|
-| Parse errors | Mapped to SQL Server-style syntax error codes | Partial | `DbError::Parse` currently maps to `102`, but not all parser wording and states match SQL Server exactly. |
+| Parse errors | Specific codes (`131`, `141`, `156`, `183`, `1001`, `1002`, `1033`, `2717`, `2750`, `10713`, `10741`), fallback `102` | Good | `DbError::Parse` maps common SQL Server syntax/limit errors (`156` reserved keyword, `1033` `ORDER BY` in view/CTE, `10713` `MERGE` semicolon, `10741` `TOP`+`OFFSET`, `141` SELECT var+data, `131`/`1001`/`1002`/`183`/`2717`/`2750` type length/precision/scale) and falls back to `102`. |
 | Missing object / schema / trigger / view | Mapped to `208` | Good | Verified 1:1 against SQL Server 2022 (`ExpectErrCode`). |
 | Missing column | Mapped to `207` | Good | Both qualified and unqualified column misses verified 1:1 against SQL Server 2022. |
 | Database missing | Mapped to `911` | Good | Useful for common connection / catalog checks. |
@@ -47,6 +47,10 @@ This is what backs supported `THROW` and `RAISERROR` flows when the engine raise
 | Arithmetic overflow | Mapped to `220` | Good | Common arithmetic overflow parity. |
 | Divide by zero | Mapped to `8134` | Good | Verified 1:1 against SQL Server 2022. |
 | Conversion failure | Mapped to `245` | Good | Verified 1:1 against SQL Server 2022. |
+| `MERGE` duplicate target row match | Mapped to `8672` | Good | Raised when `MERGE` attempts to update or delete the same target row more than once. |
+| Computed column modification | Mapped to `271` | Good | Raised when attempting to modify a computed column. |
+| Insert column/value count mismatch | Mapped to `213` | Good | Raised when column count does not match supplied values. |
+| Procedure parameter type mismatch | Mapped to `214` | Good | Matches SQL Server parameter expectation error. |
 | Cursor not declared | Mapped to `16916` | Good | Cursor-specific error parity exists for the supported path. |
 | Generic semantic errors | Collapsed to `50000` | Partial | Many distinct SQL Server semantic errors are not modeled individually. |
 | Generic execution errors | Collapsed to `50000` | Partial | Broad execution failures share one bucket. |

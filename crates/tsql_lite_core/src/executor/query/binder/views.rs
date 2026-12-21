@@ -44,17 +44,23 @@ pub(super) fn bind_view(
         crate::ast::Statement::Dml(crate::ast::DmlStatement::Select(s)) => {
             executor.execute_select(super::super::plan::RelationalQuery::from_ref(s), ctx)?
         }
-        crate::ast::Statement::WithCte(_) => {
-            let mut temp_cat = catalog.clone_boxed();
-            let mut temp_stor = executor.storage.clone_boxed();
-            let mut script = crate::executor::script::ScriptExecutor {
-                catalog: temp_cat.as_mut(),
-                storage: temp_stor.as_mut(),
-                clock: executor.clock,
-            };
-            match script.execute_ref(view.query.as_ref(), ctx)? {
-                crate::error::StmtOutcome::Ok(Some(res)) => res,
-                _ => crate::executor::result::QueryResult::default(),
+        crate::ast::Statement::WithCte(with_cte) => {
+            if let Some(res) = crate::executor::script::dml::cte::try_execute_readonly_with_cte(
+                with_cte, executor, ctx,
+            )? {
+                res
+            } else {
+                let mut temp_cat = catalog.clone_boxed();
+                let mut temp_stor = executor.storage.clone_boxed();
+                let mut script = crate::executor::script::ScriptExecutor {
+                    catalog: temp_cat.as_mut(),
+                    storage: temp_stor.as_mut(),
+                    clock: executor.clock,
+                };
+                match script.execute_ref(view.query.as_ref(), ctx)? {
+                    crate::error::StmtOutcome::Ok(Some(res)) => res,
+                    _ => crate::executor::result::QueryResult::default(),
+                }
             }
         }
         _ => return Err(DbError::Execution("view query must be SELECT".into())),

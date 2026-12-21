@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::DeleteStmt;
 use crate::error::DbError;
@@ -273,11 +273,19 @@ impl<'a> MutationExecutor<'a> {
             .filter(|i| i.table_id == table_id)
             .map(|i| i.id)
             .collect();
+        let has_index_storage =
+            !table_indexes.is_empty() && self.storage.as_index_storage().is_some();
         let has_dirty = ctx.session.dirty_buffer.is_some();
+        let dirty_key = if has_dirty {
+            Some(format!("{}\x02{}", table.schema_name, table.name))
+        } else {
+            None
+        };
         let mut deleted_rows_for_output = Vec::new();
         let mut output_source_rows = Vec::new();
         let collect_output_source = stmt.output.is_some();
         let mut deleted_rows_for_fk = Vec::new();
+        let mut deleted_values_by_idx: HashMap<usize, Vec<Value>> = HashMap::new();
         let rowcount_limit = rowcount_limit(ctx);
         let mut deleted_indices = HashSet::new();
         let deleted_count = visit_target_rows(
@@ -306,6 +314,9 @@ impl<'a> MutationExecutor<'a> {
                 )?;
                 if has_incoming_fks {
                     deleted_rows_for_fk.push(stored_row.clone());
+                }
+                if has_index_storage {
+                    deleted_values_by_idx.insert(idx, stored_row.values.clone());
                 }
                 crate::executor::temporal::archive_old_row_on_delete(
                     &table,
@@ -343,23 +354,12 @@ impl<'a> MutationExecutor<'a> {
         let mut indices_to_delete: Vec<usize> = deleted_indices.into_iter().collect();
         indices_to_delete.sort_unstable_by(|a, b| b.cmp(a));
 
-        let deleted_values: Vec<Vec<Value>> =
-            if !indices_to_delete.is_empty() && !table_indexes.is_empty() {
-                let rows = self.storage.get_rows(table_id)?;
-                indices_to_delete
-                    .iter()
-                    .filter_map(|&idx| rows.get(idx).map(|r| r.values.clone()))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
-        for (i, idx) in indices_to_delete.iter().enumerate() {
+        for idx in &indices_to_delete {
             self.storage.delete_row(table_id, *idx)?;
 
-            if !table_indexes.is_empty() {
+            if has_index_storage {
                 if let Some(index_storage) = self.storage.as_index_storage_mut() {
-                    if let Some(values) = deleted_values.get(i) {
+                    if let Some(values) = deleted_values_by_idx.get(idx) {
                         for &idx_id in &table_indexes {
                             if let Some(bi) = index_storage.get_index_mut(table_id, idx_id) {
                                 let _ = bi.delete(*idx, values);
@@ -369,9 +369,8 @@ impl<'a> MutationExecutor<'a> {
                 }
             }
 
-            if has_dirty {
-                let dirty_key = format!("{}\x02{}", table.schema_name, table.name);
-                self.push_dirty_delete(ctx, &dirty_key, *idx);
+            if let Some(ref key) = dirty_key {
+                self.push_dirty_delete(ctx, key, *idx);
             }
         }
 

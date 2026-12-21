@@ -187,10 +187,7 @@ impl<'a> MutationExecutor<'a> {
             .collect();
         let mut next_row_index =
             if !table_indexes.is_empty() && self.storage.as_index_storage_mut().is_some() {
-                self.storage
-                    .get_rows(table_id)
-                    .map(|r| r.len())
-                    .unwrap_or(0)
+                self.storage.row_count(table_id).unwrap_or(0)
             } else {
                 0
             };

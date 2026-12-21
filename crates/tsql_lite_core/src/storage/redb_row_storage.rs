@@ -51,6 +51,37 @@ impl Storage for RedbStorage {
         }
     }
 
+    fn row_count(&self, table_id: u32) -> Result<usize, DbError> {
+        let db = self.db()?;
+        let read_txn = db
+            .begin_read()
+            .map_err(|e| Self::storage_err("failed to begin read txn", e))?;
+        let meta = read_txn
+            .open_table(TABLE_META)
+            .map_err(|e| Self::storage_err("failed to open meta table", e))?;
+        if let Some(next_idx) = meta
+            .get(table_id)
+            .map_err(|e| Self::storage_err("failed to read next row index", e))?
+        {
+            return Ok(next_idx.value() as usize);
+        }
+        let table = read_txn
+            .open_table(ROWS_TABLE)
+            .map_err(|e| Self::storage_err("failed to open table", e))?;
+        let count = if let Some(next_table_id) = table_id.checked_add(1) {
+            table
+                .range((table_id, 0)..(next_table_id, 0))
+                .map_err(|e| Self::storage_err("failed to scan range", e))?
+                .count()
+        } else {
+            table
+                .range((table_id, 0)..)
+                .map_err(|e| Self::storage_err("failed to scan range", e))?
+                .count()
+        };
+        Ok(count)
+    }
+
     fn insert_row(&mut self, table_id: u32, row: StoredRow) -> Result<(), DbError> {
         let db = self.db()?;
         Self::with_write_txn(db, |write_txn| {

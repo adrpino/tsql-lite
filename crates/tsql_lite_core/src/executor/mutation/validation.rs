@@ -9,9 +9,10 @@ pub(crate) use checks::{
     enforce_checks_on_row, validate_check_constraint_on_rows, validate_row_against_table,
 };
 pub(crate) use foreign_keys::{
-    collect_incoming_foreign_keys, enforce_foreign_keys_on_delete_batch,
-    enforce_foreign_keys_on_insert, enforce_foreign_keys_on_update,
-    enforce_foreign_keys_on_update_with_plan, validate_fk_set_default_columns,
+    collect_incoming_foreign_keys, collect_outgoing_foreign_keys,
+    enforce_foreign_keys_on_delete_batch, enforce_foreign_keys_on_insert,
+    enforce_foreign_keys_on_update, enforce_foreign_keys_on_update_with_plan,
+    enforce_outgoing_foreign_keys_on_update, validate_fk_set_default_columns,
     validate_foreign_key_on_rows, ForeignKeyBatchValidator,
 };
 pub(crate) use padding::{apply_ansi_padding, enforce_string_length};

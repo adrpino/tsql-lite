@@ -15,9 +15,10 @@ use super::query_source::{
 use super::output::{build_output_result_with_context, validate_output_target_alias};
 use super::shared::{extract_output_source_context, rowcount_limit, visit_target_rows};
 use super::validation::{
-    apply_assignments, collect_incoming_foreign_keys, enforce_checks_on_row,
-    enforce_foreign_keys_on_insert, enforce_foreign_keys_on_update_with_plan,
-    validate_row_against_table, UniqueBatchValidator, UniqueIndexBatchValidator,
+    apply_assignments, collect_incoming_foreign_keys, collect_outgoing_foreign_keys,
+    enforce_checks_on_row, enforce_foreign_keys_on_update_with_plan,
+    enforce_outgoing_foreign_keys_on_update, validate_row_against_table, UniqueBatchValidator,
+    UniqueIndexBatchValidator,
 };
 use super::MutationExecutor;
 
@@ -298,7 +299,7 @@ impl<'a> MutationExecutor<'a> {
 
         let collect_rows = stmt.output.is_some() || has_after_triggers;
         let incoming_fks = collect_incoming_foreign_keys(&table, self.catalog)?;
-        let has_outgoing_fks = table.foreign_keys.iter().any(|fk| fk.enabled);
+        let outgoing_fks = collect_outgoing_foreign_keys(&table)?;
         let has_checks =
             !table.check_constraints.is_empty() || table.columns.iter().any(|c| c.check.is_some());
         crate::executor::security::check_object_permission(
@@ -445,8 +446,15 @@ impl<'a> MutationExecutor<'a> {
                     )?;
                 }
                 validate_row_against_table(&table, &new_row.values)?;
-                if has_outgoing_fks {
-                    enforce_foreign_keys_on_insert(&table, self.catalog, self.storage, &new_row)?;
+                if !outgoing_fks.is_empty() {
+                    enforce_outgoing_foreign_keys_on_update(
+                        &table,
+                        &outgoing_fks,
+                        self.catalog,
+                        self.storage,
+                        stored_row,
+                        &new_row,
+                    )?;
                 }
                 if has_checks {
                     enforce_checks_on_row(

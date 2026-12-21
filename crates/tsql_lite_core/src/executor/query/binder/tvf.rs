@@ -445,19 +445,27 @@ pub(super) fn bind_inline_tvf(
                 executor.execute_select((*query).into(), ctx)?
             }
             crate::ast::FunctionBody::InlineTableWithCte(with_cte) => {
-                let mut scratch_catalog = catalog.clone_boxed();
-                let mut scratch_storage = storage.clone_boxed();
-                let mut script_exec = crate::executor::script::ScriptExecutor {
-                    catalog: scratch_catalog.as_mut(),
-                    storage: scratch_storage.as_mut(),
-                    clock,
-                };
-                match script_exec.execute(crate::ast::Statement::WithCte(with_cte), ctx)? {
-                    crate::error::StmtOutcome::Ok(Some(res)) => res,
-                    _ => {
-                        return Err(DbError::Execution(
-                            "inline table function CTE produced no result".into(),
-                        ))
+                if let Some(res) =
+                    crate::executor::script::dml::cte::try_execute_readonly_with_cte(
+                        &with_cte, executor, ctx,
+                    )?
+                {
+                    res
+                } else {
+                    let mut scratch_catalog = catalog.clone_boxed();
+                    let mut scratch_storage = storage.clone_boxed();
+                    let mut script_exec = crate::executor::script::ScriptExecutor {
+                        catalog: scratch_catalog.as_mut(),
+                        storage: scratch_storage.as_mut(),
+                        clock,
+                    };
+                    match script_exec.execute(crate::ast::Statement::WithCte(with_cte), ctx)? {
+                        crate::error::StmtOutcome::Ok(Some(res)) => res,
+                        _ => {
+                            return Err(DbError::Execution(
+                                "inline table function CTE produced no result".into(),
+                            ))
+                        }
                     }
                 }
             }

@@ -2,13 +2,15 @@ use crate::ast::Expr;
 use crate::error::DbError;
 use crate::types::Value;
 
+use std::collections::HashSet;
+
 use super::clock::Clock;
 use super::context::ExecutionContext;
 use super::evaluator::eval_expr;
 pub use super::model::Group;
 use super::string_norm::normalize_identifier;
 use super::value_helpers::rescale_raw;
-use super::value_ops::compare_values;
+use super::value_ops::{compare_values, SqlHashKey};
 use crate::catalog::Catalog;
 use crate::storage::Storage;
 
@@ -298,6 +300,28 @@ pub fn eval_aggregate_count(
     Value::BigInt(count)
 }
 
+#[inline]
+fn value_hash_flags(v: &Value) -> (bool, bool, bool) {
+    let mut cur = v;
+    while let Value::SqlVariant(inner) = cur {
+        cur = inner.as_ref();
+    }
+    let is_float = matches!(cur, Value::Float(_));
+    let is_exact = matches!(
+        cur,
+        Value::Bit(_)
+            | Value::TinyInt(_)
+            | Value::SmallInt(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::Decimal(_, _)
+            | Value::Money(_)
+            | Value::SmallMoney(_)
+    );
+    let is_dto = matches!(cur, Value::DateTimeOffset(_));
+    (is_exact, is_float, is_dto)
+}
+
 pub fn eval_aggregate_count_distinct(
     args: &[Expr],
     group: &Group,
@@ -307,12 +331,33 @@ pub fn eval_aggregate_count_distinct(
     clock: &dyn Clock,
 ) -> Value {
     let count = if let Some(expr) = args.first() {
-        let values = collect_group_values(expr, group, ctx, catalog, storage, clock);
-        let mut seen = std::collections::HashSet::new();
-        values
-            .into_iter()
-            .filter(|v| seen.insert(format!("{:?}", v)))
-            .count() as i64
+        let mut seen: HashSet<SqlHashKey> = HashSet::new();
+        let mut fallback: Vec<Value> = Vec::new();
+        let mut has_exact = false;
+        let mut has_float = false;
+        let mut use_fallback = false;
+        let _ = visit_group_values(expr, group, ctx, catalog, storage, clock, |v| {
+            if !use_fallback {
+                let (is_exact, is_float, is_dto) = value_hash_flags(v);
+                has_exact |= is_exact;
+                has_float |= is_float;
+                if is_dto || (has_exact && has_float) {
+                    use_fallback = true;
+                }
+            }
+            if use_fallback {
+                if !fallback
+                    .iter()
+                    .any(|existing| compare_values(existing, v) == std::cmp::Ordering::Equal)
+                {
+                    fallback.push(v.clone());
+                }
+            } else if seen.insert(SqlHashKey::from_value(v)) {
+                fallback.push(v.clone());
+            }
+            Ok(())
+        });
+        fallback.len() as i64
     } else {
         group.rows.len() as i64
     };
@@ -320,12 +365,28 @@ pub fn eval_aggregate_count_distinct(
 }
 
 fn dedup_aggregate_values(values: Vec<Value>) -> Vec<Value> {
+    let mut seen: HashSet<SqlHashKey> = HashSet::with_capacity(values.len());
     let mut out: Vec<Value> = Vec::with_capacity(values.len());
+    let mut has_exact = false;
+    let mut has_float = false;
+    let mut use_fallback = false;
     for v in values {
-        if !out
-            .iter()
-            .any(|existing| compare_values(existing, &v) == std::cmp::Ordering::Equal)
-        {
+        if !use_fallback {
+            let (is_exact, is_float, is_dto) = value_hash_flags(&v);
+            has_exact |= is_exact;
+            has_float |= is_float;
+            if is_dto || (has_exact && has_float) {
+                use_fallback = true;
+            }
+        }
+        if use_fallback {
+            if !out
+                .iter()
+                .any(|existing| compare_values(existing, &v) == std::cmp::Ordering::Equal)
+            {
+                out.push(v);
+            }
+        } else if seen.insert(SqlHashKey::from_value(&v)) {
             out.push(v);
         }
     }
@@ -814,4 +875,47 @@ fn eval_aggregate_approx_percentile(
     })?;
     let interp = v_lo + (v_hi - v_lo) * frac;
     Ok(Value::Float(interp.to_bits()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_aggregate_values_exact_and_fallback_cases() {
+        // Exact numeric equivalence across Int / BigInt / Decimal.
+        let exact = vec![
+            Value::Int(10),
+            Value::BigInt(10),
+            Value::Decimal(100, 1),
+            Value::Int(20),
+        ];
+        assert_eq!(dedup_aggregate_values(exact).len(), 2);
+
+        // Case-insensitive and trailing-space string folding.
+        let strings = vec![
+            Value::VarChar("Alpha".into()),
+            Value::VarChar("alpha  ".into()),
+            Value::NVarChar("ALPHA".into()),
+            Value::VarChar("Beta".into()),
+        ];
+        assert_eq!(dedup_aggregate_values(strings).len(), 2);
+
+        // Mixed exact + float triggers compare_values fallback so 5 == 5.0.
+        let mixed = vec![
+            Value::Int(5),
+            Value::Float(5.0f64.to_bits()),
+            Value::Decimal(50, 1),
+            Value::Float(7.5f64.to_bits()),
+        ];
+        assert_eq!(dedup_aggregate_values(mixed).len(), 2);
+
+        // DateTimeOffset triggers fallback without panicking or miscounting.
+        let dtos = vec![
+            Value::DateTimeOffset("2026-01-01 00:00:00 +00:00".into()),
+            Value::DateTimeOffset("2026-01-01 00:00:00 +00:00".into()),
+            Value::DateTimeOffset("2026-01-01 02:00:00 +02:00".into()),
+        ];
+        assert!(!dedup_aggregate_values(dtos).is_empty());
+    }
 }

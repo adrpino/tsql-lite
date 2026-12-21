@@ -1,6 +1,6 @@
 # tsql-lite Compatibility Matrix
 
-High-level status scoreboard as of **`v0.3.38`**.
+High-level status scoreboard as of **`v0.3.39`**.
 
 ## Legend
 

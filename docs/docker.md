@@ -91,6 +91,6 @@ if (Convert.ToInt32(value) != 1)
 `linux/arm64`) to `ghcr.io/adrpino/tsql-lite` using native runners (no QEMU
 emulation):
 
-- `ghcr.io/adrpino/tsql-lite:<semver>` (e.g. `0.3.38`)
+- `ghcr.io/adrpino/tsql-lite:<semver>` (e.g. `0.3.39`)
 - `ghcr.io/adrpino/tsql-lite:sha-<short>`
 - `ghcr.io/adrpino/tsql-lite:latest`

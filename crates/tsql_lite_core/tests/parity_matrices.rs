@@ -3946,3 +3946,204 @@ fn matrix_19_single_row_pk_loop_inserts_and_invalidation() {
     let final_cnt = engine.query("SELECT COUNT(*) FROM dbo.M19_Pk;").unwrap();
     assert_eq!(final_cnt.rows[0][0].to_integer_i64(), Some(53));
 }
+
+// ============================================================================
+// Matrix 20: DML & Query Cliff Regressions (v0.3.47)
+//            Covers indexed DELETE, OFFSET/FETCH, DISTINCT aggregates,
+//            outgoing FK skip on UPDATE, MERGE hash join + fallback,
+//            window+subquery RowContext fork, and read-only CTE views/iTVFs.
+// ============================================================================
+#[test]
+fn matrix_20_dml_query_cliff_regressions() {
+    let engine = Engine::new();
+
+    // 1. Indexed DELETE removes only target row without losing other rows.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M20_Del (Id INT PRIMARY KEY, Val INT NOT NULL);
+         CREATE INDEX IX_M20_Del_Val ON dbo.M20_Del (Val);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 200)
+         INSERT INTO dbo.M20_Del (Id, Val) SELECT n, n * 10 FROM N OPTION (MAXRECURSION 0);
+         DELETE FROM dbo.M20_Del WHERE Id = 100;",
+    )
+    .unwrap();
+    let del_chk = engine
+        .query("SELECT COUNT(*), SUM(CASE WHEN Id = 100 THEN 1 ELSE 0 END) FROM dbo.M20_Del;")
+        .unwrap();
+    assert_eq!(del_chk.rows[0][0].to_integer_i64(), Some(199));
+    assert_eq!(del_chk.rows[0][1].to_integer_i64(), Some(0));
+
+    // 2. OFFSET / FETCH slicing, OFFSET past end, and FETCH <= 0 Msg 10744.
+    let page = engine
+        .query("SELECT Id FROM dbo.M20_Del ORDER BY Id OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY;")
+        .unwrap();
+    let page_ids: Vec<i64> = page
+        .rows
+        .iter()
+        .map(|r| r[0].to_integer_i64().unwrap())
+        .collect();
+    assert_eq!(page_ids, vec![11, 12, 13, 14, 15]);
+    let empty_page = engine
+        .query("SELECT Id FROM dbo.M20_Del ORDER BY Id OFFSET 500 ROWS FETCH NEXT 5 ROWS ONLY;")
+        .unwrap();
+    assert!(empty_page.rows.is_empty());
+    assert!(engine
+        .query("SELECT Id FROM dbo.M20_Del ORDER BY Id OFFSET 0 ROWS FETCH NEXT 0 ROWS ONLY;")
+        .is_err());
+
+    // 3. DISTINCT aggregates (COUNT/SUM/AVG/STDEV) including string case/trailing-space folding.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M20_Agg (Val INT NOT NULL, Tag VARCHAR(20) NOT NULL);
+         INSERT INTO dbo.M20_Agg (Val, Tag) VALUES
+             (10, 'One'), (10, 'one  '), (20, 'TWO'), (30, 'Two'), (30, 'Three');",
+    )
+    .unwrap();
+    let agg = engine
+        .query(
+            "SELECT COUNT(DISTINCT Val), SUM(DISTINCT Val), AVG(DISTINCT Val), COUNT(DISTINCT Tag)
+             FROM dbo.M20_Agg;",
+        )
+        .unwrap();
+    assert_eq!(agg.rows[0][0].to_integer_i64(), Some(3));
+    assert_eq!(agg.rows[0][1].to_integer_i64(), Some(60));
+    assert_eq!(agg.rows[0][2].to_integer_i64(), Some(20));
+    assert_eq!(agg.rows[0][3].to_integer_i64(), Some(3));
+
+    // 4. UPDATE on child table: non-FK update succeeds; valid FK update succeeds; invalid FK fails.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M20_Parent (Id INT PRIMARY KEY);
+         INSERT INTO dbo.M20_Parent VALUES (1), (2);
+         CREATE TABLE dbo.M20_Child (
+             Id INT PRIMARY KEY,
+             ParentId INT NOT NULL,
+             Note VARCHAR(20) NOT NULL,
+             CONSTRAINT FK_M20_Child_Parent FOREIGN KEY (ParentId) REFERENCES dbo.M20_Parent(Id)
+         );
+         INSERT INTO dbo.M20_Child VALUES (10, 1, 'old'), (11, 2, 'old');",
+    )
+    .unwrap();
+    exec_batch(&engine, "UPDATE dbo.M20_Child SET Note = 'new';").unwrap();
+    exec_batch(
+        &engine,
+        "UPDATE dbo.M20_Child SET ParentId = 2 WHERE Id = 10;",
+    )
+    .unwrap();
+    assert!(exec_batch(
+        &engine,
+        "UPDATE dbo.M20_Child SET ParentId = 999 WHERE Id = 10;"
+    )
+    .is_err());
+
+    // 5. MERGE hash join: MATCHED UPDATE/DELETE, NOT MATCHED INSERT, NOT MATCHED BY SOURCE DELETE,
+    //    NULL non-match, residual ON predicate, Error 8672 duplicate match, and non-equi fallback.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M20_MT (Id INT NULL, Val INT NOT NULL);
+         CREATE TABLE dbo.M20_MS (Id INT NULL, Val INT NOT NULL);
+         INSERT INTO dbo.M20_MT VALUES (1, 10), (2, 20), (3, 30), (NULL, 99);
+         INSERT INTO dbo.M20_MS VALUES (2, 200), (3, -1), (4, 400), (NULL, 88);
+         MERGE INTO dbo.M20_MT AS t
+         USING dbo.M20_MS AS s
+         ON t.Id = s.Id
+         WHEN MATCHED AND s.Val < 0 THEN DELETE
+         WHEN MATCHED THEN UPDATE SET t.Val = s.Val
+         WHEN NOT MATCHED THEN INSERT (Id, Val) VALUES (s.Id, s.Val)
+         WHEN NOT MATCHED BY SOURCE THEN DELETE;",
+    )
+    .unwrap();
+    let merged = engine
+        .query("SELECT Id, Val FROM dbo.M20_MT ORDER BY Id;")
+        .unwrap();
+    assert_eq!(merged.rows.len(), 3);
+    assert!(merged.rows[0][0].is_null());
+    assert_eq!(merged.rows[0][1].to_integer_i64(), Some(88));
+    assert_eq!(merged.rows[1][0].to_integer_i64(), Some(2));
+    assert_eq!(merged.rows[1][1].to_integer_i64(), Some(200));
+    assert_eq!(merged.rows[2][0].to_integer_i64(), Some(4));
+    assert_eq!(merged.rows[2][1].to_integer_i64(), Some(400));
+
+    // Duplicate match triggers Error 8672 under hash join path.
+    exec_batch(&engine, "INSERT INTO dbo.M20_MS VALUES (2, 999);").unwrap();
+    let dup_err = exec_batch(
+        &engine,
+        "MERGE INTO dbo.M20_MT AS t
+         USING dbo.M20_MS AS s
+         ON t.Id = s.Id
+         WHEN MATCHED THEN UPDATE SET t.Val = s.Val;",
+    );
+    assert!(
+        dup_err.is_err(),
+        "duplicate MERGE source match must fail with Error 8672"
+    );
+
+    // Equi + residual predicate in ON.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M20_MT2 (Id INT NOT NULL, Ver INT NOT NULL, Val INT NOT NULL);
+         CREATE TABLE dbo.M20_MS2 (Id INT NOT NULL, Ver INT NOT NULL, Val INT NOT NULL);
+         INSERT INTO dbo.M20_MT2 VALUES (1, 1, 10), (2, 5, 20);
+         INSERT INTO dbo.M20_MS2 VALUES (1, 2, 100), (2, 1, 200);
+         MERGE INTO dbo.M20_MT2 AS t
+         USING dbo.M20_MS2 AS s
+         ON t.Id = s.Id AND s.Ver > t.Ver
+         WHEN MATCHED THEN UPDATE SET t.Val = s.Val;",
+    )
+    .unwrap();
+    let res_merge = engine
+        .query("SELECT Id, Val FROM dbo.M20_MT2 ORDER BY Id;")
+        .unwrap();
+    assert_eq!(res_merge.rows[0][1].to_integer_i64(), Some(100));
+    assert_eq!(res_merge.rows[1][1].to_integer_i64(), Some(20));
+
+    // 6. Window function combined with scalar subquery preserves all window values.
+    let win_sub = engine
+        .query(
+            "SELECT Id, ROW_NUMBER() OVER (ORDER BY Id) AS rn, (SELECT 42) AS k
+             FROM dbo.M20_Del
+             WHERE Id <= 20
+             ORDER BY Id;",
+        )
+        .unwrap();
+    assert_eq!(win_sub.rows.len(), 20);
+    for (idx, row) in win_sub.rows.iter().enumerate() {
+        assert_eq!(row[1].to_integer_i64(), Some((idx + 1) as i64));
+        assert_eq!(row[2].to_integer_i64(), Some(42));
+    }
+
+    // 7. Read-only WITH CTE view, recursive CTE view, and InlineTableWithCte TVF via CROSS APPLY.
+    exec_batch(
+        &engine,
+        "CREATE VIEW dbo.v_M20_Cte AS
+         WITH c AS (SELECT Id, Val FROM dbo.M20_Del WHERE Id <= 5)
+         SELECT Id, Val FROM c;
+         GO
+         CREATE VIEW dbo.v_M20_RecCte AS
+         WITH n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5)
+         SELECT x FROM n;
+         GO
+         CREATE FUNCTION dbo.tvf_M20_Cte(@cap INT)
+         RETURNS TABLE AS RETURN (
+             WITH c AS (SELECT Id FROM dbo.M20_Del WHERE Id <= @cap)
+             SELECT Id FROM c
+         );",
+    )
+    .unwrap();
+    let v_res = engine
+        .query("SELECT COUNT(*) FROM dbo.v_M20_Cte;")
+        .unwrap();
+    assert_eq!(v_res.rows[0][0].to_integer_i64(), Some(5));
+    let vr_res = engine
+        .query("SELECT SUM(x) FROM dbo.v_M20_RecCte;")
+        .unwrap();
+    assert_eq!(vr_res.rows[0][0].to_integer_i64(), Some(15));
+    let tvf_res = engine
+        .query(
+            "SELECT COUNT(*)
+             FROM dbo.M20_Parent p
+             CROSS APPLY dbo.tvf_M20_Cte(p.Id) f;",
+        )
+        .unwrap();
+    assert_eq!(tvf_res.rows[0][0].to_integer_i64(), Some(3));
+}

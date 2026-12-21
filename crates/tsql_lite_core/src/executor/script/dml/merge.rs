@@ -96,6 +96,7 @@ impl<'a> ScriptExecutor<'a> {
             (rows, Vec::new())
         };
         let mut source_matched_to_target = vec![false; source_rows.len()];
+        let mut target_matched_to_source = vec![false; target_rows.len()];
         let mut updated_target_rows = target_rows.clone();
         let mut merge_output_rows: Vec<crate::executor::mutation::MergeOutputRow> = Vec::new();
         let mut inserted_rows_for_trigger = Vec::new();
@@ -113,6 +114,7 @@ impl<'a> ScriptExecutor<'a> {
             self.storage,
             self.clock,
             &mut source_matched_to_target,
+            &mut target_matched_to_source,
             &mut updated_target_rows,
             &mut merge_output_rows,
             &mut inserted_rows_for_trigger,
@@ -141,9 +143,8 @@ impl<'a> ScriptExecutor<'a> {
             stmt,
             &target_table,
             &target_alias,
-            &source_table_def,
-            &source_rows,
             &target_rows,
+            &target_matched_to_source,
             ctx,
             self.catalog,
             self.storage,

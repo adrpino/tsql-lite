@@ -1,13 +1,18 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use crate::ast::{MergeSource, MergeStmt};
 use crate::catalog::Catalog;
 use crate::catalog::{ColumnDef, TableDef};
 use crate::error::DbError;
 use crate::executor::clock::Clock;
 use crate::executor::context::ExecutionContext;
+use crate::executor::joins::{eval_key, split_equi_join_conditions};
 use crate::executor::model::{ContextTable, JoinedRow};
 use crate::executor::mutation::MergeOutputRow;
 use crate::executor::query::plan::RelationalQuery;
 use crate::executor::query::QueryExecutor;
+use crate::executor::value_ops::SqlHashKey;
 use crate::storage::{Storage, StoredRow};
 use crate::types::Value;
 
@@ -163,21 +168,6 @@ pub(crate) fn merge_source_rows(
             Ok((table_def, result.rows))
         }
     }
-}
-
-pub(crate) fn merge_target_context(
-    table: &TableDef,
-    alias: String,
-    row: StoredRow,
-    storage_index: Option<usize>,
-) -> JoinedRow {
-    vec![ContextTable {
-        table: std::sync::Arc::new(table.clone()),
-        alias: std::sync::Arc::from(alias),
-        row: Some(std::sync::Arc::new(row)),
-        storage_index,
-        source_aliases: Vec::new(),
-    }]
 }
 
 pub(crate) fn merge_source_context(
@@ -455,6 +445,122 @@ pub(crate) fn merge_apply_insert_action(
     Ok(temp_row)
 }
 
+#[inline]
+fn merge_key_family(v: &Value) -> Option<u8> {
+    let mut cur = v;
+    while let Value::SqlVariant(inner) = cur {
+        cur = inner.as_ref();
+    }
+    match cur {
+        Value::Null => Some(0),
+        Value::Bit(_)
+        | Value::TinyInt(_)
+        | Value::SmallInt(_)
+        | Value::Int(_)
+        | Value::BigInt(_)
+        | Value::Decimal(_, _)
+        | Value::Money(_)
+        | Value::SmallMoney(_) => Some(1),
+        Value::Float(_) => Some(2),
+        Value::Char(_) | Value::VarChar(_) | Value::NChar(_) | Value::NVarChar(_) => Some(3),
+        Value::Date(_)
+        | Value::Time(_)
+        | Value::DateTime(_)
+        | Value::DateTime2(_)
+        | Value::SmallDateTime(_) => Some(4),
+        Value::Binary(_) | Value::VarBinary(_) => Some(5),
+        Value::UniqueIdentifier(_) => Some(6),
+        Value::DateTimeOffset(_) | Value::Vector(_) | Value::SqlVariant(_) => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_apply_matched_pair(
+    stmt: &MergeStmt,
+    target_table: &TableDef,
+    target_row: &StoredRow,
+    target_idx: usize,
+    combined_ctx: &JoinedRow,
+    target_modified: &mut bool,
+    ctx: &mut ExecutionContext<'_>,
+    catalog: &mut dyn Catalog,
+    storage: &mut dyn Storage,
+    clock: &dyn Clock,
+    updated_target_rows: &mut [StoredRow],
+    merge_output_rows: &mut Vec<MergeOutputRow>,
+    inserted_rows_for_trigger: &mut Vec<StoredRow>,
+    deleted_rows_for_trigger: &mut Vec<StoredRow>,
+) -> Result<(), DbError> {
+    for when_clause in &stmt.when_clauses {
+        if !matches!(when_clause.when, crate::ast::MergeWhen::Matched) {
+            continue;
+        }
+        if let Some(cond) = &when_clause.condition {
+            let cond_val = crate::executor::evaluator::eval_predicate(
+                cond,
+                combined_ctx,
+                ctx,
+                catalog,
+                storage,
+                clock,
+            )?;
+            if !cond_val {
+                continue;
+            }
+        }
+
+        if *target_modified {
+            return Err(DbError::Execution(
+                "The MERGE statement attempted to UPDATE or DELETE the same row more than once. This happens when a target row matches more than one source row. (Error 8672)".into(),
+            ));
+        }
+        *target_modified = true;
+
+        match &when_clause.action {
+            crate::ast::MergeAction::Update { assignments } => {
+                merge_apply_update_action(
+                    stmt,
+                    target_table,
+                    ctx,
+                    catalog,
+                    storage,
+                    clock,
+                    combined_ctx,
+                    target_row,
+                    assignments,
+                    updated_target_rows,
+                    target_idx,
+                    merge_output_rows,
+                    inserted_rows_for_trigger,
+                    deleted_rows_for_trigger,
+                )?;
+            }
+            crate::ast::MergeAction::Delete => {
+                merge_apply_delete_action(
+                    stmt,
+                    target_table,
+                    ctx,
+                    catalog,
+                    storage,
+                    clock,
+                    target_row,
+                    updated_target_rows,
+                    target_idx,
+                    merge_output_rows,
+                    deleted_rows_for_trigger,
+                )?;
+            }
+            _ => {
+                return Err(DbError::Execution(
+                    "Invalid action for NOT MATCHED BY SOURCE".into(),
+                ));
+            }
+        }
+        break;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn merge_process_matched_phase(
     stmt: &MergeStmt,
@@ -468,35 +574,227 @@ pub(crate) fn merge_process_matched_phase(
     storage: &mut dyn Storage,
     clock: &dyn Clock,
     source_matched_to_target: &mut [bool],
+    target_matched_to_source: &mut [bool],
     updated_target_rows: &mut [StoredRow],
     merge_output_rows: &mut Vec<MergeOutputRow>,
     inserted_rows_for_trigger: &mut Vec<StoredRow>,
     deleted_rows_for_trigger: &mut Vec<StoredRow>,
 ) -> Result<(), DbError> {
     let source_alias = merge_source_alias(stmt)?;
+    let target_table_arc = Arc::new(target_table.clone());
+    let target_alias_arc: Arc<str> = Arc::from(target_alias);
+    let source_table_arc = Arc::new(source_table_def.clone());
+    let source_alias_arc: Arc<str> = Arc::from(source_alias.as_str());
 
+    let target_shape = vec![ContextTable {
+        table: Arc::clone(&target_table_arc),
+        alias: Arc::clone(&target_alias_arc),
+        row: None,
+        storage_index: None,
+        source_aliases: Vec::new(),
+    }];
+    let source_shape = vec![ContextTable {
+        table: Arc::clone(&source_table_arc),
+        alias: Arc::clone(&source_alias_arc),
+        row: None,
+        storage_index: None,
+        source_aliases: Vec::new(),
+    }];
+
+    // Pre-wrap source rows once so neither the hash build nor probe re-clones row vectors.
+    let source_arcs: Vec<Arc<StoredRow>> = source_rows
+        .iter()
+        .map(|vals| {
+            Arc::new(StoredRow {
+                values: vals.clone(),
+                deleted: false,
+            })
+        })
+        .collect();
+
+    // Fast path: hash-join equi-join ON predicates in O(T + S) instead of O(T * S).
+    if let Some((target_keys, source_keys, residual)) =
+        split_equi_join_conditions(&stmt.on_condition, &target_shape, &source_shape)
+    {
+        let mut key_families: Vec<u8> = vec![0; source_keys.len()];
+        let mut can_hash = true;
+        let mut source_map: HashMap<Vec<SqlHashKey>, Vec<usize>> =
+            HashMap::with_capacity(source_arcs.len());
+        let mut probe_source_ctx = source_shape.clone();
+
+        for (s_idx, s_arc) in source_arcs.iter().enumerate() {
+            probe_source_ctx[0].row = Some(Arc::clone(s_arc));
+            probe_source_ctx[0].storage_index = Some(s_idx);
+            let raw_key = eval_key(&source_keys, &probe_source_ctx, ctx, catalog, storage, clock)?;
+            let mut has_null = false;
+            let mut hash_key = Vec::with_capacity(raw_key.len());
+            for (k_idx, val) in raw_key.iter().enumerate() {
+                let Some(fam) = merge_key_family(val) else {
+                    can_hash = false;
+                    break;
+                };
+                if fam == 0 {
+                    has_null = true;
+                    break;
+                }
+                if key_families[k_idx] == 0 {
+                    key_families[k_idx] = fam;
+                } else if key_families[k_idx] != fam {
+                    can_hash = false;
+                    break;
+                }
+                hash_key.push(SqlHashKey::from_value(val));
+            }
+            if !can_hash {
+                break;
+            }
+            if !has_null {
+                source_map.entry(hash_key).or_default().push(s_idx);
+            }
+        }
+
+        if can_hash {
+            let mut probe_target_ctx = target_shape.clone();
+            let mut combined_ctx = vec![target_shape[0].clone(), source_shape[0].clone()];
+            let mut target_hash_key = Vec::with_capacity(target_keys.len());
+
+            for (i, target_row) in target_rows.iter().enumerate() {
+                if target_row.deleted {
+                    continue;
+                }
+                let t_arc = Arc::new(target_row.clone());
+                probe_target_ctx[0].row = Some(Arc::clone(&t_arc));
+                probe_target_ctx[0].storage_index = Some(i);
+                let raw_t_key =
+                    eval_key(&target_keys, &probe_target_ctx, ctx, catalog, storage, clock)?;
+
+                let mut has_null = false;
+                let mut fam_ok = true;
+                target_hash_key.clear();
+                for (k_idx, val) in raw_t_key.iter().enumerate() {
+                    let Some(fam) = merge_key_family(val) else {
+                        fam_ok = false;
+                        break;
+                    };
+                    if fam == 0 {
+                        has_null = true;
+                        break;
+                    }
+                    if key_families[k_idx] != 0 && key_families[k_idx] != fam {
+                        fam_ok = false;
+                        break;
+                    }
+                    target_hash_key.push(SqlHashKey::from_value(val));
+                }
+                if has_null {
+                    continue;
+                }
+
+                let mut target_modified = false;
+                combined_ctx[0].row = Some(t_arc);
+                combined_ctx[0].storage_index = Some(i);
+
+                if fam_ok {
+                    if let Some(matches) = source_map.get(&target_hash_key) {
+                        for &s_idx in matches {
+                            combined_ctx[1].row = Some(Arc::clone(&source_arcs[s_idx]));
+                            combined_ctx[1].storage_index = Some(s_idx);
+                            if let Some(ref res_expr) = residual {
+                                let res_val = crate::executor::evaluator::eval_expr(
+                                    res_expr,
+                                    &combined_ctx,
+                                    ctx,
+                                    catalog,
+                                    storage,
+                                    clock,
+                                )?;
+                                let matched = match res_val {
+                                    Value::Bit(b) => b,
+                                    Value::Null => false,
+                                    _ => crate::executor::value_ops::truthy(&res_val),
+                                };
+                                if !matched {
+                                    continue;
+                                }
+                            }
+                            source_matched_to_target[s_idx] = true;
+                            target_matched_to_source[i] = true;
+                            merge_apply_matched_pair(
+                                stmt,
+                                target_table,
+                                target_row,
+                                i,
+                                &combined_ctx,
+                                &mut target_modified,
+                                ctx,
+                                catalog,
+                                storage,
+                                clock,
+                                updated_target_rows,
+                                merge_output_rows,
+                                inserted_rows_for_trigger,
+                                deleted_rows_for_trigger,
+                            )?;
+                        }
+                    }
+                } else {
+                    for (s_idx, s_arc) in source_arcs.iter().enumerate() {
+                        combined_ctx[1].row = Some(Arc::clone(s_arc));
+                        combined_ctx[1].storage_index = Some(s_idx);
+                        let on_matches_val = crate::executor::evaluator::eval_expr(
+                            &stmt.on_condition,
+                            &combined_ctx,
+                            ctx,
+                            catalog,
+                            storage,
+                            clock,
+                        )?;
+                        let on_matches = match on_matches_val {
+                            Value::Bit(b) => b,
+                            Value::Null => false,
+                            _ => crate::executor::value_ops::truthy(&on_matches_val),
+                        };
+                        if !on_matches {
+                            continue;
+                        }
+                        source_matched_to_target[s_idx] = true;
+                        target_matched_to_source[i] = true;
+                        merge_apply_matched_pair(
+                            stmt,
+                            target_table,
+                            target_row,
+                            i,
+                            &combined_ctx,
+                            &mut target_modified,
+                            ctx,
+                            catalog,
+                            storage,
+                            clock,
+                            updated_target_rows,
+                            merge_output_rows,
+                            inserted_rows_for_trigger,
+                            deleted_rows_for_trigger,
+                        )?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    // Fallback for non-equi or cross-family ON conditions (still zero per-pair TableDef clones).
+    let mut combined_ctx = vec![target_shape[0].clone(), source_shape[0].clone()];
     for (i, target_row) in target_rows.iter().enumerate() {
         if target_row.deleted {
             continue;
         }
         let mut target_modified = false;
+        combined_ctx[0].row = Some(Arc::new(target_row.clone()));
+        combined_ctx[0].storage_index = Some(i);
 
-        for (s_idx, source_row) in source_rows.iter().enumerate() {
-            let mut combined_ctx = merge_target_context(
-                target_table,
-                target_alias.to_string(),
-                target_rows[i].clone(),
-                Some(i),
-            );
-            combined_ctx.extend(merge_source_context(
-                source_table_def,
-                source_alias.clone(),
-                StoredRow {
-                    values: source_row.clone(),
-                    deleted: false,
-                },
-                Some(s_idx),
-            ));
+        for (s_idx, s_arc) in source_arcs.iter().enumerate() {
+            combined_ctx[1].row = Some(Arc::clone(s_arc));
+            combined_ctx[1].storage_index = Some(s_idx);
 
             let on_matches_val = crate::executor::evaluator::eval_expr(
                 &stmt.on_condition,
@@ -518,74 +816,23 @@ pub(crate) fn merge_process_matched_phase(
             }
 
             source_matched_to_target[s_idx] = true;
-
-            for when_clause in &stmt.when_clauses {
-                if !matches!(when_clause.when, crate::ast::MergeWhen::Matched) {
-                    continue;
-                }
-                if let Some(cond) = &when_clause.condition {
-                    let cond_val = crate::executor::evaluator::eval_predicate(
-                        cond,
-                        &combined_ctx,
-                        ctx,
-                        catalog,
-                        storage,
-                        clock,
-                    )?;
-                    if !cond_val {
-                        continue;
-                    }
-                }
-
-                if target_modified {
-                    return Err(DbError::Execution(
-                        "The MERGE statement attempted to UPDATE or DELETE the same row more than once. This happens when a target row matches more than one source row. (Error 8672)".into(),
-                    ));
-                }
-                target_modified = true;
-
-                match &when_clause.action {
-                    crate::ast::MergeAction::Update { assignments } => {
-                        merge_apply_update_action(
-                            stmt,
-                            target_table,
-                            ctx,
-                            catalog,
-                            storage,
-                            clock,
-                            &combined_ctx,
-                            &target_rows[i],
-                            assignments,
-                            updated_target_rows,
-                            i,
-                            merge_output_rows,
-                            inserted_rows_for_trigger,
-                            deleted_rows_for_trigger,
-                        )?;
-                    }
-                    crate::ast::MergeAction::Delete => {
-                        merge_apply_delete_action(
-                            stmt,
-                            target_table,
-                            ctx,
-                            catalog,
-                            storage,
-                            clock,
-                            &target_rows[i],
-                            updated_target_rows,
-                            i,
-                            merge_output_rows,
-                            deleted_rows_for_trigger,
-                        )?;
-                    }
-                    _ => {
-                        return Err(DbError::Execution(
-                            "Invalid action for NOT MATCHED BY SOURCE".into(),
-                        ));
-                    }
-                }
-                break;
-            }
+            target_matched_to_source[i] = true;
+            merge_apply_matched_pair(
+                stmt,
+                target_table,
+                target_row,
+                i,
+                &combined_ctx,
+                &mut target_modified,
+                ctx,
+                catalog,
+                storage,
+                clock,
+                updated_target_rows,
+                merge_output_rows,
+                inserted_rows_for_trigger,
+                deleted_rows_for_trigger,
+            )?;
         }
     }
 
@@ -678,9 +925,8 @@ pub(crate) fn merge_process_not_matched_by_source_phase(
     stmt: &MergeStmt,
     target_table: &TableDef,
     target_alias: &str,
-    source_table_def: &TableDef,
-    source_rows: &[Vec<Value>],
     target_rows: &[StoredRow],
+    target_matched_to_source: &[bool],
     ctx: &mut ExecutionContext<'_>,
     catalog: &mut dyn Catalog,
     storage: &mut dyn Storage,
@@ -690,8 +936,6 @@ pub(crate) fn merge_process_not_matched_by_source_phase(
     inserted_rows_for_trigger: &mut Vec<StoredRow>,
     deleted_rows_for_trigger: &mut Vec<StoredRow>,
 ) -> Result<(), DbError> {
-    let source_alias = merge_source_alias(stmt)?;
-
     let has_not_matched_by_source = stmt
         .when_clauses
         .iter()
@@ -701,60 +945,23 @@ pub(crate) fn merge_process_not_matched_by_source_phase(
         return Ok(());
     }
 
+    let target_table_arc = Arc::new(target_table.clone());
+    let target_alias_arc: Arc<str> = Arc::from(target_alias);
+    let mut target_ctx = vec![ContextTable {
+        table: target_table_arc,
+        alias: target_alias_arc,
+        row: None,
+        storage_index: None,
+        source_aliases: Vec::new(),
+    }];
+
     for (i, target_row) in target_rows.iter().enumerate() {
-        if target_row.deleted || updated_target_rows[i].deleted {
+        if target_row.deleted || updated_target_rows[i].deleted || target_matched_to_source[i] {
             continue;
         }
 
-        let mut any_source_match = false;
-        for source_row in source_rows.iter() {
-            let mut combined_ctx = merge_target_context(
-                target_table,
-                target_alias.to_string(),
-                updated_target_rows[i].clone(),
-                Some(i),
-            );
-            combined_ctx.extend(merge_source_context(
-                source_table_def,
-                source_alias.clone(),
-                StoredRow {
-                    values: source_row.clone(),
-                    deleted: false,
-                },
-                None,
-            ));
-
-            let on_matches_val = crate::executor::evaluator::eval_expr(
-                &stmt.on_condition,
-                &combined_ctx,
-                ctx,
-                catalog,
-                storage,
-                clock,
-            )?;
-
-            let on_matches = match on_matches_val {
-                Value::Bit(b) => b,
-                Value::Null => false,
-                _ => crate::executor::value_ops::truthy(&on_matches_val),
-            };
-
-            if on_matches {
-                any_source_match = true;
-                break;
-            }
-        }
-
-        if any_source_match {
-            continue;
-        }
-
-        let target_ctx = merge_target_context(
-            target_table,
-            target_alias.to_string(),
-            updated_target_rows[i].clone(),
-            Some(i),
-        );
+        target_ctx[0].row = Some(Arc::new(updated_target_rows[i].clone()));
+        target_ctx[0].storage_index = Some(i);
 
         for when_clause in &stmt.when_clauses {
             if !matches!(when_clause.when, crate::ast::MergeWhen::NotMatchedBySource) {

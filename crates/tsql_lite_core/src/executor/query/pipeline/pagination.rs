@@ -73,12 +73,7 @@ pub(crate) fn apply_pagination(
             });
         }
         let offset_n = value_to_usize(offset_val);
-        if offset_n < final_rows.len() {
-            final_rows = final_rows[offset_n..].to_vec();
-        } else {
-            final_rows = vec![];
-        }
-        if let Some(fetch_expr) = query.pagination.fetch.clone() {
+        let fetch_n = if let Some(fetch_expr) = query.pagination.fetch.clone() {
             let fetch_val = crate::executor::evaluator::eval_expr(
                 &fetch_expr,
                 &[],
@@ -95,10 +90,16 @@ pub(crate) fn apply_pagination(
                         .to_string(),
                 });
             }
-            let fetch_n = value_to_usize(fetch_val);
-            if final_rows.len() > fetch_n {
-                final_rows.truncate(fetch_n);
-            }
+            Some(value_to_usize(fetch_val))
+        } else {
+            None
+        };
+        if offset_n >= final_rows.len() {
+            final_rows.clear();
+        } else if let Some(limit) = fetch_n {
+            final_rows = final_rows.into_iter().skip(offset_n).take(limit).collect();
+        } else if offset_n > 0 {
+            final_rows.drain(..offset_n);
         }
     }
 

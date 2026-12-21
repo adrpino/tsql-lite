@@ -1,6 +1,7 @@
 ﻿use crate::catalog::TableDef;
 use crate::storage::StoredRow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::string_norm::normalize_identifier;
 
@@ -19,7 +20,7 @@ pub struct CteTable {
 
 #[derive(Debug, Clone, Default)]
 pub struct CteStorage {
-    pub tables: HashMap<String, CteTable>,
+    pub tables: HashMap<String, Arc<CteTable>>,
 }
 
 impl CteStorage {
@@ -40,16 +41,18 @@ impl CteStorage {
     ) {
         self.tables.insert(
             normalize_identifier(name),
-            CteTable {
+            Arc::new(CteTable {
                 table_def,
                 rows,
                 base_targets,
-            },
+            }),
         );
     }
 
     pub fn get(&self, name: &str) -> Option<&CteTable> {
-        self.tables.get(&normalize_identifier(name))
+        self.tables
+            .get(&normalize_identifier(name))
+            .map(Arc::as_ref)
     }
 }
 

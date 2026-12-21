@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
 use crate::error::DbError;
 use crate::types::Value;
@@ -104,35 +105,42 @@ impl BTreeIndex {
     ) -> Vec<(IndexKey, Vec<usize>)> {
         let mut result = Vec::new();
 
-        if let Some(lower) = lower {
-            if let Some(upper) = upper {
-                for (k, v) in self.tree.iter() {
-                    if let Some(first) = k.as_values().first() {
-                        if first >= lower && first < upper {
-                            result.push((k.clone(), v.clone()));
-                        }
-                    }
+        match (lower, upper) {
+            (Some(lo), Some(hi)) => {
+                if lo >= hi {
+                    return result;
                 }
-            } else {
-                for (k, v) in self.tree.iter() {
-                    if let Some(first) = k.as_values().first() {
-                        if first >= lower {
-                            result.push((k.clone(), v.clone()));
-                        }
-                    }
-                }
-            }
-        } else if let Some(upper) = upper {
-            for (k, v) in self.tree.iter() {
-                if let Some(first) = k.as_values().first() {
-                    if first < upper {
+                let lo_key = IndexKey::new(vec![lo.clone()]);
+                let hi_key = IndexKey::new(vec![hi.clone()]);
+                for (k, v) in self
+                    .tree
+                    .range((Bound::Included(lo_key), Bound::Excluded(hi_key)))
+                {
+                    if !k.as_values().is_empty() {
                         result.push((k.clone(), v.clone()));
                     }
                 }
             }
-        } else {
-            for (k, v) in self.tree.iter() {
-                result.push((k.clone(), v.clone()));
+            (Some(lo), None) => {
+                let lo_key = IndexKey::new(vec![lo.clone()]);
+                for (k, v) in self.tree.range((Bound::Included(lo_key), Bound::Unbounded)) {
+                    if !k.as_values().is_empty() {
+                        result.push((k.clone(), v.clone()));
+                    }
+                }
+            }
+            (None, Some(hi)) => {
+                let hi_key = IndexKey::new(vec![hi.clone()]);
+                for (k, v) in self.tree.range((Bound::Unbounded, Bound::Excluded(hi_key))) {
+                    if !k.as_values().is_empty() {
+                        result.push((k.clone(), v.clone()));
+                    }
+                }
+            }
+            (None, None) => {
+                for (k, v) in self.tree.iter() {
+                    result.push((k.clone(), v.clone()));
+                }
             }
         }
 
@@ -202,4 +210,67 @@ pub trait IndexStorage: Send + Sync {
         index_id: u32,
         entries: Vec<(Value, usize)>,
     ) -> Result<(), DbError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brute_seek_range(
+        index: &BTreeIndex,
+        lower: Option<&Value>,
+        upper: Option<&Value>,
+    ) -> Vec<(IndexKey, Vec<usize>)> {
+        index
+            .all_entries()
+            .into_iter()
+            .filter(|(k, _)| {
+                let Some(first) = k.as_values().first() else {
+                    return false;
+                };
+                lower.is_none_or(|lo| first >= lo) && upper.is_none_or(|hi| first < hi)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn seek_range_matches_linear_scan_oracle_and_composite_keys() {
+        let mut single = BTreeIndex::new(vec![0], true, true);
+        for i in 0..50i32 {
+            single
+                .insert_key(i as usize, IndexKey::new(vec![Value::Int(i)]))
+                .unwrap();
+        }
+        let bounds = [
+            (Some(Value::Int(10)), Some(Value::Int(20))),
+            (Some(Value::Int(10)), Some(Value::Int(10))),
+            (Some(Value::Int(30)), Some(Value::Int(10))),
+            (Some(Value::Int(45)), None),
+            (None, Some(Value::Int(5))),
+            (None, None),
+        ];
+        for (lo, hi) in &bounds {
+            assert_eq!(
+                single.seek_range(lo.as_ref(), hi.as_ref()),
+                brute_seek_range(&single, lo.as_ref(), hi.as_ref()),
+                "mismatch for bounds lo={lo:?} hi={hi:?}"
+            );
+        }
+
+        let mut composite = BTreeIndex::new(vec![0, 1], true, true);
+        for a in 0..10i32 {
+            for b in 0..3i32 {
+                composite
+                    .insert_key(
+                        (a * 3 + b) as usize,
+                        IndexKey::new(vec![Value::Int(a), Value::Int(b)]),
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            composite.seek_range(Some(&Value::Int(3)), Some(&Value::Int(6))),
+            brute_seek_range(&composite, Some(&Value::Int(3)), Some(&Value::Int(6)))
+        );
+    }
 }

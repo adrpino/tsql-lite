@@ -29,6 +29,14 @@ cargo bench -p tsql-lite-core --bench engine_bench -- --sample-count 10 --sample
 | `bench_17_insert_900_single_rows_into_pk_table` | 913 us | **949.6 us** | 953.3 us | 1.021 ms |
 | `bench_17b_insert_900_single_rows_no_pk` *(floor)* | 715.7 us | **735.4 us** | 734.6 us | 761.2 us |
 | `bench_17c_insert_2500_single_rows_into_pk_table` | 2.526 ms | **2.572 ms** | 2.571 ms | 2.638 ms |
+| `bench_18_delete_1_row_from_indexed_table` | 191.5 us | **197.9 us** | 217.5 us | 398.9 us |
+| `bench_19_offset_10_fetch_5_from_5000_rows` | 376.4 us | **379.3 us** | 385.8 us | 441 us |
+| `bench_20_distinct_aggregates_2500_rows` | 542.9 us | **545.8 us** | 553.1 us | 624 us |
+| `bench_21_update_1500_child_rows_non_fk_col` | 1.867 ms | **1.893 ms** | 1.902 ms | 1.969 ms |
+| `bench_22_merge_500_into_500_with_not_matched_by_source` | 320 us | **326.1 us** | 333.6 us | 405.7 us |
+| `bench_23_window_with_scalar_subquery_500_rows` | 616.3 us | **630.1 us** | 640.3 us | 752 us |
+| `bench_24_query_cte_view_over_3000_rows` | 691.2 us | **740.9 us** | 734.6 us | 759 us |
+| `bench_25_btree_seek_range_10000_entries` | 457.2 ns | **520.2 ns** | 703.3 ns | 2.207 us |
 
 ## Recent Optimization History (Before / After Medians)
 
@@ -41,3 +49,11 @@ cargo bench -p tsql-lite-core --bench engine_bench -- --sample-count 10 --sample
 | `v0.3.45` | `bench_16_sys_all_columns_cross_join_top_1500` | 2.801 ms | 1.635 ms | **1.71x** | Statement-scoped `SharedVirtualRows` (`Arc<Vec<Arc<StoredRow>>>`) |
 | `v0.3.46` | `bench_17_insert_900_single_rows_into_pk_table` | 18.24 ms | 949.6 us | **19.2x** | Lazy per-table `InMemoryStorage.unique_cache` + `enforce_unique_indexes_on_single_insert` |
 | `v0.3.46` | `bench_17c_insert_2500_single_rows_into_pk_table` | 116.6 ms | 2.572 ms | **45.3x** | O(N^2) -> O(N) scaling (`is_empty()` fast path keeps `bench_17b` at baseline) |
+| `v0.3.47` | `bench_18_delete_1_row_from_indexed_table` | 394.3 us | 197.9 us | **1.99x** | Capture deleted row values during visit instead of full-table `get_rows()` clone (+ `Storage::row_count` for `INSERT`) |
+| `v0.3.47` | `bench_19_offset_10_fetch_5_from_5000_rows` | 486.0 us | 379.3 us | **1.28x** | Move `OFFSET`/`FETCH` window in place instead of cloning trailing slice via `.to_vec()` |
+| `v0.3.47` | `bench_20_distinct_aggregates_2500_rows` | 49.75 ms | 545.8 us | **91.2x** | `SqlHashKey`-based O(N) `dedup_aggregate_values` & `COUNT(DISTINCT)` (with mixed `Float`/DTO fallback) |
+| `v0.3.47` | `bench_21_update_1500_child_rows_non_fk_col` | 11.50 ms | 1.893 ms | **6.08x** | Skip outgoing FK validation on `UPDATE` when referencing columns are unchanged |
+| `v0.3.47` | `bench_22_merge_500_into_500_with_not_matched_by_source` | 164.5 ms | 326.1 us | **504.4x** | Hash-join equi-join `ON` predicates, hoisted `Arc<TableDef>` contexts, and single-pass `target_matched` |
+| `v0.3.47` | `bench_23_window_with_scalar_subquery_500_rows` | 1.539 ms | 630.1 us | **2.44x** | Drop `window_context` on `RowContext::fork`, wrap `CteTable` in `Arc`, remove double subquery fork |
+| `v0.3.47` | `bench_24_query_cte_view_over_3000_rows` | 901.9 us | 740.9 us | **1.22x** | Read-only `try_execute_readonly_with_cte` skips `catalog`/`storage` `clone_boxed()` for CTE views & iTVFs |
+| `v0.3.47` | `bench_25_btree_seek_range_10000_entries` | 29.85 us | 520.2 ns | **57.4x** | Use `BTreeMap::range` instead of scanning the full B-tree |

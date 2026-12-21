@@ -4,7 +4,15 @@ use crate::types::Value;
 
 impl RowContext {
     pub fn fork(&self) -> Self {
-        self.clone()
+        // Subqueries / inner frames never read the outer query's window result map,
+        // so dropping it here avoids O(N^2) cloning of all window rows per subquery row.
+        Self {
+            outer_stack: self.outer_stack.clone(),
+            apply_stack: self.apply_stack.clone(),
+            current_group: self.current_group.clone(),
+            window_context: None,
+            ctes: self.ctes.clone(),
+        }
     }
 
     pub fn push_apply_row(&mut self, row: JoinedRow) {

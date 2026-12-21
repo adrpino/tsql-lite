@@ -1,4 +1,6 @@
 use divan::black_box;
+use tsql_lite_core::storage::btree_index::{BTreeIndex, IndexKey};
+use tsql_lite_core::types::Value;
 use tsql_lite_core::{parse_batch, Database, SessionId, SessionManager, StatementExecutor};
 
 fn main() {
@@ -567,4 +569,191 @@ fn bench_17c_insert_2500_single_rows_into_pk_table(bencher: divan::Bencher) {
             );
             black_box(db);
         });
+}
+
+fn seed_int_rows_sql(table: &str, count: usize, start: usize) -> String {
+    format!(
+        "WITH N(n) AS (
+             SELECT 1
+             UNION ALL
+             SELECT n + 1 FROM N WHERE n < {count}
+         )
+         INSERT INTO {table} (Id, Val)
+         SELECT n + {offset}, (n * 17) % {count}
+         FROM N
+         OPTION (MAXRECURSION 0);",
+        offset = start.saturating_sub(1)
+    )
+}
+
+#[divan::bench]
+fn bench_18_delete_1_row_from_indexed_table(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(|| {
+            let (db, sid) = new_db_and_session();
+            exec_sql(
+                &db,
+                sid,
+                "CREATE TABLE dbo.DelT (Id INT PRIMARY KEY, Val INT NOT NULL, Payload NVARCHAR(64) NOT NULL DEFAULT N'sample_payload_data');
+                 CREATE INDEX IX_DelT_Val ON dbo.DelT (Val);",
+            );
+            exec_sql(
+                &db,
+                sid,
+                "WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 5000)
+                 INSERT INTO dbo.DelT (Id, Val) SELECT n, n * 3 FROM N OPTION (MAXRECURSION 0);",
+            );
+            (db, sid)
+        })
+        .bench_local_values(|(db, sid)| {
+            exec_sql(&db, sid, "DELETE FROM dbo.DelT WHERE Id = 2500;");
+            black_box(db);
+        });
+}
+
+#[divan::bench]
+fn bench_19_offset_10_fetch_5_from_5000_rows(bencher: divan::Bencher) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.PageT (Id INT NOT NULL, Val INT NOT NULL);",
+    );
+    exec_sql(&db, sid, &seed_int_rows_sql("dbo.PageT", 5000, 1));
+    bencher.bench_local(|| {
+        black_box(query_rows(
+            &db,
+            sid,
+            "SELECT Id, Val FROM dbo.PageT ORDER BY Id OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY;",
+        ));
+    });
+}
+
+#[divan::bench]
+fn bench_20_distinct_aggregates_2500_rows(bencher: divan::Bencher) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.AggT (Id INT NOT NULL, Val INT NOT NULL);",
+    );
+    exec_sql(&db, sid, &seed_int_rows_sql("dbo.AggT", 2500, 1));
+    bencher.bench_local(|| {
+        black_box(query_rows(
+            &db,
+            sid,
+            "SELECT COUNT(DISTINCT Val), SUM(DISTINCT Val), AVG(DISTINCT Val) FROM dbo.AggT;",
+        ));
+    });
+}
+
+#[divan::bench]
+fn bench_21_update_1500_child_rows_non_fk_col(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(|| {
+            let (db, sid) = new_db_and_session();
+            exec_sql(
+                &db,
+                sid,
+                "CREATE TABLE dbo.FkParent (Id INT PRIMARY KEY, Name NVARCHAR(32) NOT NULL);
+                 CREATE TABLE dbo.FkChild (
+                     Id INT PRIMARY KEY,
+                     ParentId INT NOT NULL,
+                     Note NVARCHAR(32) NOT NULL,
+                     CONSTRAINT FK_FkChild_FkParent FOREIGN KEY (ParentId) REFERENCES dbo.FkParent(Id)
+                 );",
+            );
+            exec_sql(
+                &db,
+                sid,
+                "WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 2000)
+                 INSERT INTO dbo.FkParent (Id, Name) SELECT n, N'p' FROM N OPTION (MAXRECURSION 0);
+                 WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 1500)
+                 INSERT INTO dbo.FkChild (Id, ParentId, Note) SELECT n, n, N'old' FROM N OPTION (MAXRECURSION 0);",
+            );
+            (db, sid)
+        })
+        .bench_local_values(|(db, sid)| {
+            exec_sql(&db, sid, "UPDATE dbo.FkChild SET Note = N'new';");
+            black_box(db);
+        });
+}
+
+#[divan::bench]
+fn bench_22_merge_500_into_500_with_not_matched_by_source(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(|| {
+            let (db, sid) = new_db_and_session();
+            exec_sql(
+                &db,
+                sid,
+                "CREATE TABLE dbo.MergeTarget (Id INT PRIMARY KEY, Val INT NOT NULL);
+                 CREATE TABLE dbo.MergeSource (Id INT PRIMARY KEY, Val INT NOT NULL);",
+            );
+            exec_sql(&db, sid, &seed_int_rows_sql("dbo.MergeTarget", 500, 1));
+            exec_sql(&db, sid, &seed_int_rows_sql("dbo.MergeSource", 500, 251));
+            (db, sid)
+        })
+        .bench_local_values(|(db, sid)| {
+            exec_sql(
+                &db,
+                sid,
+                "MERGE INTO dbo.MergeTarget AS t
+                 USING dbo.MergeSource AS s
+                 ON t.Id = s.Id
+                 WHEN MATCHED THEN UPDATE SET t.Val = s.Val
+                 WHEN NOT MATCHED THEN INSERT (Id, Val) VALUES (s.Id, s.Val)
+                 WHEN NOT MATCHED BY SOURCE THEN DELETE;",
+            );
+            black_box(db);
+        });
+}
+
+#[divan::bench]
+fn bench_23_window_with_scalar_subquery_500_rows(bencher: divan::Bencher) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.WinSubT (Id INT NOT NULL, Val INT NOT NULL);",
+    );
+    exec_sql(&db, sid, &seed_int_rows_sql("dbo.WinSubT", 500, 1));
+    bencher.bench_local(|| {
+        black_box(query_rows(
+            &db,
+            sid,
+            "SELECT Id, ROW_NUMBER() OVER (ORDER BY Id) AS rn, (SELECT 1) AS c FROM dbo.WinSubT;",
+        ));
+    });
+}
+
+#[divan::bench]
+fn bench_24_query_cte_view_over_3000_rows(bencher: divan::Bencher) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.ViewBase (Id INT NOT NULL, Val INT NOT NULL);
+         CREATE VIEW dbo.v_CteBase AS
+         WITH c AS (SELECT Id, Val FROM dbo.ViewBase WHERE Val > 500)
+         SELECT Id, Val FROM c;",
+    );
+    exec_sql(&db, sid, &seed_int_rows_sql("dbo.ViewBase", 3000, 1));
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, "SELECT Id, Val FROM dbo.v_CteBase;"));
+    });
+}
+
+#[divan::bench]
+fn bench_25_btree_seek_range_10000_entries(bencher: divan::Bencher) {
+    let mut idx = BTreeIndex::new(vec![0], true, true);
+    for i in 0..10_000i32 {
+        idx.insert_key(i as usize, IndexKey::new(vec![Value::Int(i)]))
+            .expect("insert key");
+    }
+    let lo = Value::Int(5000);
+    let hi = Value::Int(5010);
+    bencher.bench_local(|| {
+        black_box(idx.seek_range(Some(&lo), Some(&hi)));
+    });
 }

@@ -52,6 +52,12 @@ pub trait Storage: std::fmt::Debug + Send + Sync {
         self.scan_rows(table_id)?.collect()
     }
 
+    /// Returns the total number of stored slots (including tombstones) for `table_id`
+    /// without cloning or deserializing row payloads.
+    fn row_count(&self, table_id: u32) -> Result<usize, DbError> {
+        Ok(self.scan_rows(table_id)?.count())
+    }
+
     /// Zero-copy slice access to all stored rows of `table_id` when backed by in-memory storage.
     fn get_table_slice(&self, _table_id: u32) -> Option<&[Arc<StoredRow>]> {
         None
@@ -314,6 +320,12 @@ impl Storage for InMemoryStorage {
             .get_table(table_id)
             .ok_or_else(|| DbError::Storage(format!("table {} not found", table_id)))?;
         Ok(rows.get(index).map(|r| r.as_ref().clone()))
+    }
+
+    fn row_count(&self, table_id: u32) -> Result<usize, DbError> {
+        self.get_table(table_id)
+            .map(|rows| rows.len())
+            .ok_or_else(|| DbError::Storage(format!("table {} not found in storage", table_id)))
     }
 
     fn insert_row(&mut self, table_id: u32, row: StoredRow) -> Result<(), DbError> {
@@ -849,5 +861,31 @@ mod tests {
         assert!(!storage.unique_cache.contains_key(&1));
         storage.remove_table(1).unwrap();
         assert!(!storage.unique_cache.contains_key(&1));
+    }
+
+    #[test]
+    fn row_count_tracks_inserts_deletes_and_clear() {
+        let mut storage = InMemoryStorage::default();
+        storage.ensure_table(42).unwrap();
+        assert_eq!(storage.row_count(42).unwrap(), 0);
+        for i in 0..5 {
+            storage
+                .insert_row(
+                    42,
+                    StoredRow {
+                        values: vec![Value::Int(i), Value::Int(i)],
+                        deleted: false,
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(storage.row_count(42).unwrap(), 5);
+        storage.delete_row(42, 2).unwrap();
+        // Tombstone slot remains included so row_count matches get_rows().len().
+        assert_eq!(storage.row_count(42).unwrap(), 5);
+        assert_eq!(storage.get_rows(42).unwrap().len(), 5);
+        storage.clear_table(42).unwrap();
+        assert_eq!(storage.row_count(42).unwrap(), 0);
+        assert!(storage.row_count(999).is_err());
     }
 }

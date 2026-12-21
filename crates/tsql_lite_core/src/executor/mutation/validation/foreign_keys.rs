@@ -731,46 +731,92 @@ pub(crate) fn enforce_foreign_keys_on_insert(
         if !fk.enabled {
             continue;
         }
-        let col_indices = resolve_col_indices(table, &fk.columns)?;
-        if col_indices.iter().any(|&ci| row.values[ci].is_null()) {
+        enforce_single_outgoing_fk(table, fk, catalog, storage, row)?;
+    }
+    Ok(())
+}
+
+/// Validates outgoing foreign keys for an `UPDATE`, skipping any FK whose
+/// referencing columns did not change between `old_row` and `new_row`.
+pub(crate) fn enforce_outgoing_foreign_keys_on_update(
+    table: &TableDef,
+    outgoing_fks: &[(usize, Vec<usize>)],
+    catalog: &mut dyn Catalog,
+    storage: &mut dyn Storage,
+    old_row: &StoredRow,
+    new_row: &StoredRow,
+) -> Result<(), DbError> {
+    for (fk_idx, col_indices) in outgoing_fks {
+        let changed = col_indices
+            .iter()
+            .any(|&ci| compare_values(&old_row.values[ci], &new_row.values[ci]) != Ordering::Equal);
+        if !changed {
             continue;
         }
+        enforce_single_outgoing_fk(table, &table.foreign_keys[*fk_idx], catalog, storage, new_row)?;
+    }
+    Ok(())
+}
 
-        let ref_schema = fk.referenced_table.schema_or_dbo();
-        let ref_name = &fk.referenced_table.name;
-        let ref_table = catalog.find_table(ref_schema, ref_name).ok_or_else(|| {
-            DbError::Execution(format!(
-                "referenced table '{}.{}' not found",
-                ref_schema, ref_name
-            ))
-        })?;
-        let ref_col_indices = resolve_col_indices(ref_table, &fk.referenced_columns)?;
-
-        let found = if let Some(slice) = storage.get_table_slice(ref_table.id) {
-            slice.iter().any(|ref_row| {
-                !ref_row.deleted
-                    && row_matches_row_cols(row, &col_indices, ref_row, &ref_col_indices)
-            })
-        } else {
-            let mut matched = false;
-            for ref_row in storage.scan_rows(ref_table.id)? {
-                let ref_row = ref_row?;
-                if !ref_row.deleted
-                    && row_matches_row_cols(row, &col_indices, &ref_row, &ref_col_indices)
-                {
-                    matched = true;
-                    break;
-                }
-            }
-            matched
-        };
-
-        if !found {
-            return Err(DbError::Execution(format!(
-                "The INSERT statement conflicted with the FOREIGN KEY constraint \"{}\". The conflict occurred in database \"master\", table \"{}.{}\", column '{}'.",
-                fk.name, ref_schema, ref_name, fk.referenced_columns[0]
-            )));
+pub(crate) fn collect_outgoing_foreign_keys(
+    table: &TableDef,
+) -> Result<Vec<(usize, Vec<usize>)>, DbError> {
+    let mut out = Vec::new();
+    for (fk_idx, fk) in table.foreign_keys.iter().enumerate() {
+        if !fk.enabled {
+            continue;
         }
+        out.push((fk_idx, resolve_col_indices(table, &fk.columns)?));
+    }
+    Ok(out)
+}
+
+fn enforce_single_outgoing_fk(
+    table: &TableDef,
+    fk: &crate::catalog::ForeignKeyDef,
+    catalog: &mut dyn Catalog,
+    storage: &mut dyn Storage,
+    row: &StoredRow,
+) -> Result<(), DbError> {
+    let col_indices = resolve_col_indices(table, &fk.columns)?;
+    if col_indices.iter().any(|&ci| row.values[ci].is_null()) {
+        return Ok(());
+    }
+
+    let ref_schema = fk.referenced_table.schema_or_dbo();
+    let ref_name = &fk.referenced_table.name;
+    let ref_table = catalog.find_table(ref_schema, ref_name).ok_or_else(|| {
+        DbError::Execution(format!(
+            "referenced table '{}.{}' not found",
+            ref_schema, ref_name
+        ))
+    })?;
+    let ref_col_indices = resolve_col_indices(ref_table, &fk.referenced_columns)?;
+
+    let found = if let Some(slice) = storage.get_table_slice(ref_table.id) {
+        slice.iter().any(|ref_row| {
+            !ref_row.deleted
+                && row_matches_row_cols(row, &col_indices, ref_row, &ref_col_indices)
+        })
+    } else {
+        let mut matched = false;
+        for ref_row in storage.scan_rows(ref_table.id)? {
+            let ref_row = ref_row?;
+            if !ref_row.deleted
+                && row_matches_row_cols(row, &col_indices, &ref_row, &ref_col_indices)
+            {
+                matched = true;
+                break;
+            }
+        }
+        matched
+    };
+
+    if !found {
+        return Err(DbError::Execution(format!(
+            "The INSERT statement conflicted with the FOREIGN KEY constraint \"{}\". The conflict occurred in database \"master\", table \"{}.{}\", column '{}'.",
+            fk.name, ref_schema, ref_name, fk.referenced_columns[0]
+        )));
     }
     Ok(())
 }

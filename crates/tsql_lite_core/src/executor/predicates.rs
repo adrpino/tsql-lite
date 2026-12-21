@@ -537,13 +537,12 @@ fn execute_subquery_select(
             }
         }
 
-        let mut sub_ctx = ctx.subquery();
         let qe = QueryExecutor {
             catalog,
             storage,
             clock,
         };
-        let result = qe.execute_select(RelationalQuery::from_ref(stmt), &mut sub_ctx)?;
+        let result = qe.execute_select(RelationalQuery::from_ref(stmt), ctx)?;
 
         {
             let mut cache = ctx.subquery_cache.lock();
@@ -552,14 +551,13 @@ fn execute_subquery_select(
         return Ok(result);
     }
 
-    let mut sub_ctx = ctx.subquery();
     let qe = QueryExecutor {
         catalog,
         storage,
         clock,
     };
 
-    qe.execute_select(RelationalQuery::from_ref(stmt), &mut sub_ctx)
+    qe.execute_select(RelationalQuery::from_ref(stmt), ctx)
 }
 
 fn is_uncorrelated(stmt: &crate::ast::SelectStmt) -> bool {

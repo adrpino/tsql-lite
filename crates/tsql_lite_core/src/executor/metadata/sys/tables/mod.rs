@@ -17,7 +17,7 @@ pub(crate) use encryption::{
 };
 pub(crate) use identity_columns::SysIdentityColumns;
 pub(crate) use objects_misc::{
-    SysAllSqlModules, SysAssemblyModules, SysDataSpaces, SysEdgeConstraintClauses,
+    SysAllSqlModules, SysAssemblies, SysAssemblyModules, SysDataSpaces, SysEdgeConstraintClauses,
     SysEdgeConstraints, SysExtendedProperties, SysFiletableSystemDefinedObjects,
     SysForeignKeyColumns, SysIndexColumns, SysInternalTables, SysMaskedColumns, SysMessages,
     SysPeriods, SysSequences, SysServerPrincipals, SysServerRoleMembers,

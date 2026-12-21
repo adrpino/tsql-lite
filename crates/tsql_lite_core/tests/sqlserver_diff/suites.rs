@@ -32,6 +32,7 @@ pub fn all_suites() -> Vec<DiffSuite> {
         verbatim_definitions_strict_checks_and_hash_in_parity(),
         generic_parity_matrices(),
         fk_set_default_and_unique_batch_parity(),
+        view_columns_metadata_parity(),
     ]
 }
 
@@ -2523,6 +2524,136 @@ fn fk_set_default_and_unique_batch_parity() -> DiffSuite {
             DiffStep::Query {
                 label: "tombstone_verify_surviving_and_reinserted_rows",
                 sql: "SELECT Id, Code, Payload FROM dbo.TombstoneItems ORDER BY Id;",
+                ordered: true,
+            },
+        ],
+    }
+}
+
+fn view_columns_metadata_parity() -> DiffSuite {
+    DiffSuite {
+        name: "view_columns_metadata_parity",
+        category: "Catalog & Metadata",
+        min_sql_version: 15,
+        setup_batches: &[
+            "CREATE TABLE dbo.VcCustomers (
+                Id INT NOT NULL PRIMARY KEY,
+                Name NVARCHAR(50) NOT NULL,
+                Email VARCHAR(100) NULL
+            );
+            CREATE TABLE dbo.VcOrders (
+                OrderId BIGINT NOT NULL PRIMARY KEY,
+                CustomerId INT NOT NULL,
+                Amount DECIMAL(12, 2) NOT NULL,
+                CreatedAt DATETIME2 NULL,
+                IsPaid BIT NOT NULL
+            );",
+            "CREATE VIEW dbo.vVcSimple AS SELECT Id, Name, Email FROM dbo.VcCustomers;",
+            "CREATE VIEW dbo.vVcWildcard AS SELECT * FROM dbo.VcCustomers;",
+            "CREATE VIEW dbo.vVcLeftJoin AS
+             SELECT c.Id, c.Name, o.OrderId, o.Amount, o.IsPaid, o.CreatedAt
+             FROM dbo.VcCustomers c
+             LEFT JOIN dbo.VcOrders o ON o.CustomerId = c.Id;",
+            "CREATE VIEW dbo.vVcExpr AS
+             SELECT
+                 Id,
+                 Id + 1 AS NextId,
+                 CAST(Id AS NVARCHAR(20)) AS IdText,
+                 ISNULL(Email, 'none') AS SafeEmail,
+                 COALESCE(Email, Name) AS Contact,
+                 UPPER(Name) AS UpperName,
+                 COUNT(*) AS Cnt,
+                 CASE WHEN Id > 0 THEN 1 ELSE 0 END AS Flag
+             FROM dbo.VcCustomers
+             GROUP BY Id, Name, Email;",
+            "CREATE VIEW dbo.vVcNested AS
+             SELECT Id, Name, Amount FROM dbo.vVcLeftJoin;",
+            "CREATE VIEW dbo.vVcUnion AS
+             SELECT Id, Name AS Label FROM dbo.VcCustomers
+             UNION ALL
+             SELECT CAST(OrderId AS INT), CAST(OrderId AS VARCHAR(20)) FROM dbo.VcOrders;",
+            "CREATE VIEW dbo.vVcCte AS
+             WITH cte AS (SELECT Id, Name, Email FROM dbo.VcCustomers)
+             SELECT Id, Name, Email FROM cte;",
+        ],
+        steps: &[
+            DiffStep::Query {
+                label: "sys_columns_simple_view",
+                sql: "SELECT c.column_id, c.name, t.name AS type_name, c.precision, c.scale, c.is_nullable
+                      FROM sys.columns c
+                      JOIN sys.types t ON c.system_type_id = t.system_type_id AND t.user_type_id = t.system_type_id
+                      WHERE c.object_id = OBJECT_ID('dbo.vVcSimple')
+                      ORDER BY c.column_id;",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "sys_columns_wildcard_view",
+                sql: "SELECT c.column_id, c.name, t.name AS type_name, c.is_nullable
+                      FROM sys.columns c
+                      JOIN sys.types t ON c.system_type_id = t.system_type_id AND t.user_type_id = t.system_type_id
+                      WHERE c.object_id = OBJECT_ID('dbo.vVcWildcard')
+                      ORDER BY c.column_id;",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "sys_columns_left_join_nullability",
+                sql: "SELECT c.column_id, c.name, t.name AS type_name, c.precision, c.scale, c.is_nullable
+                      FROM sys.columns c
+                      JOIN sys.types t ON c.system_type_id = t.system_type_id AND t.user_type_id = t.system_type_id
+                      WHERE c.object_id = OBJECT_ID('dbo.vVcLeftJoin')
+                      ORDER BY c.column_id;",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "sys_columns_expr_view",
+                sql: "SELECT c.column_id, c.name, t.name AS type_name, c.is_nullable
+                      FROM sys.columns c
+                      JOIN sys.types t ON c.system_type_id = t.system_type_id AND t.user_type_id = t.system_type_id
+                      WHERE c.object_id = OBJECT_ID('dbo.vVcExpr')
+                      ORDER BY c.column_id;",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "sys_columns_nested_view",
+                sql: "SELECT c.column_id, c.name, t.name AS type_name, c.precision, c.scale, c.is_nullable
+                      FROM sys.columns c
+                      JOIN sys.types t ON c.system_type_id = t.system_type_id AND t.user_type_id = t.system_type_id
+                      WHERE c.object_id = OBJECT_ID('dbo.vVcNested')
+                      ORDER BY c.column_id;",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "sys_columns_union_view",
+                sql: "SELECT c.column_id, c.name, t.name AS type_name, c.is_nullable
+                      FROM sys.columns c
+                      JOIN sys.types t ON c.system_type_id = t.system_type_id AND t.user_type_id = t.system_type_id
+                      WHERE c.object_id = OBJECT_ID('dbo.vVcUnion')
+                      ORDER BY c.column_id;",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "sys_columns_cte_view",
+                sql: "SELECT c.column_id, c.name, t.name AS type_name, c.is_nullable
+                      FROM sys.columns c
+                      JOIN sys.types t ON c.system_type_id = t.system_type_id AND t.user_type_id = t.system_type_id
+                      WHERE c.object_id = OBJECT_ID('dbo.vVcCte')
+                      ORDER BY c.column_id;",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "sys_all_columns_includes_view",
+                sql: "SELECT c.column_id, c.name, c.is_nullable
+                      FROM sys.all_columns c
+                      WHERE c.object_id = OBJECT_ID('dbo.vVcNested')
+                      ORDER BY c.column_id;",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "information_schema_columns_views",
+                sql: "SELECT TABLE_NAME, ORDINAL_POSITION, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE
+                      FROM INFORMATION_SCHEMA.COLUMNS
+                      WHERE TABLE_NAME LIKE 'vVc%'
+                      ORDER BY TABLE_NAME, ORDINAL_POSITION;",
                 ordered: true,
             },
         ],

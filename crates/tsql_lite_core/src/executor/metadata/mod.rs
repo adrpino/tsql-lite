@@ -10,6 +10,7 @@ mod info_schema_types;
 mod info_schema_views;
 pub(crate) mod sys;
 pub(crate) mod system_vars;
+pub(crate) mod view_columns;
 
 use crate::catalog::{Catalog, ColumnDef, TableDef};
 use crate::executor::context::ExecutionContext;

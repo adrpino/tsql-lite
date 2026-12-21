@@ -721,4 +721,24 @@ async fn test_odbc_catalog_rpcs_over_wire_and_loginack_tds_version() {
     assert!(cols_resp
         .windows(title_u16.len())
         .any(|w| w == title_u16.as_slice()));
+
+    // Verify sp_columns_100 also returns full 29-column metadata for views (vRpcCatItems).
+    let view_cols_pkt = build_rpc_catalog_packet(
+        "[sys].sp_columns_100",
+        &[("", Some("vRpcCatItems")), ("", Some("dbo"))],
+    );
+    packet::write_packet(&mut tcp, RPC, &view_cols_pkt)
+        .await
+        .unwrap();
+    let (_, view_cols_resp) = packet::read_message(&mut tcp).await.unwrap();
+    assert!(!view_cols_resp.contains(&ERROR_TOKEN));
+    assert_eq!(view_cols_resp[0], COLMETADATA_TOKEN);
+    assert_eq!(u16::from_le_bytes([view_cols_resp[1], view_cols_resp[2]]), 29);
+    assert!(
+        view_cols_resp.contains(&ROW_TOKEN),
+        "sp_columns_100 must return metadata rows for views"
+    );
+    assert!(view_cols_resp
+        .windows(title_u16.len())
+        .any(|w| w == title_u16.as_slice()));
 }

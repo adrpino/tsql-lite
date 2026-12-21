@@ -553,6 +553,47 @@ fn test_sqlalchemy_bracketed_information_schema_tables_query() {
 }
 
 #[test]
+fn test_drop_view_inside_transaction_with_alter_and_update() {
+    let e = Engine::new();
+    let sid = e.create_session();
+    e.execute_session_batch_sql(
+        sid,
+        "CREATE TABLE dbo.dv_t (id INT PRIMARY KEY, mgr INT NULL);
+         ALTER TABLE dbo.dv_t ADD CONSTRAINT fk_dv_mgr FOREIGN KEY (mgr) REFERENCES dbo.dv_t (id);
+         CREATE TABLE dbo.dv_ver (v VARCHAR(32) PRIMARY KEY);
+         INSERT INTO dbo.dv_ver VALUES ('v2');",
+    )
+    .unwrap();
+    e.execute_session_batch_sql(sid, "CREATE VIEW dbo.v_dv AS SELECT id FROM dbo.dv_t;")
+        .unwrap();
+    // Simulate a pre-existing pooled session + IMPLICIT_TRANSACTIONS ON (like pyodbc/alembic).
+    let sid_read = e.create_session();
+    let _ = e.execute_session_batch_sql(sid_read, "SELECT name FROM sys.views;").unwrap();
+    e.execute_session_batch_sql(sid, "SET IMPLICIT_TRANSACTIONS ON;").unwrap();
+    e.execute_session_batch_sql(sid, "DROP VIEW dbo.v_dv;").unwrap();
+    e.execute_session_batch_sql(sid, "ALTER TABLE dbo.dv_t DROP CONSTRAINT fk_dv_mgr;")
+        .unwrap();
+    e.execute_session_batch_sql(sid, "UPDATE dbo.dv_ver SET v = 'v1';")
+        .unwrap();
+    e.execute_session_batch_sql(sid, "IF @@TRANCOUNT > 0 COMMIT TRAN;").unwrap();
+
+    let views = e
+        .execute_session_batch_sql(sid_read, "SELECT name FROM sys.views;")
+        .unwrap()
+        .unwrap();
+    let ver = e
+        .execute_session_batch_sql(sid_read, "SELECT v FROM dbo.dv_ver;")
+        .unwrap()
+        .unwrap();
+    assert_eq!(ver.rows[0][0], tsql_lite_core::types::Value::VarChar("v1".into()));
+    assert!(
+        views.rows.is_empty(),
+        "DROP VIEW inside tx leaked view: {:?}",
+        views.rows
+    );
+}
+
+#[test]
 fn test_sys_index_columns_with_alias() {
     let mut e = Engine::new();
     exec(

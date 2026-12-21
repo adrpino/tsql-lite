@@ -93,6 +93,34 @@ static SYSTEM_VARIABLES: &[SystemVariable] = &[
         },
     },
     SystemVariable {
+        name: "@@OPTIONS",
+        handler: |ctx| {
+            let mut bits = 0i32;
+            if ctx.options.implicit_transactions { bits |= 2; }
+            if ctx.options.ansi_warnings { bits |= 8; }
+            if ctx.options.ansi_padding { bits |= 16; }
+            if ctx.options.ansi_nulls { bits |= 32; }
+            if ctx.options.arithabort { bits |= 64; }
+            if ctx.options.quoted_identifier { bits |= 256; }
+            if ctx.options.ansi_null_dflt_on { bits |= 1024; }
+            if ctx.options.concat_null_yields_null { bits |= 4096; }
+            if ctx.options.xact_abort { bits |= 16384; }
+            Value::Int(bits)
+        },
+    },
+    SystemVariable {
+        name: "@@NESTLEVEL",
+        handler: |ctx| Value::Int(ctx.frame.depth as i32),
+    },
+    SystemVariable {
+        name: "@@MAX_CONNECTIONS",
+        handler: |_| Value::Int(32767),
+    },
+    SystemVariable {
+        name: "@@REMSERVER",
+        handler: |_| Value::Null,
+    },
+    SystemVariable {
         name: "@@MICROSOFTVERSION",
         handler: |_| Value::Int(0x10001009),
     },

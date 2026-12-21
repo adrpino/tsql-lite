@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+pub mod init_sql;
 pub mod logging;
 pub mod playground;
 pub mod pool;

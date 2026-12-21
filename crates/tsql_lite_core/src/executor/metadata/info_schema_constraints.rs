@@ -220,6 +220,13 @@ impl VirtualTable for ReferentialConstraints {
         for t in catalog.get_tables() {
             let schema = schema_name_by_id(catalog, t.schema_id);
             for fk in &t.foreign_keys {
+                let ref_action = |a: crate::ast::ReferentialAction| match a {
+                    crate::ast::ReferentialAction::Cascade => "CASCADE",
+                    crate::ast::ReferentialAction::NoAction => "NO ACTION",
+                    crate::ast::ReferentialAction::SetNull => "SET NULL",
+                    crate::ast::ReferentialAction::SetDefault => "SET DEFAULT",
+                };
+                let ref_pk_name = format!("PK_{}", fk.referenced_table.name);
                 rows.push(StoredRow {
                     values: vec![
                         Value::VarChar(DB_CATALOG.to_string()),
@@ -227,10 +234,10 @@ impl VirtualTable for ReferentialConstraints {
                         Value::VarChar(fk.name.clone()),
                         Value::VarChar(DB_CATALOG.to_string()),
                         Value::VarChar(fk.referenced_table.schema_or_dbo().to_string()),
-                        Value::Null,
+                        Value::VarChar(ref_pk_name),
                         Value::VarChar("SIMPLE".to_string()),
-                        Value::VarChar("NO ACTION".to_string()),
-                        Value::VarChar("NO ACTION".to_string()),
+                        Value::VarChar(ref_action(fk.on_update).to_string()),
+                        Value::VarChar(ref_action(fk.on_delete).to_string()),
                     ],
                     deleted: false,
                 });

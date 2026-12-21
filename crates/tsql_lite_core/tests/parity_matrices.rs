@@ -3373,3 +3373,226 @@ fn matrix_15_temp_table_scoping_across_procedures_and_host_scopes() {
     assert_eq!(again.rows[0][0].to_integer_i64(), Some(5));
     engine.pop_temp_table_scope();
 }
+
+// ============================================================================
+// Matrix 16: UPDATE / DELETE ... OUTPUT with Joined FROM / JOIN Aliases
+// ============================================================================
+#[test]
+fn matrix_16_update_delete_output_from_join_aliases() {
+    let engine = Engine::new();
+
+    exec_batch(
+        &engine,
+        "CREATE TYPE dbo.ItemUpdates AS TABLE (
+             Seq INT NOT NULL,
+             Id INT NOT NULL,
+             Name VARCHAR(50) NOT NULL
+         );
+         CREATE TABLE dbo.Items (
+             Id INT NOT NULL PRIMARY KEY,
+             Name VARCHAR(50) NOT NULL,
+             Active BIT NOT NULL
+         );
+         CREATE TABLE dbo.ExtraMeta (
+             Id INT NOT NULL PRIMARY KEY,
+             Tag VARCHAR(20) NOT NULL
+         );
+         INSERT INTO dbo.Items VALUES (1, 'Old1', 1), (2, 'Inactive2', 0), (3, 'Old3', 1);
+         INSERT INTO dbo.ExtraMeta VALUES (1, 'T1'), (3, 'T3');",
+    )
+    .unwrap();
+
+    exec_batch(
+        &engine,
+        "CREATE PROCEDURE dbo.usp_UpdateItems
+             @Updates dbo.ItemUpdates READONLY
+         AS
+         BEGIN
+             SET NOCOUNT ON;
+             CREATE TABLE #Results (
+                 Seq INT NOT NULL,
+                 Id INT NOT NULL,
+                 OldName VARCHAR(50) NOT NULL,
+                 Tag VARCHAR(20) NULL,
+                 Status VARCHAR(20) NOT NULL
+             );
+
+             UPDATE T
+             SET T.Name = S.Name
+             OUTPUT S.Seq, inserted.Id, deleted.Name, M.Tag, 'UPDATE'
+             INTO #Results (Seq, Id, OldName, Tag, Status)
+             FROM dbo.Items T
+             JOIN @Updates S
+               ON T.Id = S.Id
+              AND T.Active = 1
+             LEFT JOIN dbo.ExtraMeta M
+               ON M.Id = T.Id;
+
+             SELECT Seq, Id, OldName, Tag, Status
+             FROM #Results
+             ORDER BY Seq;
+         END;",
+    )
+    .unwrap();
+
+    // 1. UPDATE ... OUTPUT ... INTO with joined TVP + LEFT JOIN table alias
+    let qr = exec_batch(
+        &engine,
+        "DECLARE @Input dbo.ItemUpdates;
+         INSERT INTO @Input (Seq, Id, Name) VALUES (10, 1, 'New1'), (20, 2, 'Skip2'), (30, 3, 'New3');
+         EXEC dbo.usp_UpdateItems @Updates = @Input;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(qr.rows.len(), 2);
+    assert_eq!(qr.rows[0][0].to_integer_i64(), Some(10));
+    assert_eq!(qr.rows[0][1].to_integer_i64(), Some(1));
+    assert_eq!(qr.rows[0][2].to_string_value(), "Old1");
+    assert_eq!(qr.rows[0][3].to_string_value(), "T1");
+    assert_eq!(qr.rows[0][4].to_string_value(), "UPDATE");
+    assert_eq!(qr.rows[1][0].to_integer_i64(), Some(30));
+    assert_eq!(qr.rows[1][1].to_integer_i64(), Some(3));
+    assert_eq!(qr.rows[1][2].to_string_value(), "Old3");
+    assert_eq!(qr.rows[1][3].to_string_value(), "T3");
+    assert_eq!(qr.rows[1][4].to_string_value(), "UPDATE");
+
+    // Verify table rows were actually updated
+    let updated = exec_batch(&engine, "SELECT Id, Name FROM dbo.Items ORDER BY Id;")
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.rows[0][1].to_string_value(), "New1");
+    assert_eq!(updated.rows[1][1].to_string_value(), "Inactive2");
+    assert_eq!(updated.rows[2][1].to_string_value(), "New3");
+
+    // 2. Zero matching rows still succeeds cleanly
+    let qr_empty = exec_batch(
+        &engine,
+        "DECLARE @Input dbo.ItemUpdates;
+         INSERT INTO @Input (Seq, Id, Name) VALUES (99, 2, 'NoMatch');
+         EXEC dbo.usp_UpdateItems @Updates = @Input;",
+    )
+    .unwrap()
+    .unwrap();
+    assert!(qr_empty.rows.is_empty());
+
+    // 3. Direct OUTPUT (without INTO) + expression combining S.Seq & inserted.Id + S.* wildcard
+    let qr_direct = exec_batch(
+        &engine,
+        "DECLARE @U dbo.ItemUpdates;
+         INSERT INTO @U VALUES (5, 1, 'Direct1');
+         UPDATE T
+         SET T.Name = S.Name
+         OUTPUT S.Seq + inserted.Id AS Combined, S.*
+         FROM dbo.Items T
+         JOIN @U S ON T.Id = S.Id;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(qr_direct.rows.len(), 1);
+    assert_eq!(qr_direct.rows[0][0].to_integer_i64(), Some(6));
+    assert_eq!(qr_direct.rows[0][1].to_integer_i64(), Some(5));
+    assert_eq!(qr_direct.rows[0][2].to_integer_i64(), Some(1));
+    assert_eq!(qr_direct.rows[0][3].to_string_value(), "Direct1");
+
+    // 4. Target alias (T.Name) is NOT bound in OUTPUT (matches SQL Server Msg 4104)
+    let err_target = engine.execute_batch(
+        parse_batch(
+            "DECLARE @U dbo.ItemUpdates;
+             INSERT INTO @U VALUES (1, 1, 'Fail');
+             UPDATE T SET T.Name = S.Name OUTPUT T.Name FROM dbo.Items T JOIN @U S ON T.Id = S.Id;",
+        )
+        .unwrap(),
+    );
+    assert!(
+        err_target.is_err(),
+        "referencing target alias T in OUTPUT must fail"
+    );
+
+    // 5. Self-join UPDATE ... OUTPUT keeps peer alias while excluding target alias
+    let qr_self = exec_batch(
+        &engine,
+        "UPDATE T
+         SET T.Name = Peer.Name
+         OUTPUT Peer.Id AS PeerId, inserted.Id AS TargetId, deleted.Name AS OldName, inserted.Name AS NewName
+         FROM dbo.Items T
+         JOIN dbo.Items Peer ON Peer.Id = T.Id + 2
+         WHERE T.Id = 1;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(qr_self.rows.len(), 1);
+    assert_eq!(qr_self.rows[0][0].to_integer_i64(), Some(3));
+    assert_eq!(qr_self.rows[0][1].to_integer_i64(), Some(1));
+    assert_eq!(qr_self.rows[0][2].to_string_value(), "Direct1");
+    assert_eq!(qr_self.rows[0][3].to_string_value(), "New3");
+
+    // 6. DELETE ... OUTPUT ... INTO referencing joined TVP alias
+    let qr_del = exec_batch(
+        &engine,
+        "DECLARE @Del dbo.ItemUpdates;
+         INSERT INTO @Del VALUES (42, 3, 'DelRow');
+         CREATE TABLE #DelLog (Seq INT, Id INT, OldName VARCHAR(50));
+         DELETE T
+         OUTPUT S.Seq, deleted.Id, deleted.Name
+         INTO #DelLog (Seq, Id, OldName)
+         FROM dbo.Items T
+         JOIN @Del S ON T.Id = S.Id;
+         SELECT Seq, Id, OldName FROM #DelLog;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(qr_del.rows.len(), 1);
+    assert_eq!(qr_del.rows[0][0].to_integer_i64(), Some(42));
+    assert_eq!(qr_del.rows[0][1].to_integer_i64(), Some(3));
+    assert_eq!(qr_del.rows[0][2].to_string_value(), "New3");
+
+    // 7. INSTEAD OF UPDATE & INSTEAD OF DELETE triggers preserve joined OUTPUT source context
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.IoItems (Id INT PRIMARY KEY, Name VARCHAR(50));
+         INSERT INTO dbo.IoItems VALUES (1, 'Init');
+         CREATE TABLE dbo.IoLog (Kind VARCHAR(10), Id INT);
+         CREATE TRIGGER dbo.trg_IoItems_Upd ON dbo.IoItems INSTEAD OF UPDATE AS
+         BEGIN
+             INSERT INTO dbo.IoLog SELECT 'UPD', Id FROM INSERTED;
+         END;
+         CREATE TRIGGER dbo.trg_IoItems_Del ON dbo.IoItems INSTEAD OF DELETE AS
+         BEGIN
+             INSERT INTO dbo.IoLog SELECT 'DEL', Id FROM DELETED;
+         END;",
+    )
+    .unwrap();
+    let qr_io_upd = exec_batch(
+        &engine,
+        "DECLARE @U dbo.ItemUpdates;
+         INSERT INTO @U VALUES (7, 1, 'AfterIo');
+         UPDATE T
+         SET T.Name = S.Name
+         OUTPUT S.Seq, inserted.Id, deleted.Name, inserted.Name
+         FROM dbo.IoItems T
+         JOIN @U S ON T.Id = S.Id;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(qr_io_upd.rows.len(), 1);
+    assert_eq!(qr_io_upd.rows[0][0].to_integer_i64(), Some(7));
+    assert_eq!(qr_io_upd.rows[0][1].to_integer_i64(), Some(1));
+    assert_eq!(qr_io_upd.rows[0][2].to_string_value(), "Init");
+    assert_eq!(qr_io_upd.rows[0][3].to_string_value(), "AfterIo");
+
+    let qr_io_del = exec_batch(
+        &engine,
+        "DECLARE @D dbo.ItemUpdates;
+         INSERT INTO @D VALUES (8, 1, 'DelIo');
+         DELETE T
+         OUTPUT S.Seq, deleted.Id, deleted.Name
+         FROM dbo.IoItems T
+         JOIN @D S ON T.Id = S.Id;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(qr_io_del.rows.len(), 1);
+    assert_eq!(qr_io_del.rows[0][0].to_integer_i64(), Some(8));
+    assert_eq!(qr_io_del.rows[0][1].to_integer_i64(), Some(1));
+    assert_eq!(qr_io_del.rows[0][2].to_string_value(), "Init");
+}

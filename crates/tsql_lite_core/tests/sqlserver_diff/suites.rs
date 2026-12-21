@@ -2287,6 +2287,100 @@ fn generic_parity_matrices() -> DiffSuite {
                 sql: "SELECT [value] FROM STRING_SPLIT(CAST(NULL AS NVARCHAR(MAX)), CAST(NULL AS NVARCHAR(1)));",
                 expected_code: Some(214),
             },
+            // 11. UPDATE / DELETE ... OUTPUT ... INTO referencing joined FROM/JOIN aliases (TVPs, tables, self-joins)
+            DiffStep::ExecOk {
+                label: "setup_update_delete_output_join_schema",
+                sql: "CREATE TYPE dbo.M_ItemUpdates AS TABLE (Seq INT NOT NULL, Id INT NOT NULL, Name VARCHAR(50) NOT NULL);
+                      CREATE TABLE dbo.M_OutItems (Id INT NOT NULL PRIMARY KEY, Name VARCHAR(50) NOT NULL, Active BIT NOT NULL);
+                      INSERT INTO dbo.M_OutItems VALUES (1, 'OldOne', 1), (2, 'InactiveTwo', 0), (3, 'OldThree', 1);",
+            },
+            DiffStep::ExecOk {
+                label: "setup_update_output_tvp_proc",
+                sql: "CREATE PROCEDURE dbo.M_UpdateOutItems
+                          @Updates dbo.M_ItemUpdates READONLY
+                      AS
+                      BEGIN
+                          SET NOCOUNT ON;
+                          CREATE TABLE #Results (Seq INT NOT NULL, Id INT NOT NULL, OldName VARCHAR(50) NOT NULL, NewName VARCHAR(50) NOT NULL, Status VARCHAR(20) NOT NULL);
+
+                          UPDATE T
+                          SET T.Name = S.Name
+                          OUTPUT S.Seq, inserted.Id, deleted.Name, inserted.Name, 'UPDATE'
+                          INTO #Results (Seq, Id, OldName, NewName, Status)
+                          FROM dbo.M_OutItems T
+                          JOIN @Updates S
+                            ON T.Id = S.Id
+                           AND T.Active = 1;
+
+                          SELECT Seq, Id, OldName, NewName, Status
+                          FROM #Results
+                          ORDER BY Seq;
+                      END;",
+            },
+            DiffStep::Query {
+                label: "update_output_into_joined_tvp_alias_matches",
+                sql: "DECLARE @U dbo.M_ItemUpdates;
+                      INSERT INTO @U VALUES (10, 1, 'NewOne'), (20, 2, 'SkipInactive'), (30, 3, 'NewThree');
+                      EXEC dbo.M_UpdateOutItems @Updates = @U;",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "update_output_into_joined_tvp_alias_zero_matches",
+                sql: "DECLARE @U dbo.M_ItemUpdates;
+                      INSERT INTO @U VALUES (99, 2, 'StillInactive');
+                      EXEC dbo.M_UpdateOutItems @Updates = @U;",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "update_output_joined_source_wildcard_and_self_join",
+                sql: "CREATE TABLE #Src (Seq INT, Id INT, NewLabel VARCHAR(50));
+                      INSERT INTO #Src VALUES (5, 1, 'WildOne');
+                      CREATE TABLE #OutWild (Seq INT, Id INT, NewLabel VARCHAR(50));
+                      UPDATE T
+                      SET T.Name = S.NewLabel
+                      OUTPUT S.*
+                      INTO #OutWild (Seq, Id, NewLabel)
+                      FROM dbo.M_OutItems T
+                      JOIN #Src S ON T.Id = S.Id;
+
+                      CREATE TABLE #SelfOut (PeerId INT, UpdatedId INT, OldName VARCHAR(50), NewName VARCHAR(50));
+                      UPDATE T
+                      SET T.Name = P.Name
+                      OUTPUT P.Id, inserted.Id, deleted.Name, inserted.Name
+                      INTO #SelfOut (PeerId, UpdatedId, OldName, NewName)
+                      FROM dbo.M_OutItems T
+                      JOIN dbo.M_OutItems P ON P.Id = T.Id + 2
+                      WHERE T.Id = 1;
+
+                      SELECT w.Seq, w.Id, w.NewLabel, s.PeerId, s.UpdatedId, s.OldName, s.NewName
+                      FROM #OutWild w
+                      CROSS JOIN #SelfOut s;",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "delete_output_into_joined_tvp_alias",
+                sql: "DECLARE @Del dbo.M_ItemUpdates;
+                      INSERT INTO @Del VALUES (77, 3, 'IgnoreName');
+                      CREATE TABLE #DelOut (Seq INT, Id INT, OldName VARCHAR(50));
+                      DELETE T
+                      OUTPUT S.Seq, deleted.Id, deleted.Name
+                      INTO #DelOut (Seq, Id, OldName)
+                      FROM dbo.M_OutItems T
+                      JOIN @Del S ON T.Id = S.Id;
+                      SELECT Seq, Id, OldName FROM #DelOut ORDER BY Seq;",
+                ordered: true,
+            },
+            DiffStep::ExpectErrCode {
+                label: "update_output_rejects_target_alias_reference_4104",
+                sql: "DECLARE @U dbo.M_ItemUpdates;
+                      INSERT INTO @U VALUES (1, 1, 'X');
+                      UPDATE T
+                      SET T.Name = S.Name
+                      OUTPUT T.Name
+                      FROM dbo.M_OutItems T
+                      JOIN @U S ON T.Id = S.Id;",
+                expected_code: Some(4104),
+            },
         ],
     }
 }

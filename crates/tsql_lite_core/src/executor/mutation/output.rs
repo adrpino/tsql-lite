@@ -10,6 +10,97 @@ use crate::types::{DataType, Value};
 
 use super::super::result::QueryResult;
 
+fn expr_references_qualifier(expr: &crate::ast::Expr, qualifier: &str) -> bool {
+    use crate::ast::Expr;
+    match expr {
+        Expr::QualifiedIdentifier(parts) if parts.len() >= 2 => parts[parts.len() - 2]
+            .eq_ignore_ascii_case(qualifier),
+        Expr::QualifiedWildcard(parts) => parts
+            .last()
+            .is_some_and(|p| p.eq_ignore_ascii_case(qualifier)),
+        Expr::Binary { left, right, .. } => {
+            expr_references_qualifier(left, qualifier)
+                || expr_references_qualifier(right, qualifier)
+        }
+        Expr::Unary { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::TryCast { expr, .. }
+        | Expr::Convert { expr, .. }
+        | Expr::TryConvert { expr, .. } => expr_references_qualifier(expr, qualifier),
+        Expr::FunctionCall { args, .. } => {
+            args.iter().any(|a| expr_references_qualifier(a, qualifier))
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_result,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|e| expr_references_qualifier(e, qualifier))
+                || when_clauses.iter().any(|wc| {
+                    expr_references_qualifier(&wc.condition, qualifier)
+                        || expr_references_qualifier(&wc.result, qualifier)
+                })
+                || else_result
+                    .as_deref()
+                    .is_some_and(|e| expr_references_qualifier(e, qualifier))
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_references_qualifier(expr, qualifier)
+                || list.iter().any(|e| expr_references_qualifier(e, qualifier))
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_references_qualifier(expr, qualifier)
+                || expr_references_qualifier(low, qualifier)
+                || expr_references_qualifier(high, qualifier)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_references_qualifier(expr, qualifier)
+                || expr_references_qualifier(pattern, qualifier)
+                || escape
+                    .as_deref()
+                    .is_some_and(|e| expr_references_qualifier(e, qualifier))
+        }
+        _ => false,
+    }
+}
+
+/// Rejects `OUTPUT` expressions that qualify a column with the mutation target
+/// table/alias itself (SQL Server Msg 4104: must use `INSERTED` / `DELETED`
+/// instead). Runs before storage mutation so failed statements have no side effects.
+pub(crate) fn validate_output_target_alias(
+    output: &[OutputColumn],
+    target_alias: &str,
+) -> Result<(), DbError> {
+    for col in output {
+        if col.source == OutputSource::Expr {
+            if let Some(ref expr) = col.expr {
+                if expr_references_qualifier(expr, target_alias) {
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 4104,
+                        message: format!(
+                            "The multi-part identifier \"{target_alias}.{}\" could not be bound.",
+                            col.column
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build_output_columns(output: &[OutputColumn]) -> Vec<String> {
     output
         .iter()
@@ -23,7 +114,11 @@ fn build_output_columns(output: &[OutputColumn]) -> Vec<String> {
         .collect()
 }
 
-fn expand_wildcards(output: &[OutputColumn], table: &TableDef) -> Vec<OutputColumn> {
+fn expand_wildcards(
+    output: &[OutputColumn],
+    table: &TableDef,
+    extra_sample: &[ContextTable],
+) -> Vec<OutputColumn> {
     let mut expanded = Vec::new();
     for col in output {
         if col.is_wildcard {
@@ -39,6 +134,29 @@ fn expand_wildcards(output: &[OutputColumn], table: &TableDef) -> Vec<OutputColu
                     is_wildcard: false,
                 });
             }
+        } else if col.source == OutputSource::Expr {
+            if let Some(crate::ast::Expr::QualifiedWildcard(parts)) = &col.expr {
+                let qualifier = parts.last().map(String::as_str).unwrap_or("");
+                if let Some(ct) = extra_sample.iter().find(|ct| {
+                    ct.alias.eq_ignore_ascii_case(qualifier)
+                        || ct.table.name.eq_ignore_ascii_case(qualifier)
+                }) {
+                    for scol in &ct.table.columns {
+                        expanded.push(OutputColumn {
+                            source: OutputSource::Expr,
+                            column: scol.name.clone(),
+                            expr: Some(crate::ast::Expr::QualifiedIdentifier(vec![
+                                qualifier.to_string(),
+                                scol.name.clone(),
+                            ])),
+                            alias: None,
+                            is_wildcard: false,
+                        });
+                    }
+                    continue;
+                }
+            }
+            expanded.push(col.clone());
         } else {
             expanded.push(col.clone());
         }
@@ -153,11 +271,40 @@ pub fn build_output_result(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<Option<QueryResult>, DbError> {
+    build_output_result_with_context(
+        output,
+        table,
+        inserted_rows,
+        deleted_rows,
+        None,
+        ctx,
+        catalog,
+        storage,
+        clock,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_output_result_with_context(
+    output: &[OutputColumn],
+    table: &TableDef,
+    inserted_rows: &[&StoredRow],
+    deleted_rows: &[&StoredRow],
+    extra_rows: Option<&[JoinedRow]>,
+    ctx: &mut ExecutionContext<'_>,
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+) -> Result<Option<QueryResult>, DbError> {
     if output.is_empty() {
         return Ok(None);
     }
 
-    let expanded = expand_wildcards(output, table);
+    let extra_sample = extra_rows
+        .and_then(|rows| rows.first())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let expanded = expand_wildcards(output, table, extra_sample);
     let columns = build_output_columns(&expanded);
     let has_expr = expanded.iter().any(|c| c.source == OutputSource::Expr);
     let mut rows = Vec::new();
@@ -175,13 +322,17 @@ pub fn build_output_result(
     }
 
     if !inserted_rows.is_empty() && !deleted_rows.is_empty() {
-        for (inserted, deleted) in inserted_rows.iter().zip(deleted_rows.iter()) {
+        for (i, (inserted, deleted)) in inserted_rows.iter().zip(deleted_rows.iter()).enumerate() {
+            let extra = extra_rows
+                .and_then(|r| r.get(i))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let env = if has_expr {
                 build_output_eval_env(
                     table,
                     Some(&inserted.values),
                     Some(&deleted.values),
-                    &[],
+                    extra,
                     Some("UPDATE"),
                 )
             } else {
@@ -213,9 +364,13 @@ pub fn build_output_result(
     }
 
     if !inserted_rows.is_empty() {
-        for inserted in inserted_rows {
+        for (i, inserted) in inserted_rows.iter().enumerate() {
+            let extra = extra_rows
+                .and_then(|r| r.get(i))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let env = if has_expr {
-                build_output_eval_env(table, Some(&inserted.values), None, &[], Some("INSERT"))
+                build_output_eval_env(table, Some(&inserted.values), None, extra, Some("INSERT"))
             } else {
                 Vec::new()
             };
@@ -244,9 +399,13 @@ pub fn build_output_result(
         }));
     }
 
-    for deleted in deleted_rows {
+    for (i, deleted) in deleted_rows.iter().enumerate() {
+        let extra = extra_rows
+            .and_then(|r| r.get(i))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let env = if has_expr {
-            build_output_eval_env(table, None, Some(&deleted.values), &[], Some("DELETE"))
+            build_output_eval_env(table, None, Some(&deleted.values), extra, Some("DELETE"))
         } else {
             Vec::new()
         };
@@ -297,7 +456,11 @@ pub fn build_output_result_merge(
         return Ok(None);
     }
 
-    let expanded = expand_wildcards(output, table);
+    let merge_extra_sample = merge_rows
+        .first()
+        .map(|r| r.source_row.as_slice())
+        .unwrap_or(&[]);
+    let expanded = expand_wildcards(output, table, merge_extra_sample);
     let columns = build_output_columns(&expanded);
     let has_expr = expanded.iter().any(|c| c.source == OutputSource::Expr);
     let mut rows = Vec::new();
@@ -359,4 +522,143 @@ fn derive_column_types(rows: &[Vec<Value>], num_cols: usize) -> Vec<crate::types
         column_types = vec![crate::types::DataType::VarChar { max_len: 4000 }; num_cols];
     }
     column_types
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::ast::{Expr, OutputColumn, OutputSource};
+    use crate::catalog::{ColumnDef, TableDef};
+    use crate::executor::model::ContextTable;
+    use crate::storage::StoredRow;
+    use crate::types::{DataType, Value};
+
+    use super::{build_output_eval_env, expand_wildcards, validate_output_target_alias};
+
+    fn make_col(id: u32, name: &str, data_type: DataType) -> ColumnDef {
+        ColumnDef {
+            id,
+            name: name.to_string(),
+            data_type,
+            nullable: false,
+            primary_key: false,
+            unique: false,
+            identity: None,
+            default: None,
+            default_constraint_name: None,
+            computed_expr: None,
+            check: None,
+            check_constraint_name: None,
+            collation: None,
+            is_clustered: false,
+            ansi_padding_on: true,
+            is_rowversion: false,
+        }
+    }
+
+    fn sample_source_ctx() -> ContextTable {
+        ContextTable {
+            table: Arc::new(TableDef {
+                id: 2,
+                schema_id: 1,
+                schema_name: "dbo".to_string(),
+                name: "__tablevar_Updates".to_string(),
+                columns: vec![
+                    make_col(1, "Seq", DataType::Int),
+                    make_col(2, "Label", DataType::VarChar { max_len: 50 }),
+                ],
+                check_constraints: vec![],
+                foreign_keys: vec![],
+                unique_constraints: vec![],
+            }),
+            alias: Arc::from("S"),
+            row: Some(Arc::new(StoredRow {
+                values: vec![Value::Int(10), Value::VarChar("New".to_string())],
+                deleted: false,
+            })),
+            storage_index: None,
+            source_aliases: vec![],
+        }
+    }
+
+    fn sample_target_table() -> TableDef {
+        TableDef {
+            id: 1,
+            schema_id: 1,
+            schema_name: "dbo".to_string(),
+            name: "Items".to_string(),
+            columns: vec![make_col(1, "Id", DataType::Int)],
+            check_constraints: vec![],
+            foreign_keys: vec![],
+            unique_constraints: vec![],
+        }
+    }
+
+    #[test]
+    fn expand_wildcards_expands_joined_source_qualified_wildcard() {
+        let target = sample_target_table();
+        let extra = vec![sample_source_ctx()];
+        let output = vec![OutputColumn {
+            source: OutputSource::Expr,
+            column: String::new(),
+            expr: Some(Expr::QualifiedWildcard(vec!["S".to_string()])),
+            alias: None,
+            is_wildcard: false,
+        }];
+        let expanded = expand_wildcards(&output, &target, &extra);
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(expanded[0].column, "Seq");
+        assert_eq!(expanded[1].column, "Label");
+        assert_eq!(
+            expanded[0].expr,
+            Some(Expr::QualifiedIdentifier(vec![
+                "S".to_string(),
+                "Seq".to_string()
+            ]))
+        );
+    }
+
+    #[test]
+    fn build_output_eval_env_binds_extra_source_inserted_and_deleted() {
+        let target = sample_target_table();
+        let extra = vec![sample_source_ctx()];
+        let env = build_output_eval_env(
+            &target,
+            Some(&[Value::Int(1)]),
+            Some(&[Value::Int(1)]),
+            &extra,
+            Some("UPDATE"),
+        );
+        let aliases: Vec<&str> = env.iter().map(|ct| ct.alias.as_ref()).collect();
+        assert_eq!(aliases, vec!["S", "__output_meta", "INSERTED", "DELETED"]);
+    }
+
+    #[test]
+    fn validate_output_target_alias_rejects_target_with_4104_and_allows_source() {
+        let bad = vec![OutputColumn {
+            source: OutputSource::Expr,
+            column: "Name".to_string(),
+            expr: Some(Expr::QualifiedIdentifier(vec![
+                "T".to_string(),
+                "Name".to_string(),
+            ])),
+            alias: None,
+            is_wildcard: false,
+        }];
+        let err = validate_output_target_alias(&bad, "t").unwrap_err();
+        assert_eq!(err.number(), 4104);
+
+        let good = vec![OutputColumn {
+            source: OutputSource::Expr,
+            column: "Seq".to_string(),
+            expr: Some(Expr::QualifiedIdentifier(vec![
+                "S".to_string(),
+                "Seq".to_string(),
+            ])),
+            alias: None,
+            is_wildcard: false,
+        }];
+        assert!(validate_output_target_alias(&good, "T").is_ok());
+    }
 }

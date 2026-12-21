@@ -80,6 +80,107 @@ impl FromEval {
     }
 }
 
+/// Resolves the output shape (`Vec<ContextTable>` with `row: None`) of a `FROM`
+/// tree without executing joins or materializing virtual metadata rows.
+/// Returns `None` for sources that require binding/execution (derived subqueries,
+/// views, TVFs, row constructors, or temporal queries).
+pub(crate) fn resolve_from_shape(
+    executor: &QueryExecutor<'_>,
+    node: &FromNode,
+    ctx: &ExecutionContext,
+) -> Option<Vec<ContextTable>> {
+    resolve_from_shape_inner(executor, node, ctx, 0)
+}
+
+fn resolve_from_shape_inner(
+    executor: &QueryExecutor<'_>,
+    node: &FromNode,
+    ctx: &ExecutionContext,
+    depth: usize,
+) -> Option<Vec<ContextTable>> {
+    if depth > 16 {
+        return None;
+    }
+    match node {
+        FromNode::Table(table_ref) => {
+            if table_ref.pivot.is_some()
+                || table_ref.unpivot.is_some()
+                || table_ref.system_time.is_some()
+            {
+                return None;
+            }
+            let crate::ast::TableFactor::Named(ref obj) = table_ref.factor else {
+                return None;
+            };
+            let orig_schema = obj.schema_or_dbo();
+            let orig_name = obj.name.as_str();
+            if let Some(synonym) = executor.catalog.find_synonym(orig_schema, orig_name) {
+                let mut resolved = table_ref.clone();
+                resolved.factor = crate::ast::TableFactor::Named(synonym.base_object.clone());
+                return resolve_from_shape_inner(
+                    executor,
+                    &FromNode::Table(resolved),
+                    ctx,
+                    depth + 1,
+                );
+            }
+            if executor.catalog.find_view(orig_schema, orig_name).is_some() {
+                return None;
+            }
+            let mapped_name = ctx.resolve_table_name(orig_name);
+            let effective_alias = match (&table_ref.alias, mapped_name.as_deref()) {
+                (Some(a), _) => a.as_str(),
+                (None, Some(_)) => orig_name,
+                (None, None) => orig_name,
+            };
+            let name = mapped_name.as_deref().unwrap_or(orig_name);
+            let norm = crate::executor::string_norm::normalize_identifier(name);
+            if let Some(cte) = ctx.row.ctes.get(&norm) {
+                return Some(vec![ContextTable {
+                    table: std::sync::Arc::new(cte.table_def.clone()),
+                    alias: std::sync::Arc::from(effective_alias),
+                    row: None,
+                    storage_index: None,
+                    source_aliases: Vec::new(),
+                }]);
+            }
+            if let Some(vt_def) =
+                crate::executor::metadata::resolve_virtual_table_def(orig_schema, name)
+            {
+                let alias: std::sync::Arc<str> = std::sync::Arc::from(
+                    table_ref.alias.as_deref().unwrap_or(vt_def.name.as_str()),
+                );
+                return Some(vec![ContextTable {
+                    table: std::sync::Arc::new(vt_def),
+                    alias,
+                    row: None,
+                    storage_index: None,
+                    source_aliases: Vec::new(),
+                }]);
+            }
+            let table = executor.catalog.find_table_arc(orig_schema, name)?;
+            let alias_str = match (&table_ref.alias, mapped_name.as_deref()) {
+                (Some(a), _) => a.as_str(),
+                (None, Some(_)) => orig_name,
+                (None, None) => table.name.as_str(),
+            };
+            Some(vec![ContextTable {
+                alias: std::sync::Arc::from(alias_str),
+                table,
+                row: None,
+                storage_index: None,
+                source_aliases: Vec::new(),
+            }])
+        }
+        FromNode::Join { left, right, .. } => {
+            let mut shape = resolve_from_shape_inner(executor, left, ctx, depth + 1)?;
+            shape.extend(resolve_from_shape_inner(executor, right, ctx, depth + 1)?);
+            Some(shape)
+        }
+        FromNode::Aliased { .. } => None,
+    }
+}
+
 pub(crate) fn execute_from_clause(
     executor: &QueryExecutor<'_>,
     node: &FromNode,
@@ -372,7 +473,7 @@ fn execute_table_ref_with_predicate(
                 vec![ContextTable {
                     table: bound.table.clone(),
                     alias: bound.alias.clone(),
-                    row: Some(std::sync::Arc::new(row.clone())),
+                    row: Some(std::sync::Arc::clone(row)),
                     storage_index: Some(i),
                     source_aliases: Vec::new(),
                 }]
@@ -688,5 +789,100 @@ fn count_joins(from_clause: Option<&FromNode>) -> usize {
         Some(FromNode::Join { left, right, .. }) => {
             1 + count_joins(Some(left)) + count_joins(Some(right))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{ObjectName, TableFactor, TableRef};
+    use crate::catalog::{CatalogImpl, TableRegistry};
+    use crate::executor::clock::SystemClock;
+    use crate::executor::session::SessionRuntime;
+    use crate::storage::InMemoryStorage;
+
+    fn named_table(schema: Option<&str>, name: &str, alias: Option<&str>) -> FromNode {
+        FromNode::Table(TableRef {
+            factor: TableFactor::Named(ObjectName {
+                database: None,
+                schema: schema.map(str::to_string),
+                name: name.to_string(),
+            }),
+            alias: alias.map(str::to_string),
+            hints: vec![],
+            pivot: None,
+            unpivot: None,
+            system_time: None,
+        })
+    }
+
+    #[test]
+    fn resolve_from_shape_covers_virtual_tables_regular_tables_and_joins() {
+        let mut catalog = CatalogImpl::new();
+        catalog.register_table(TableDef {
+            id: 7,
+            schema_id: 1,
+            schema_name: "dbo".to_string(),
+            name: "Widgets".to_string(),
+            columns: vec![],
+            check_constraints: vec![],
+            foreign_keys: vec![],
+            unique_constraints: vec![],
+        });
+        let storage = InMemoryStorage::default();
+        let clock = SystemClock;
+        let qe = QueryExecutor {
+            catalog: &catalog,
+            storage: &storage,
+            clock: &clock,
+        };
+        let mut rt = SessionRuntime::<CatalogImpl, InMemoryStorage>::new();
+        let ctx = ExecutionContext::from_session(&mut rt, 1, None);
+
+        let join_node = FromNode::Join {
+            left: Box::new(named_table(Some("sys"), "schemas", Some("s"))),
+            join_type: crate::ast::JoinType::Cross,
+            right: Box::new(named_table(Some("sys"), "objects", Some("o"))),
+            on: None,
+        };
+        let shape = resolve_from_shape(&qe, &join_node, &ctx).expect("virtual join shape");
+        assert_eq!(shape.len(), 2);
+        assert_eq!(shape[0].alias.as_ref(), "s");
+        assert_eq!(shape[1].alias.as_ref(), "o");
+        assert!(shape[0].row.is_none());
+        assert!(shape[1].row.is_none());
+        assert!(shape[1].table.columns.iter().any(|c| c.name == "name"));
+
+        let tbl_shape =
+            resolve_from_shape(&qe, &named_table(Some("dbo"), "Widgets", Some("w")), &ctx)
+                .expect("regular table shape");
+        assert_eq!(tbl_shape.len(), 1);
+        assert_eq!(tbl_shape[0].alias.as_ref(), "w");
+        assert_eq!(tbl_shape[0].table.id, 7);
+
+        let derived = FromNode::Table(TableRef {
+            factor: TableFactor::Derived(Box::new(crate::ast::SelectStmt {
+                distinct: false,
+                top: None,
+                projection: vec![],
+                into_table: None,
+                from_clause: None,
+                applies: vec![],
+                selection: None,
+                group_by: vec![],
+                having: None,
+                order_by: vec![],
+                offset: None,
+                fetch: None,
+                set_op: None,
+                extra: None,
+            })),
+            alias: Some("d".to_string()),
+            hints: vec![],
+            pivot: None,
+            unpivot: None,
+            system_time: None,
+        });
+        assert!(resolve_from_shape(&qe, &derived, &ctx).is_none());
     }
 }

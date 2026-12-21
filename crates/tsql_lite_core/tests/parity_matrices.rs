@@ -3755,3 +3755,123 @@ fn matrix_17_unique_index_and_incoming_fk_update_regression() {
         .unwrap();
     assert_eq!(cascaded.rows[0][0].to_integer_i64(), Some(20));
 }
+
+// ============================================================================
+// Matrix 18: Shape-only semi-join probes & statement-scoped virtual table cache
+//            (verifies decorrelated NOT EXISTS on sys.* joins + DDL freshness)
+// ============================================================================
+#[test]
+fn matrix_18_semi_join_shape_probe_and_virtual_table_cache_freshness() {
+    let engine = Engine::new();
+
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M18_Base (Id INT PRIMARY KEY, Name NVARCHAR(30) NOT NULL);
+         CREATE TABLE dbo.M18_Snapshot (
+             SchemaName SYSNAME NOT NULL,
+             ObjectName SYSNAME NOT NULL
+         );
+         INSERT INTO dbo.M18_Snapshot (SchemaName, ObjectName)
+         VALUES (N'dbo', N'M18_Base'),
+                (N'dbo', N'usp_M18_Proc'),
+                (N'dbo', N'usp_M18_Missing');",
+    )
+    .unwrap();
+    exec_batch(
+        &engine,
+        "CREATE PROCEDURE dbo.usp_M18_Proc AS BEGIN SELECT 1; END;",
+    )
+    .unwrap();
+
+    // 1. Decorrelated DELETE ... WHERE NOT EXISTS over multi-table (sys.schemas, sys.objects)
+    exec_batch(
+        &engine,
+        "DELETE snap
+         FROM dbo.M18_Snapshot snap
+         WHERE NOT EXISTS (
+             SELECT 1
+             FROM sys.schemas s, sys.objects o
+             WHERE s.schema_id = o.schema_id
+               AND s.name = snap.SchemaName
+               AND o.name = snap.ObjectName
+         );",
+    )
+    .unwrap();
+    let remaining = engine
+        .query("SELECT ObjectName FROM dbo.M18_Snapshot ORDER BY ObjectName;")
+        .unwrap();
+    let names: Vec<String> = remaining
+        .rows
+        .iter()
+        .map(|r| r[0].to_string_value())
+        .collect();
+    assert_eq!(names, vec!["M18_Base", "usp_M18_Proc"]);
+
+    // 2. Derived-table self-join over sys.schemas + sys.objects within one statement
+    let self_join = exec_batch(
+        &engine,
+        "SELECT c.ObjectName, p.ObjectName AS ParentName
+         FROM (
+             SELECT o.object_id, o.parent_object_id, s.name AS SchemaName, o.name AS ObjectName
+             FROM sys.schemas s, sys.objects o
+             WHERE s.schema_id = o.schema_id
+         ) c
+         LEFT OUTER JOIN (
+             SELECT o.object_id, o.name AS ObjectName
+             FROM sys.schemas s, sys.objects o
+             WHERE s.schema_id = o.schema_id
+         ) p ON p.object_id = c.parent_object_id
+         WHERE c.ObjectName = N'M18_Base';",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(self_join.rows.len(), 1);
+    assert_eq!(self_join.rows[0][0].to_string_value(), "M18_Base");
+
+    // 3. Cache is statement-scoped: DDL between statements is immediately visible
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M18_LateTable (Id INT NOT NULL, Extra NVARCHAR(10) NULL);",
+    )
+    .unwrap();
+    let after_create = engine
+        .query("SELECT COUNT(*) FROM sys.objects WHERE name = N'M18_LateTable';")
+        .unwrap();
+    assert_eq!(after_create.rows[0][0].to_integer_i64(), Some(1));
+    let cols_after_create = engine
+        .query(
+            "SELECT COUNT(*)
+             FROM sys.all_columns A
+             CROSS JOIN sys.all_columns B
+             WHERE A.name = N'Extra' AND B.name = N'Extra';",
+        )
+        .unwrap();
+    assert!(cols_after_create.rows[0][0].to_integer_i64().unwrap() >= 1);
+
+    exec_batch(&engine, "DROP TABLE dbo.M18_LateTable;").unwrap();
+    let after_drop = engine
+        .query("SELECT COUNT(*) FROM sys.objects WHERE name = N'M18_LateTable';")
+        .unwrap();
+    assert_eq!(after_drop.rows[0][0].to_integer_i64(), Some(0));
+
+    // 4. Newly inserted snapshot row matched by EXISTS over sys.objects after CREATE TABLE
+    exec_batch(
+        &engine,
+        "INSERT INTO dbo.M18_Snapshot VALUES (N'dbo', N'M18_LateTable');",
+    )
+    .unwrap();
+    let missing_cnt = engine
+        .query(
+            "SELECT COUNT(*)
+             FROM dbo.M18_Snapshot snap
+             WHERE NOT EXISTS (
+                 SELECT 1
+                 FROM sys.schemas s, sys.objects o
+                 WHERE s.schema_id = o.schema_id
+                   AND s.name = snap.SchemaName
+                   AND o.name = snap.ObjectName
+             );",
+        )
+        .unwrap();
+    assert_eq!(missing_cnt.rows[0][0].to_integer_i64(), Some(1));
+}

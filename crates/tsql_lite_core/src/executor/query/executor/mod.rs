@@ -11,6 +11,21 @@ use super::QueryExecutor;
 use crate::executor::context::ExecutionContext;
 use crate::executor::model::JoinedRow;
 
+pub(super) fn with_virtual_table_cache<T>(
+    ctx: &mut ExecutionContext,
+    f: impl FnOnce(&mut ExecutionContext) -> T,
+) -> T {
+    let owns_cache = ctx.session.extras.virtual_table_cache.is_none();
+    if owns_cache {
+        ctx.session.extras.virtual_table_cache = Some(std::collections::HashMap::new());
+    }
+    let res = f(ctx);
+    if owns_cache {
+        ctx.session.extras.virtual_table_cache = None;
+    }
+    res
+}
+
 impl<'a> QueryExecutor<'a> {
     pub fn execute_select(
         &self,
@@ -166,8 +181,10 @@ impl<'a> QueryExecutor<'a> {
         query: RelationalQuery<'_>,
         ctx: &mut ExecutionContext,
     ) -> Result<Vec<JoinedRow>, DbError> {
-        let mut source_eval = source::execute_source(self, &query, ctx)?;
-        source_eval.materialize(ctx, self.catalog, self.storage, self.clock)
+        with_virtual_table_cache(ctx, |ctx| {
+            let mut source_eval = source::execute_source(self, &query, ctx)?;
+            source_eval.materialize(ctx, self.catalog, self.storage, self.clock)
+        })
     }
 
     /// Executes a simple non-grouped, non-distinct SELECT and also captures
@@ -195,46 +212,50 @@ impl<'a> QueryExecutor<'a> {
             return Ok((res, Vec::new()));
         }
 
-        super::from_tree::enforce_query_governor_cost_limit(&query, ctx)?;
-        let mut source_eval = source::execute_source(self, &query, ctx)?;
-        let source_shape = source_eval.shape.clone();
-        let source_rows = source_eval.materialize(ctx, self.catalog, self.storage, self.clock)?;
+        with_virtual_table_cache(ctx, |ctx| {
+            super::from_tree::enforce_query_governor_cost_limit(&query, ctx)?;
+            let mut source_eval = source::execute_source(self, &query, ctx)?;
+            let source_shape = source_eval.shape.clone();
+            let source_rows =
+                source_eval.materialize(ctx, self.catalog, self.storage, self.clock)?;
 
-        // Collect base-table storage indices aligned 1:1 with source_rows before projection.
-        let mut base_targets: Vec<crate::executor::cte::CteBaseTarget> = Vec::new();
-        for (pos, ct) in source_shape.iter().enumerate() {
-            if ct.table.id > 0 {
-                let row_indices = source_rows
-                    .iter()
-                    .map(|jr| jr.get(pos).and_then(|c| c.storage_index))
-                    .collect();
-                base_targets.push(crate::executor::cte::CteBaseTarget {
-                    table_def: ct.table.as_ref().clone(),
-                    row_indices,
-                });
+            // Collect base-table storage indices aligned 1:1 with source_rows before projection.
+            let mut base_targets: Vec<crate::executor::cte::CteBaseTarget> = Vec::new();
+            for (pos, ct) in source_shape.iter().enumerate() {
+                if ct.table.id > 0 {
+                    let row_indices = source_rows
+                        .iter()
+                        .map(|jr| jr.get(pos).and_then(|c| c.storage_index))
+                        .collect();
+                    base_targets.push(crate::executor::cte::CteBaseTarget {
+                        table_def: ct.table.as_ref().clone(),
+                        row_indices,
+                    });
+                }
             }
-        }
 
-        let shape_opt = if source_shape.is_empty() {
-            None
-        } else {
-            Some(&source_shape)
-        };
-        let mut result = super::finalize::finalize_rows(self, &query, source_rows, shape_opt, ctx)?;
-        if ctx.options.rowcount > 0 && result.rows.len() > ctx.options.rowcount as usize {
-            result.rows.truncate(ctx.options.rowcount as usize);
-            for bt in &mut base_targets {
-                bt.row_indices.truncate(result.rows.len());
+            let shape_opt = if source_shape.is_empty() {
+                None
+            } else {
+                Some(&source_shape)
+            };
+            let mut result =
+                super::finalize::finalize_rows(self, &query, source_rows, shape_opt, ctx)?;
+            if ctx.options.rowcount > 0 && result.rows.len() > ctx.options.rowcount as usize {
+                result.rows.truncate(ctx.options.rowcount as usize);
+                for bt in &mut base_targets {
+                    bt.row_indices.truncate(result.rows.len());
+                }
             }
-        }
-        // Only expose base targets when row count stayed 1:1 (no implicit aggregate collapse).
-        if base_targets
-            .first()
-            .is_some_and(|bt| bt.row_indices.len() != result.rows.len())
-        {
-            base_targets.clear();
-        }
-        Ok((result, base_targets))
+            // Only expose base targets when row count stayed 1:1 (no implicit aggregate collapse).
+            if base_targets
+                .first()
+                .is_some_and(|bt| bt.row_indices.len() != result.rows.len())
+            {
+                base_targets.clear();
+            }
+            Ok((result, base_targets))
+        })
     }
 }
 

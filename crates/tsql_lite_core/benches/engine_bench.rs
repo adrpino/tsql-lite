@@ -403,3 +403,105 @@ fn bench_14_update_1500_rows_with_incoming_fk_catalog(bencher: divan::Bencher) {
             black_box(db);
         });
 }
+
+fn seed_wide_catalog_db(table_count: usize, cols_per_table: usize) -> (Database, SessionId) {
+    let (db, sid) = new_db_and_session();
+    for t in 0..table_count {
+        let mut cols = Vec::with_capacity(cols_per_table);
+        cols.push("Id INT PRIMARY KEY".to_string());
+        for c in 1..cols_per_table {
+            cols.push(format!("Col_{c} INT NOT NULL DEFAULT 0"));
+        }
+        exec_sql(
+            &db,
+            sid,
+            &format!("CREATE TABLE dbo.CatTbl_{t} ({});", cols.join(", ")),
+        );
+    }
+    for v in 0..50 {
+        exec_sql(
+            &db,
+            sid,
+            &format!(
+                "CREATE VIEW dbo.CatView_{v} AS SELECT Id FROM dbo.CatTbl_{};",
+                v % table_count
+            ),
+        );
+    }
+    for p in 0..50 {
+        exec_sql(
+            &db,
+            sid,
+            &format!("CREATE PROCEDURE dbo.usp_CatProc_{p} AS BEGIN SELECT 1 AS Ok; END;"),
+        );
+    }
+    (db, sid)
+}
+
+#[divan::bench]
+fn bench_15_not_exists_join_sys_objects(bencher: divan::Bencher) {
+    let (db, sid) = seed_wide_catalog_db(200, 10);
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.ObjectSnapshot (
+            SchemaName SYSNAME NOT NULL,
+            ObjectName SYSNAME NOT NULL
+        );
+        INSERT INTO dbo.ObjectSnapshot (SchemaName, ObjectName)
+        SELECT s.name, o.name
+        FROM sys.schemas s, sys.objects o
+        WHERE s.schema_id = o.schema_id;
+        INSERT INTO dbo.ObjectSnapshot (SchemaName, ObjectName)
+        VALUES (N'dbo', N'usp_ObsoleteMissing_1'), (N'dbo', N'usp_ObsoleteMissing_2');",
+    );
+    bencher.bench_local(|| {
+        black_box(query_rows(
+            &db,
+            sid,
+            "SELECT COUNT(*) AS LiveCount
+             FROM dbo.ObjectSnapshot snap
+             WHERE NOT EXISTS (
+                 SELECT 1
+                 FROM sys.schemas s, sys.objects o
+                 WHERE s.schema_id = o.schema_id
+                   AND s.name = snap.SchemaName
+                   AND o.name = snap.ObjectName
+             );",
+        ));
+        black_box(query_rows(
+            &db,
+            sid,
+            "SELECT c.ObjectSchemaName, c.ObjectName, p.ObjectName AS ParentName
+             FROM (
+                 SELECT o.object_id, o.parent_object_id, s.name AS ObjectSchemaName, o.name AS ObjectName
+                 FROM sys.schemas s, sys.objects o
+                 WHERE s.schema_id = o.schema_id
+             ) c
+             LEFT OUTER JOIN (
+                 SELECT o.object_id, s.name AS ObjectSchemaName, o.name AS ObjectName
+                 FROM sys.schemas s, sys.objects o
+                 WHERE s.schema_id = o.schema_id
+             ) p ON p.object_id = c.parent_object_id;",
+        ));
+    });
+}
+
+#[divan::bench]
+fn bench_16_sys_all_columns_cross_join_top_1500(bencher: divan::Bencher) {
+    let (db, sid) = seed_wide_catalog_db(200, 10);
+    bencher.bench_local(|| {
+        black_box(query_rows(
+            &db,
+            sid,
+            "SELECT TOP (1500)
+                 DATEADD(
+                     MINUTE,
+                     CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS INT),
+                     '2026-01-01T00:00:00'
+                 )
+             FROM sys.all_columns A
+             CROSS JOIN sys.all_columns B;",
+        ));
+    });
+}

@@ -22,24 +22,62 @@ pub(crate) trait VirtualTable {
     fn rows(&self, catalog: &dyn Catalog, ctx: &ExecutionContext) -> Vec<StoredRow>;
 }
 
-pub(crate) fn resolve_virtual_table(
-    schema: &str,
-    name: &str,
-    catalog: &dyn Catalog,
-    ctx: &ExecutionContext,
-) -> Option<(TableDef, Vec<StoredRow>)> {
-    let vt: Option<Box<dyn VirtualTable>> = if let Some(vt) = sys::lookup(schema, name) {
+fn lookup_virtual_table(schema: &str, name: &str) -> Option<Box<dyn VirtualTable>> {
+    if let Some(vt) = sys::lookup(schema, name) {
         Some(vt)
     } else if schema.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
         info_schema_dispatch::lookup(name)
     } else {
         None
-    };
-    vt.map(|v| {
+    }
+}
+
+/// Returns only the schema definition of a virtual metadata table without
+/// materializing its rows (used for subquery shape probing / decorrelation).
+pub(crate) fn resolve_virtual_table_def(schema: &str, name: &str) -> Option<TableDef> {
+    lookup_virtual_table(schema, name).map(|v| {
         let mut def = v.definition();
         def.schema_name = schema.to_string();
-        (def, v.rows(catalog, ctx))
+        def
     })
+}
+
+pub(crate) fn resolve_virtual_table(
+    schema: &str,
+    name: &str,
+    catalog: &dyn Catalog,
+    ctx: &mut ExecutionContext,
+) -> Option<(
+    std::sync::Arc<TableDef>,
+    crate::executor::model::SharedVirtualRows,
+)> {
+    let vt = lookup_virtual_table(schema, name)?;
+    if ctx.session.extras.virtual_table_cache.is_some() {
+        let key = (schema.to_ascii_lowercase(), name.to_ascii_lowercase());
+        if let Some((def, rows)) = ctx
+            .session
+            .extras
+            .virtual_table_cache
+            .as_ref()
+            .and_then(|m| m.get(&key))
+        {
+            return Some((std::sync::Arc::clone(def), std::sync::Arc::clone(rows)));
+        }
+        let mut def = vt.definition();
+        def.schema_name = schema.to_string();
+        let def = std::sync::Arc::new(def);
+        let rows = crate::executor::model::wrap_virtual_rows(vt.rows(catalog, ctx));
+        if let Some(ref mut cache) = ctx.session.extras.virtual_table_cache {
+            cache.insert(key, (std::sync::Arc::clone(&def), std::sync::Arc::clone(&rows)));
+        }
+        return Some((def, rows));
+    }
+    let mut def = vt.definition();
+    def.schema_name = schema.to_string();
+    Some((
+        std::sync::Arc::new(def),
+        crate::executor::model::wrap_virtual_rows(vt.rows(catalog, ctx)),
+    ))
 }
 
 pub(crate) const DB_CATALOG: &str = "tsql_lite";
@@ -322,4 +360,68 @@ pub(super) fn builtin_types_rows() -> Vec<StoredRow> {
             deleted: false,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{CatalogImpl, SchemaDef, TableRegistry};
+    use crate::executor::session::SessionRuntime;
+    use crate::storage::InMemoryStorage;
+
+    #[test]
+    fn resolve_virtual_table_def_returns_schema_without_building_rows() {
+        let obj_def = resolve_virtual_table_def("sys", "objects").expect("sys.objects def");
+        assert_eq!(obj_def.schema_name, "sys");
+        assert_eq!(obj_def.name, "objects");
+        assert!(obj_def.columns.iter().any(|c| c.name == "object_id"));
+
+        let col_def = resolve_virtual_table_def("sys", "all_columns").expect("sys.all_columns def");
+        assert_eq!(col_def.name, "all_columns");
+        assert!(col_def.columns.iter().any(|c| c.name == "name"));
+
+        let info_def = resolve_virtual_table_def("INFORMATION_SCHEMA", "TABLES")
+            .expect("INFORMATION_SCHEMA.TABLES def");
+        assert_eq!(info_def.schema_name, "INFORMATION_SCHEMA");
+
+        assert!(resolve_virtual_table_def("dbo", "DoesNotExistTable").is_none());
+    }
+
+    #[test]
+    fn resolve_virtual_table_reuses_shared_arc_within_statement_cache() {
+        let mut catalog = CatalogImpl::new();
+        catalog.register_table(TableDef {
+            id: 1,
+            schema_id: 1,
+            schema_name: "dbo".to_string(),
+            name: "SampleTbl".to_string(),
+            columns: vec![],
+            check_constraints: vec![],
+            foreign_keys: vec![],
+            unique_constraints: vec![],
+        });
+        let _ = SchemaDef {
+            id: 1,
+            name: "dbo".to_string(),
+        };
+
+        let mut rt = SessionRuntime::<CatalogImpl, InMemoryStorage>::new();
+        let mut ctx = ExecutionContext::from_session(&mut rt, 1, None);
+        ctx.session.extras.virtual_table_cache = Some(std::collections::HashMap::new());
+
+        let (def1, rows1) =
+            resolve_virtual_table("sys", "objects", &catalog, &mut ctx).expect("first");
+        let (def2, rows2) =
+            resolve_virtual_table("SYS", "OBJECTS", &catalog, &mut ctx).expect("second");
+
+        assert!(std::sync::Arc::ptr_eq(&def1, &def2));
+        assert!(std::sync::Arc::ptr_eq(&rows1, &rows2));
+        assert!(!rows1.is_empty());
+
+        // Clearing cache forces fresh materialization after catalog changes.
+        ctx.session.extras.virtual_table_cache = None;
+        let (_def3, rows3) =
+            resolve_virtual_table("sys", "objects", &catalog, &mut ctx).expect("uncached");
+        assert!(!std::sync::Arc::ptr_eq(&rows1, &rows3));
+    }
 }

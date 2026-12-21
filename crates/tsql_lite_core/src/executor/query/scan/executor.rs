@@ -89,7 +89,7 @@ fn bind_table_rows(
                 vec![crate::executor::model::ContextTable {
                     table: bound.table.clone(),
                     alias: bound.alias.clone(),
-                    row: Some(std::sync::Arc::new(row.clone())),
+                    row: Some(std::sync::Arc::clone(row)),
                     storage_index: Some(i),
                     source_aliases: Vec::new(),
                 }]

@@ -200,7 +200,7 @@ pub(super) fn bind_builtin_tvf(
     Ok(Some(BoundTable {
         table: std::sync::Arc::new(table_def),
         alias: std::sync::Arc::from(tref.alias.as_deref().unwrap_or("STRING_SPLIT")),
-        virtual_rows: Some(rows),
+        virtual_rows: Some(crate::executor::model::wrap_virtual_rows(rows)),
     }))
 }
 
@@ -283,7 +283,7 @@ fn bind_xml_nodes(
     Ok(Some(BoundTable {
         table: std::sync::Arc::new(table_def),
         alias: std::sync::Arc::from(tref.alias.as_deref().unwrap_or("nodes")),
-        virtual_rows: Some(rows),
+        virtual_rows: Some(crate::executor::model::wrap_virtual_rows(rows)),
     }))
 }
 
@@ -777,7 +777,7 @@ fn bind_openjson(
         return Ok(Some(BoundTable {
             table: std::sync::Arc::new(table_def),
             alias: std::sync::Arc::from(tref.alias.as_deref().unwrap_or("OPENJSON")),
-            virtual_rows: Some(rows),
+            virtual_rows: Some(crate::executor::model::wrap_virtual_rows(rows)),
         }));
     }
 
@@ -857,7 +857,7 @@ fn bind_openjson(
     Ok(Some(BoundTable {
         table: std::sync::Arc::new(table_def),
         alias: std::sync::Arc::from(tref.alias.as_deref().unwrap_or("OPENJSON")),
-        virtual_rows: Some(rows),
+        virtual_rows: Some(crate::executor::model::wrap_virtual_rows(rows)),
     }))
 }
 
@@ -1222,7 +1222,7 @@ fn bind_dm_os_volume_stats(
     Ok(Some(BoundTable {
         table: std::sync::Arc::new(table_def),
         alias: std::sync::Arc::from(alias.as_str()),
-        virtual_rows: Some(rows),
+        virtual_rows: Some(crate::executor::model::wrap_virtual_rows(rows)),
     }))
 }
 
@@ -1281,7 +1281,7 @@ fn bind_fn_my_permissions(tref: &TableRef) -> Result<Option<BoundTable>, DbError
     Ok(Some(BoundTable {
         table: std::sync::Arc::new(table_def),
         alias: std::sync::Arc::from(tref.alias.as_deref().unwrap_or("fn_my_permissions")),
-        virtual_rows: Some(rows),
+        virtual_rows: Some(crate::executor::model::wrap_virtual_rows(rows)),
     }))
 }
 
@@ -1475,7 +1475,7 @@ fn bind_fn_listextendedproperty(
     Ok(Some(BoundTable {
         table: std::sync::Arc::new(table_def),
         alias: std::sync::Arc::from(tref.alias.as_deref().unwrap_or("fn_listextendedproperty")),
-        virtual_rows: Some(rows),
+        virtual_rows: Some(crate::executor::model::wrap_virtual_rows(rows)),
     }))
 }
 
@@ -1714,6 +1714,6 @@ fn bind_generate_series(
     Ok(Some(BoundTable {
         table: std::sync::Arc::new(table_def),
         alias: std::sync::Arc::from(tref.alias.as_deref().unwrap_or("GENERATE_SERIES")),
-        virtual_rows: Some(rows),
+        virtual_rows: Some(crate::executor::model::wrap_virtual_rows(rows)),
     }))
 }

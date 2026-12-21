@@ -121,6 +121,6 @@ pub(super) fn query_result_to_bound_table(
     BoundTable {
         alias: std::sync::Arc::from(alias),
         table: std::sync::Arc::new(table_def),
-        virtual_rows: Some(rows),
+        virtual_rows: Some(crate::executor::model::wrap_virtual_rows(rows)),
     }
 }

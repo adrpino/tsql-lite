@@ -67,21 +67,23 @@ pub(crate) fn execute_select_internal(
     query: &RelationalQuery,
     ctx: &mut ExecutionContext,
 ) -> Result<QueryResult, DbError> {
-    from_tree::enforce_query_governor_cost_limit(query, ctx)?;
-    let early_limit = compute_early_materialize_limit(executor, query, ctx);
-    let mut source_eval = source::execute_source(executor, query, ctx)?;
-    let source_shape = source_eval.shape.clone();
-    let rows = source_eval.materialize_limited(
-        early_limit,
-        ctx,
-        executor.catalog,
-        executor.storage,
-        executor.clock,
-    )?;
-    let shape_opt = if source_shape.is_empty() {
-        None
-    } else {
-        Some(&source_shape)
-    };
-    finalize::finalize_rows(executor, query, rows, shape_opt, ctx)
+    super::with_virtual_table_cache(ctx, |ctx| {
+        from_tree::enforce_query_governor_cost_limit(query, ctx)?;
+        let early_limit = compute_early_materialize_limit(executor, query, ctx);
+        let mut source_eval = source::execute_source(executor, query, ctx)?;
+        let source_shape = source_eval.shape.clone();
+        let rows = source_eval.materialize_limited(
+            early_limit,
+            ctx,
+            executor.catalog,
+            executor.storage,
+            executor.clock,
+        )?;
+        let shape_opt = if source_shape.is_empty() {
+            None
+        } else {
+            Some(&source_shape)
+        };
+        finalize::finalize_rows(executor, query, rows, shape_opt, ctx)
+    })
 }

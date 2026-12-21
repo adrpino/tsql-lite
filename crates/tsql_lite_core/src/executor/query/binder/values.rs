@@ -89,7 +89,7 @@ pub(super) fn bind_plain_table(
             return Ok(BoundTable {
                 alias: std::sync::Arc::from(alias),
                 table: std::sync::Arc::new(table_def),
-                virtual_rows: Some(virtual_rows),
+                virtual_rows: Some(crate::executor::model::wrap_virtual_rows(virtual_rows)),
             });
         }
         _ => {}
@@ -117,7 +117,7 @@ pub(super) fn bind_plain_table(
     if let Some((table, rows)) = resolve_virtual_table(schema, name, catalog, ctx) {
         return Ok(BoundTable {
             alias: std::sync::Arc::from(effective_alias.unwrap_or(name)),
-            table: std::sync::Arc::new(table),
+            table,
             virtual_rows: Some(rows),
         });
     }

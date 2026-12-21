@@ -33,6 +33,7 @@ pub fn all_suites() -> Vec<DiffSuite> {
         generic_parity_matrices(),
         fk_set_default_and_unique_batch_parity(),
         view_columns_metadata_parity(),
+        fn_listextendedproperty_parity(),
     ]
 }
 
@@ -2654,6 +2655,46 @@ fn view_columns_metadata_parity() -> DiffSuite {
                       FROM INFORMATION_SCHEMA.COLUMNS
                       WHERE TABLE_NAME LIKE 'vVc%'
                       ORDER BY TABLE_NAME, ORDINAL_POSITION;",
+                ordered: true,
+            },
+        ],
+    }
+}
+
+fn fn_listextendedproperty_parity() -> DiffSuite {
+    DiffSuite {
+        name: "fn_listextendedproperty_parity",
+        category: "Catalog & Metadata",
+        min_sql_version: 15,
+        setup_batches: &[
+            "CREATE TABLE dbo.ExtItems (Id INT PRIMARY KEY, Name NVARCHAR(50));",
+            "EXEC sp_addextendedproperty @name=N'MS_Description', @value=N'DB desc';",
+            "EXEC sp_addextendedproperty @name=N'MS_Description', @value=N'Table desc', @level0type=N'SCHEMA', @level0name=N'dbo', @level1type=N'TABLE', @level1name=N'ExtItems';",
+            "EXEC sp_addextendedproperty @name=N'MS_Description', @value=N'Col desc', @level0type=N'SCHEMA', @level0name=N'dbo', @level1type=N'TABLE', @level1name=N'ExtItems', @level2type=N'COLUMN', @level2name=N'Name';",
+        ],
+        steps: &[
+            DiffStep::Query {
+                label: "fn_listextprop_database_defaults",
+                sql: "SELECT objtype, objname, name, CAST(value AS NVARCHAR(200)) AS val
+                      FROM fn_listextendedproperty(default, default, default, default, default, default, default);",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "fn_listextprop_table_level",
+                sql: "SELECT objtype, objname, name, CAST(value AS NVARCHAR(200)) AS val
+                      FROM fn_listextendedproperty(NULL, 'SCHEMA', 'dbo', 'TABLE', NULL, NULL, NULL);",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "fn_listextprop_column_level",
+                sql: "SELECT objtype, objname, name, CAST(value AS NVARCHAR(200)) AS val
+                      FROM fn_listextendedproperty('MS_Description', 'SCHEMA', 'dbo', 'TABLE', 'ExtItems', 'COLUMN', default);",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "fn_listextprop_empty_filter",
+                sql: "SELECT objtype, objname, name, CAST(value AS NVARCHAR(200)) AS val
+                      FROM fn_listextendedproperty('NoSuchProp', 'SCHEMA', 'dbo', 'TABLE', 'ExtItems', NULL, NULL);",
                 ordered: true,
             },
         ],

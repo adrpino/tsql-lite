@@ -85,6 +85,7 @@ wasm-pack build crates/tsql_lite_wasm --target web --out-dir crates/tsql_lite_wa
 - [Compatibility Matrix](docs/compatibility-matrix.md)
 - [T-SQL Function Parity Reference](docs/tsql-function-parity.md)
 - [SQL Server Error Parity](docs/error-parity.md)
+- [Benchmarks](docs/benchmarks.md)
 - [Docker Guide](docs/docker.md)
 
 ---

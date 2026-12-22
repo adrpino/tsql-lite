@@ -202,3 +202,62 @@ fn test_outer_apply_multiple_rows() {
     // Alice: 2 rows (100, 200), Bob: 1 row (50), Charlie: 1 row (NULL) → 4 rows
     assert_eq!(r.rows.len(), 4);
 }
+
+#[test]
+fn test_cross_and_outer_apply_pop_stack_on_error_in_try_catch() {
+    let db = tsql_lite_core::Database::new();
+    let sid = db.create_session();
+
+    db.execute_session_batch_sql(
+        sid,
+        "CREATE TABLE ap_err (id INT);
+         INSERT INTO ap_err VALUES (42);",
+    )
+    .unwrap();
+
+    // CROSS APPLY inner error caught by TRY...CATCH must NOT leak `id` onto apply stack
+    let cross_res = db.execute_session_batch_sql(
+        sid,
+        "BEGIN TRY
+             SELECT a.id, x.v FROM ap_err a CROSS APPLY (SELECT 1 / 0 AS v) x;
+         END TRY
+         BEGIN CATCH
+         END CATCH;
+         SELECT id FROM (SELECT 1 AS other_col) t;",
+    );
+    assert!(
+        cross_res.is_err(),
+        "expected Error 207 for out-of-scope column `id`, got {cross_res:?}"
+    );
+    let msg = cross_res.unwrap_err().to_string();
+    assert!(msg.contains("id"), "unexpected error: {msg}");
+
+    // Same guarantee for OUTER APPLY
+    let outer_res = db.execute_session_batch_sql(
+        sid,
+        "BEGIN TRY
+             SELECT a.id, x.v FROM ap_err a OUTER APPLY (SELECT 1 / 0 AS v) x;
+         END TRY
+         BEGIN CATCH
+         END CATCH;
+         SELECT id FROM (SELECT 1 AS other_col) t;",
+    );
+    assert!(
+        outer_res.is_err(),
+        "expected Error 207 for out-of-scope column `id` after OUTER APPLY error, got {outer_res:?}"
+    );
+
+    // Subsequent valid OUTER APPLY (including repeated empty + matching rows) still works
+    let ok_res = db
+        .execute_session_batch_sql(
+            sid,
+            "CREATE TABLE ap_r (pid INT, val INT);
+             INSERT INTO ap_r VALUES (42, 7);
+             SELECT a.id, x.val FROM ap_err a
+             OUTER APPLY (SELECT r.val FROM ap_r r WHERE r.pid = a.id) x;",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(ok_res.rows, vec![vec![Value::Int(42), Value::Int(7)]]);
+}
+

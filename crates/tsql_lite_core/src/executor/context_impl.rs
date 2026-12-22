@@ -325,6 +325,10 @@ impl<'a> ExecutionContext<'a> {
         self.row.pop_apply_row();
     }
 
+    pub(crate) fn pop_apply_row_owned(&mut self) -> Option<crate::executor::model::JoinedRow> {
+        self.row.pop_apply_row_owned()
+    }
+
     pub fn get_window_value(&self, key: &str) -> Option<Value> {
         self.row.get_window_value(key)
     }

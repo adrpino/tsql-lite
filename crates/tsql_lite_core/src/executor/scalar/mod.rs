@@ -57,24 +57,35 @@ pub(crate) fn eval_function(
     };
 
     if is_aggregate_function(upper_str) {
-        if let Some(group) = ctx.current_group().clone() {
-            let effective = if let Some(ob) = within_group.filter(|v| !v.is_empty()) {
-                super::aggregates::sort_group_for_within_group(
+        if let Some(group) = ctx.row.current_group.take() {
+            let result = if let Some(ob) = within_group.filter(|v| !v.is_empty()) {
+                let effective = super::aggregates::sort_group_for_within_group(
                     &group, ob, ctx, catalog, storage, clock,
+                );
+                dispatch_aggregate(
+                    upper_str,
+                    args,
+                    within_group,
+                    &effective,
+                    ctx,
+                    catalog,
+                    storage,
+                    clock,
                 )
             } else {
-                group
+                dispatch_aggregate(
+                    upper_str,
+                    args,
+                    within_group,
+                    &group,
+                    ctx,
+                    catalog,
+                    storage,
+                    clock,
+                )
             };
-            if let Some(res) = dispatch_aggregate(
-                upper_str,
-                args,
-                within_group,
-                &effective,
-                ctx,
-                catalog,
-                storage,
-                clock,
-            ) {
+            ctx.row.current_group = Some(group);
+            if let Some(res) = result {
                 return res;
             }
         }

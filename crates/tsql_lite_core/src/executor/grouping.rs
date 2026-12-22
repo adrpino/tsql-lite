@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::ast::Expr;
@@ -7,13 +6,13 @@ use crate::error::DbError;
 use crate::storage::Storage;
 use crate::types::Value;
 
-use super::aggregates::{dispatch_aggregate, Group};
+use super::aggregates::Group;
 use super::clock::Clock;
 use super::context::ExecutionContext;
 use super::evaluator::eval_expr;
 use super::model::{ContextTable, JoinedRow};
 use super::projection::expand_projection_columns;
-use super::value_ops::{compare_values, truthy};
+use super::value_ops::truthy;
 
 pub(crate) struct GroupExecutor<'a> {
     pub catalog: &'a dyn Catalog,
@@ -21,187 +20,45 @@ pub(crate) struct GroupExecutor<'a> {
     pub clock: &'a dyn Clock,
 }
 
-fn eval_having_expr(
-    expr: &Expr,
-    row: &[ContextTable],
-    group: &Group,
-    ctx: &mut ExecutionContext,
-    catalog: &dyn Catalog,
-    storage: &dyn Storage,
-    clock: &dyn Clock,
-) -> Result<Value, DbError> {
-    match expr {
-        Expr::FunctionCall {
-            name,
-            args,
-            within_group,
-        } => {
-            if super::aggregates::is_aggregate_function(name) {
-                let sorted_group;
-                let effective_group =
-                    if let Some(ob) = within_group.as_deref().filter(|v| !v.is_empty()) {
-                        sorted_group = super::aggregates::sort_group_for_within_group(
-                            group, ob, ctx, catalog, storage, clock,
-                        );
-                        &sorted_group
-                    } else {
-                        group
-                    };
-                if let Some(res) = dispatch_aggregate(
-                    name,
-                    args,
-                    within_group.as_deref().map(|v| v.as_slice()),
-                    effective_group,
-                    ctx,
-                    catalog,
-                    storage,
-                    clock,
-                ) {
-                    return res;
-                }
-            }
-            // Fallback to standard eval_expr if it's not an aggregate
-            eval_expr(expr, row, ctx, catalog, storage, clock)
+struct CurrentGroupGuard<'a, 'b> {
+    ctx: &'a mut ExecutionContext<'b>,
+    prev: Option<Group>,
+    active: bool,
+}
+
+impl<'a, 'b> CurrentGroupGuard<'a, 'b> {
+    fn new(ctx: &'a mut ExecutionContext<'b>, group: Group) -> Self {
+        let prev = ctx.row.current_group.replace(group);
+        Self {
+            ctx,
+            prev,
+            active: true,
         }
-        Expr::Binary { left, op, right } => {
-            let lv = eval_having_expr(left, row, group, ctx, catalog, storage, clock)?;
-            let rv = eval_having_expr(right, row, group, ctx, catalog, storage, clock)?;
-            let (l_meta, r_meta) = if matches!(
-                op,
-                crate::ast::BinaryOp::Add
-                    | crate::ast::BinaryOp::Subtract
-                    | crate::ast::BinaryOp::Multiply
-                    | crate::ast::BinaryOp::Divide
-                    | crate::ast::BinaryOp::Modulo
-            ) && (matches!(&lv, Value::Decimal(_, _))
-                || matches!(&rv, Value::Decimal(_, _)))
-            {
-                (
-                    super::decimal_precision::infer_decimal_precision(left, row, ctx),
-                    super::decimal_precision::infer_decimal_precision(right, row, ctx),
-                )
-            } else {
-                (None, None)
-            };
-            super::operators::eval_binary_with_decimal_meta(
-                op,
-                lv,
-                rv,
-                ctx.metadata.ansi_nulls,
-                ctx.options.concat_null_yields_null,
-                ctx.options.arithabort,
-                ctx.options.ansi_warnings,
-                l_meta,
-                r_meta,
-            )
+    }
+
+    fn restore(mut self) -> Option<Group> {
+        self.active = false;
+        std::mem::replace(&mut self.ctx.row.current_group, self.prev.take())
+    }
+}
+
+impl Drop for CurrentGroupGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.ctx.row.current_group = self.prev.take();
         }
-        Expr::Unary { op, expr: inner } => {
-            let val = eval_having_expr(inner, row, group, ctx, catalog, storage, clock)?;
-            super::operators::eval_unary(op, val)
-        }
-        Expr::Case {
-            operand,
-            when_clauses,
-            else_result,
-        } => {
-            let operand_val = match operand {
-                Some(e) => Some(eval_having_expr(
-                    e, row, group, ctx, catalog, storage, clock,
-                )?),
-                None => None,
-            };
-            for clause in when_clauses {
-                let match_found = if let Some(ref op_val) = operand_val {
-                    let when_val = eval_having_expr(
-                        &clause.condition,
-                        row,
-                        group,
-                        ctx,
-                        catalog,
-                        storage,
-                        clock,
-                    )?;
-                    matches!(compare_values(op_val, &when_val), Ordering::Equal)
-                } else {
-                    let cond = eval_having_expr(
-                        &clause.condition,
-                        row,
-                        group,
-                        ctx,
-                        catalog,
-                        storage,
-                        clock,
-                    )?;
-                    truthy(&cond)
-                };
-                if match_found {
-                    return eval_having_expr(
-                        &clause.result,
-                        row,
-                        group,
-                        ctx,
-                        catalog,
-                        storage,
-                        clock,
-                    );
-                }
-            }
-            match else_result {
-                Some(expr) => eval_having_expr(expr, row, group, ctx, catalog, storage, clock),
-                None => Ok(Value::Null),
-            }
-        }
-        Expr::Between {
-            expr: between_expr,
-            low,
-            high,
-            negated,
-        } => {
-            let val = eval_having_expr(between_expr, row, group, ctx, catalog, storage, clock)?;
-            if val.is_null() {
-                return Ok(Value::Null);
-            }
-            let low_val = eval_having_expr(low, row, group, ctx, catalog, storage, clock)?;
-            let high_val = eval_having_expr(high, row, group, ctx, catalog, storage, clock)?;
-            let ge_low = if low_val.is_null() {
-                None
-            } else {
-                Some(matches!(
-                    compare_values(&val, &low_val),
-                    Ordering::Greater | Ordering::Equal
-                ))
-            };
-            if ge_low == Some(false) {
-                return Ok(Value::Bit(*negated));
-            }
-            let le_high = if high_val.is_null() {
-                None
-            } else {
-                Some(matches!(
-                    compare_values(&val, &high_val),
-                    Ordering::Less | Ordering::Equal
-                ))
-            };
-            match (ge_low, le_high) {
-                (Some(true), Some(true)) => Ok(Value::Bit(!*negated)),
-                (_, Some(false)) => Ok(Value::Bit(*negated)),
-                _ => Ok(Value::Null),
-            }
-        }
-        _ => eval_expr(expr, row, ctx, catalog, storage, clock),
     }
 }
 
 fn eval_having_predicate(
     expr: &Expr,
     row: &[ContextTable],
-    group: &Group,
     ctx: &mut ExecutionContext,
     catalog: &dyn Catalog,
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<bool, DbError> {
-    let value = eval_having_expr(expr, row, group, ctx, catalog, storage, clock)?;
+    let value = eval_expr(expr, row, ctx, catalog, storage, clock)?;
     let result = match &value {
         Value::Bit(v) => *v,
         Value::Null => false,
@@ -345,25 +202,26 @@ impl<'a> GroupExecutor<'a> {
         let groups = self.build_groups(rows, group_by, ctx)?;
         let mut out = Vec::with_capacity(groups.len());
         for group in groups {
-            let sample_row = if group.rows.is_empty() {
-                vec![]
-            } else {
-                group.rows[0].clone()
-            };
+            if group.rows.is_empty() {
+                continue;
+            }
             if let Some(having_expr) = having {
-                if !eval_having_predicate(
+                let sample_row = group.rows[0].clone();
+                let guard = CurrentGroupGuard::new(ctx, group);
+                let keep = eval_having_predicate(
                     having_expr,
                     &sample_row,
-                    &group,
-                    ctx,
+                    guard.ctx,
                     self.catalog,
                     self.storage,
                     self.clock,
-                )? {
+                )?;
+                let group = guard.restore().expect("active group");
+                if !keep {
                     continue;
                 }
-            }
-            if !sample_row.is_empty() {
+                out.push(group);
+            } else {
                 out.push(group);
             }
         }
@@ -410,20 +268,16 @@ impl<'a> GroupExecutor<'a> {
             std::borrow::Cow::Owned(masked) => masked,
         };
         let groups = self.build_groups(rows, &group_by, ctx)?;
-        let mut projected_rows = Vec::new();
+        let mut projected_rows = Vec::with_capacity(groups.len());
 
         for group in groups {
+            let sample_row = group.rows.first().cloned().unwrap_or_default();
+            let guard = CurrentGroupGuard::new(ctx, group);
             if let Some(having_expr) = &having {
-                let sample_row = if group.rows.is_empty() {
-                    vec![]
-                } else {
-                    group.rows[0].clone()
-                };
                 if !eval_having_predicate(
                     having_expr,
                     &sample_row,
-                    &group,
-                    ctx,
+                    guard.ctx,
                     self.catalog,
                     self.storage,
                     self.clock,
@@ -431,7 +285,11 @@ impl<'a> GroupExecutor<'a> {
                     continue;
                 }
             }
-            projected_rows.push(self.project_group_row(&projection, &group, ctx)?);
+            projected_rows.push(self.project_active_group_row(
+                &projection,
+                &sample_row,
+                guard.ctx,
+            )?);
         }
 
         let columns = expand_projection_columns(&projection, None);
@@ -488,7 +346,9 @@ impl<'a> GroupExecutor<'a> {
         }
 
         let mut projected_rows: Vec<Vec<Value>> = Vec::new();
-        for active_set in grouping_sets {
+        let set_count = grouping_sets.len();
+        let mut remaining_rows = Some(rows);
+        for (set_idx, active_set) in grouping_sets.iter().enumerate() {
             let omitted: Vec<Expr> = all_group_by
                 .iter()
                 .filter(|e| !expr_in_list(e, active_set))
@@ -504,22 +364,23 @@ impl<'a> GroupExecutor<'a> {
                 .collect();
             let set_having = having.map(|h| rewrite_grouping_expr(h, active_set, &omitted));
 
-            let groups = self.build_groups(rows.clone(), active_set, ctx)?;
+            let input_rows = if set_idx + 1 == set_count {
+                remaining_rows.take().unwrap_or_default()
+            } else {
+                remaining_rows.as_ref().cloned().unwrap_or_default()
+            };
+            let groups = self.build_groups(input_rows, active_set, ctx)?;
             for group in groups {
                 if group.rows.is_empty() && !active_set.is_empty() {
                     continue;
                 }
+                let sample_row = group.rows.first().cloned().unwrap_or_default();
+                let guard = CurrentGroupGuard::new(ctx, group);
                 if let Some(ref having_expr) = set_having {
-                    let sample_row = if group.rows.is_empty() {
-                        vec![]
-                    } else {
-                        group.rows[0].clone()
-                    };
                     if !eval_having_predicate(
                         having_expr,
                         &sample_row,
-                        &group,
-                        ctx,
+                        guard.ctx,
                         self.catalog,
                         self.storage,
                         self.clock,
@@ -527,7 +388,11 @@ impl<'a> GroupExecutor<'a> {
                         continue;
                     }
                 }
-                projected_rows.push(self.project_group_row(&set_proj, &group, ctx)?);
+                projected_rows.push(self.project_active_group_row(
+                    &set_proj,
+                    &sample_row,
+                    guard.ctx,
+                )?);
             }
         }
 
@@ -554,32 +419,24 @@ impl<'a> GroupExecutor<'a> {
         })
     }
 
-    fn project_group_row(
+    fn project_active_group_row(
         &self,
         projection: &[crate::ast::SelectItem],
-        group: &Group,
+        sample_row: &JoinedRow,
         ctx: &mut ExecutionContext,
     ) -> Result<Vec<Value>, DbError> {
-        let mut out = Vec::new();
-        let sample_row = if group.rows.is_empty() {
-            None
-        } else {
-            Some(&group.rows[0])
-        };
-
-        ctx.row.current_group = Some(group.clone());
+        let mut out = Vec::with_capacity(projection.len());
         for item in projection {
             match &item.expr {
                 Expr::Wildcard => {
-                    if let Some(row) = sample_row {
-                        out.extend(super::projection::expand_wildcard_values(row));
+                    if !sample_row.is_empty() {
+                        out.extend(super::projection::expand_wildcard_values(sample_row));
                     }
                 }
                 expr => {
-                    let row_to_use = sample_row.cloned().unwrap_or_else(Vec::new);
                     out.push(eval_expr(
                         expr,
-                        &row_to_use,
+                        sample_row,
                         ctx,
                         self.catalog,
                         self.storage,
@@ -588,7 +445,6 @@ impl<'a> GroupExecutor<'a> {
                 }
             }
         }
-        ctx.row.current_group = None;
         Ok(out)
     }
 }

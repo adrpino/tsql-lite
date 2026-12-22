@@ -354,5 +354,53 @@ fn test_projected_order_by_decimal_float_money_expressions() {
     assert_eq!(vals_u, vec!["10.50", "2.50", "-3.25", "-12.75"]);
 }
 
+#[test]
+fn test_scalar_subquery_raises_error_512_on_multiple_rows() {
+    let mut e = Engine::new();
+    exec(&mut e, "CREATE TABLE sq_multi (x INT)");
+    exec(&mut e, "INSERT INTO sq_multi VALUES (1), (2)");
+
+    // Expression position must fail with SQL Server Error 512
+    let stmt = parse_sql("SELECT (SELECT x FROM sq_multi)").unwrap();
+    let err = e.execute(stmt).unwrap_err();
+    match err {
+        tsql_lite_core::error::DbError::Custom { number, .. } => assert_eq!(number, 512),
+        other => panic!("expected Error 512, got {other:?}"),
+    }
+
+    // Comparison position must also fail with Error 512
+    let stmt_cmp = parse_sql("SELECT CASE WHEN 1 = (SELECT x FROM sq_multi) THEN 1 ELSE 0 END").unwrap();
+    let err_cmp = e.execute(stmt_cmp).unwrap_err();
+    match err_cmp {
+        tsql_lite_core::error::DbError::Custom { number, .. } => assert_eq!(number, 512),
+        other => panic!("expected Error 512, got {other:?}"),
+    }
+
+    // Caught inside TRY...CATCH with ERROR_NUMBER() = 512
+    let db = tsql_lite_core::Database::new();
+    let sid = db.create_session();
+    let caught = db
+        .execute_session_batch_sql(
+            sid,
+            "CREATE TABLE sq_t (x INT);
+             INSERT INTO sq_t VALUES (1), (2);
+             BEGIN TRY
+                 SELECT (SELECT x FROM sq_t) AS v;
+             END TRY
+             BEGIN CATCH
+                 SELECT ERROR_NUMBER() AS errnum;
+             END CATCH;",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(caught.rows[0][0], Value::Int(512));
+
+    // 0 rows -> NULL; 1 row -> exact value
+    let r0 = query(&mut e, "SELECT (SELECT x FROM sq_multi WHERE x = 99)");
+    assert_eq!(r0.rows[0][0], Value::Null);
+    let r1 = query(&mut e, "SELECT (SELECT x FROM sq_multi WHERE x = 2)");
+    assert_eq!(r1.rows[0][0], Value::Int(2));
+}
+
 // ─── SET OPERATIONS ────────────────────────────────────────────────────
 

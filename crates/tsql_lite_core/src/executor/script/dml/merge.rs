@@ -73,28 +73,32 @@ impl<'a> ScriptExecutor<'a> {
             .clone()
             .unwrap_or_else(|| target_name.clone());
 
-        let (target_rows, untouched_rows) = if let Some(ref allowed) = cte_row_filter {
-            let all_rows = self.storage.get_rows(target_table.id)?;
-            let mut in_cte = Vec::new();
-            let mut outside_cte = Vec::new();
-            for (idx, row) in all_rows.into_iter().enumerate() {
-                if row.deleted {
-                    continue;
+        let (target_rows, target_storage_indices, untouched_rows) =
+            if let Some(ref allowed) = cte_row_filter {
+                let all_rows = self.storage.get_rows(target_table.id)?;
+                let mut in_cte = Vec::new();
+                let mut in_cte_indices = Vec::new();
+                let mut outside_cte = Vec::new();
+                for (idx, row) in all_rows.into_iter().enumerate() {
+                    if row.deleted {
+                        continue;
+                    }
+                    if allowed.contains(&idx) {
+                        in_cte.push(row);
+                        in_cte_indices.push(idx);
+                    } else {
+                        outside_cte.push(row);
+                    }
                 }
-                if allowed.contains(&idx) {
-                    in_cte.push(row);
-                } else {
-                    outside_cte.push(row);
-                }
-            }
-            (in_cte, outside_cte)
-        } else {
-            let rows = self
-                .storage
-                .scan_rows(target_table.id)?
-                .collect::<Result<Vec<_>, DbError>>()?;
-            (rows, Vec::new())
-        };
+                (in_cte, in_cte_indices, outside_cte)
+            } else {
+                let rows = self
+                    .storage
+                    .scan_rows(target_table.id)?
+                    .collect::<Result<Vec<_>, DbError>>()?;
+                let indices: Vec<usize> = (0..rows.len()).collect();
+                (rows, indices, Vec::new())
+            };
         let mut source_matched_to_target = vec![false; source_rows.len()];
         let mut target_matched_to_source = vec![false; target_rows.len()];
         let mut updated_target_rows = target_rows.clone();
@@ -111,6 +115,7 @@ impl<'a> ScriptExecutor<'a> {
             &source_table_def,
             &source_rows,
             &target_rows,
+            &target_storage_indices,
             ctx,
             self.catalog,
             self.storage,
@@ -147,6 +152,7 @@ impl<'a> ScriptExecutor<'a> {
             &target_table,
             &target_alias,
             &target_rows,
+            &target_storage_indices,
             &target_matched_to_source,
             ctx,
             self.catalog,
@@ -159,8 +165,8 @@ impl<'a> ScriptExecutor<'a> {
             &mut deleted_rows_for_trigger,
         )?;
 
-        // Atomically validate PK / UNIQUE constraints and unique indexes across the
-        // complete post-MERGE rowset before clearing or rewriting storage.
+        // Atomically validate PK / UNIQUE constraints, unique indexes, and self-referencing
+        // foreign keys across the complete post-MERGE rowset before clearing/rewriting storage.
         let final_row_refs: Vec<&crate::storage::StoredRow> = untouched_rows
             .iter()
             .chain(updated_target_rows.iter().filter(|r| !r.deleted))
@@ -174,8 +180,19 @@ impl<'a> ScriptExecutor<'a> {
             ctx,
             self.clock,
         )?;
+        crate::executor::mutation::validation::validate_self_referencing_fks_on_rows(
+            &target_table,
+            &final_row_refs,
+        )?;
 
-        // Write all changes to storage
+        // Write all changes to storage and rebuild B-tree indexes against the new row positions.
+        let table_indexes: Vec<u32> = self
+            .catalog
+            .get_indexes()
+            .iter()
+            .filter(|i| i.table_id == target_table.id)
+            .map(|i| i.id)
+            .collect();
         self.storage.clear_table(target_table.id)?;
         if let Some(db) = &ctx.session.dirty_buffer {
             db.lock().push_op(
@@ -195,7 +212,34 @@ impl<'a> ScriptExecutor<'a> {
         for row in &inserted_new_rows {
             self.storage.insert_row(target_table.id, row.clone())?;
         }
-        ctx.set_last_rowcount(merge_output_rows.len());
+        if !table_indexes.is_empty() {
+            if let Some(index_storage) = self.storage.as_index_storage_mut() {
+                for &idx_id in &table_indexes {
+                    if let Some(bi) = index_storage.get_index_mut(target_table.id, idx_id) {
+                        bi.clear();
+                        let mut new_idx = 0usize;
+                        for row in untouched_rows.iter() {
+                            let _ = bi.insert(new_idx, &row.values);
+                            new_idx += 1;
+                        }
+                        for row in updated_target_rows.iter() {
+                            if !row.deleted {
+                                let _ = bi.insert(new_idx, &row.values);
+                                new_idx += 1;
+                            }
+                        }
+                        for row in &inserted_new_rows {
+                            let _ = bi.insert(new_idx, &row.values);
+                            new_idx += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let affected_rows = inserted_rows_for_trigger.len()
+            + updated_new_rows_for_trigger.len()
+            + deleted_rows_for_trigger.len();
+        ctx.set_last_rowcount(affected_rows);
 
         let mut mut_exec = crate::executor::mutation::MutationExecutor {
             catalog: self.catalog,

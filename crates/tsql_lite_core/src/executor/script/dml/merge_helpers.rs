@@ -235,6 +235,7 @@ pub(crate) fn merge_apply_update_action(
     assignments: &[crate::ast::Assignment],
     updated_target_rows: &mut [StoredRow],
     row_index: usize,
+    storage_row_index: usize,
     merge_output_rows: &mut Vec<crate::executor::mutation::MergeOutputRow>,
     updated_new_rows_for_trigger: &mut Vec<StoredRow>,
     updated_old_rows_for_trigger: &mut Vec<StoredRow>,
@@ -302,17 +303,17 @@ pub(crate) fn merge_apply_update_action(
         target_table,
         &temp_row.values,
     )?;
-    crate::executor::mutation::validation::enforce_foreign_keys_on_update(
+    crate::executor::mutation::validation::enforce_incoming_non_self_fks_on_update(
         target_table,
         catalog,
         storage,
         target_row,
         &temp_row,
-        row_index,
+        storage_row_index,
         ctx,
         clock,
     )?;
-    crate::executor::mutation::validation::enforce_foreign_keys_on_insert(
+    crate::executor::mutation::validation::enforce_outgoing_non_self_fks_on_row(
         target_table,
         catalog,
         storage,
@@ -476,7 +477,7 @@ pub(crate) fn merge_apply_insert_action(
         target_table,
         &temp_row.values,
     )?;
-    crate::executor::mutation::validation::enforce_foreign_keys_on_insert(
+    crate::executor::mutation::validation::enforce_outgoing_non_self_fks_on_row(
         target_table,
         catalog,
         storage,
@@ -537,6 +538,7 @@ fn merge_apply_matched_pair(
     target_table: &TableDef,
     target_row: &StoredRow,
     target_idx: usize,
+    storage_row_index: usize,
     combined_ctx: &JoinedRow,
     target_modified: &mut bool,
     ctx: &mut ExecutionContext<'_>,
@@ -588,6 +590,7 @@ fn merge_apply_matched_pair(
                     assignments,
                     updated_target_rows,
                     target_idx,
+                    storage_row_index,
                     merge_output_rows,
                     updated_new_rows_for_trigger,
                     updated_old_rows_for_trigger,
@@ -627,6 +630,7 @@ pub(crate) fn merge_process_matched_phase(
     source_table_def: &TableDef,
     source_rows: &[Vec<Value>],
     target_rows: &[StoredRow],
+    target_storage_indices: &[usize],
     ctx: &mut ExecutionContext<'_>,
     catalog: &mut dyn Catalog,
     storage: &mut dyn Storage,
@@ -783,6 +787,7 @@ pub(crate) fn merge_process_matched_phase(
                                 target_table,
                                 target_row,
                                 i,
+                                target_storage_indices[i],
                                 &combined_ctx,
                                 &mut target_modified,
                                 ctx,
@@ -824,6 +829,7 @@ pub(crate) fn merge_process_matched_phase(
                             target_table,
                             target_row,
                             i,
+                            target_storage_indices[i],
                             &combined_ctx,
                             &mut target_modified,
                             ctx,
@@ -883,6 +889,7 @@ pub(crate) fn merge_process_matched_phase(
                 target_table,
                 target_row,
                 i,
+                target_storage_indices[i],
                 &combined_ctx,
                 &mut target_modified,
                 ctx,
@@ -988,6 +995,7 @@ pub(crate) fn merge_process_not_matched_by_source_phase(
     target_table: &TableDef,
     target_alias: &str,
     target_rows: &[StoredRow],
+    target_storage_indices: &[usize],
     target_matched_to_source: &[bool],
     ctx: &mut ExecutionContext<'_>,
     catalog: &mut dyn Catalog,
@@ -1059,6 +1067,7 @@ pub(crate) fn merge_process_not_matched_by_source_phase(
                         assignments,
                         updated_target_rows,
                         i,
+                        target_storage_indices[i],
                         merge_output_rows,
                         updated_new_rows_for_trigger,
                         updated_old_rows_for_trigger,

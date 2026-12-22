@@ -379,9 +379,9 @@ impl<'a> MutationExecutor<'a> {
                 )?;
 
                 if needs_atomic_validation {
-                    // Validate immediately per row so statement abort stops on the first failing
-                    // row without rolling back local @var mutations (matching SQL Server 2019),
-                    // while still staging storage writes atomically.
+                    // Validate view WITH CHECK OPTION / RLS immediately per row so statement abort
+                    // stops on the first failing row without rolling back local @var mutations
+                    // (matching SQL Server 2019), while staging all storage writes atomically.
                     if has_rls_update_blocks {
                         crate::executor::rls::enforce_rls_block_predicates(
                             &table,
@@ -413,197 +413,106 @@ impl<'a> MutationExecutor<'a> {
                             self.clock,
                         )?;
                     }
-                    let out_src = collect_output_source
-                        .then(|| extract_output_source_context(joined_row, table_id, &target_alias));
-                    staged_rows.push((idx, stored_row.clone(), new_row, out_src));
-                    return Ok(());
                 }
-
-                if !incoming_fks.is_empty() {
-                    enforce_foreign_keys_on_update_with_plan(
-                        &table,
-                        &incoming_fks,
-                        self.catalog,
-                        self.storage,
-                        stored_row,
-                        &new_row,
-                        idx,
-                        ctx,
-                        self.clock,
-                    )?;
-                }
-                validate_row_against_table(&table, &new_row.values)?;
-                if !outgoing_fks.is_empty() {
-                    enforce_outgoing_foreign_keys_on_update(
-                        &table,
-                        &outgoing_fks,
-                        self.catalog,
-                        self.storage,
-                        stored_row,
-                        &new_row,
-                    )?;
-                }
-                if has_checks {
-                    enforce_checks_on_row(
-                        &table,
-                        &new_row,
-                        ctx,
-                        self.catalog,
-                        self.storage,
-                        self.clock,
-                    )?;
-                }
-                if let Some(ref mut validator) = unique_batch_validator {
-                    validator.validate_and_record_update(
-                        &table,
-                        self.storage,
-                        table_id,
-                        stored_row,
-                        &new_row,
-                        idx,
-                    )?;
-                }
-                if !unique_index_validator.is_empty() {
-                    unique_index_validator.validate_and_record_update(
-                        &table,
-                        self.catalog,
-                        self.storage,
-                        table_id,
-                        stored_row,
-                        &new_row,
-                        idx,
-                         ctx,
-                        self.clock,
-                    )?;
-                }
-
-                crate::executor::temporal::archive_old_row_on_update(
-                    &table,
-                    stored_row,
-                    &mut new_row,
-                    self.catalog,
-                    self.storage,
-                    self.clock,
-                )?;
-                self.storage.update_row(table_id, idx, new_row.clone())?;
-
-                if !table_indexes.is_empty() {
-                    if let Some(index_storage) = self.storage.as_index_storage_mut() {
-                        for &idx_id in &table_indexes {
-                            if let Some(bi) = index_storage.get_index_mut(table_id, idx_id) {
-                                let _ = bi.update(idx, &stored_row.values, idx, &new_row.values);
-                            }
-                        }
-                    }
-                }
-
-                let dirty_key = format!("{}\x02{}", table.schema_name, table.name);
-                self.push_dirty_update(ctx, &dirty_key, idx, &new_row);
-
-                if collect_rows {
-                    inserted_rows_for_output.push(new_row);
-                    deleted_rows_for_output.push(stored_row.clone());
-                    if collect_output_source {
-                        output_source_rows.push(extract_output_source_context(
-                            joined_row,
-                            table_id,
-                            &target_alias,
-                        ));
-                    }
-                }
+                let out_src = collect_output_source
+                    .then(|| extract_output_source_context(joined_row, table_id, &target_alias));
+                staged_rows.push((idx, stored_row.clone(), new_row, out_src));
                 Ok(())
             },
         )?;
 
-        if needs_atomic_validation {
-            let dirty_key = format!("{}\x02{}", table.schema_name, table.name);
-            for (idx, stored_row, mut new_row, out_src) in staged_rows {
-                if !incoming_fks.is_empty() {
-                    enforce_foreign_keys_on_update_with_plan(
-                        &table,
-                        &incoming_fks,
-                        self.catalog,
-                        self.storage,
-                        &stored_row,
-                        &new_row,
-                        idx,
-                        ctx,
-                        self.clock,
-                    )?;
-                }
-                validate_row_against_table(&table, &new_row.values)?;
-                if !outgoing_fks.is_empty() {
-                    enforce_outgoing_foreign_keys_on_update(
-                        &table,
-                        &outgoing_fks,
-                        self.catalog,
-                        self.storage,
-                        &stored_row,
-                        &new_row,
-                    )?;
-                }
-                if has_checks {
-                    enforce_checks_on_row(
-                        &table,
-                        &new_row,
-                        ctx,
-                        self.catalog,
-                        self.storage,
-                        self.clock,
-                    )?;
-                }
-                if let Some(ref mut validator) = unique_batch_validator {
-                    validator.validate_and_record_update(
-                        &table,
-                        self.storage,
-                        table_id,
-                        &stored_row,
-                        &new_row,
-                        idx,
-                    )?;
-                }
-                if !unique_index_validator.is_empty() {
-                    unique_index_validator.validate_and_record_update(
-                        &table,
-                        self.catalog,
-                        self.storage,
-                        table_id,
-                        &stored_row,
-                        &new_row,
-                        idx,
-                        ctx,
-                        self.clock,
-                    )?;
-                }
-
-                crate::executor::temporal::archive_old_row_on_update(
+        // Validate every row before mutating target storage so a failure on row 2+ (CHECK 547,
+        // NOT NULL 515, UNIQUE 2627, UNIQUE INDEX 2601, FK 547) leaves row 1 untouched, while
+        // preserving local @var assignments already evaluated (matching SQL Server 2019).
+        for (idx, stored_row, new_row, _) in &staged_rows {
+            if !incoming_fks.is_empty() {
+                enforce_foreign_keys_on_update_with_plan(
                     &table,
-                    &stored_row,
-                    &mut new_row,
+                    &incoming_fks,
+                    self.catalog,
+                    self.storage,
+                    stored_row,
+                    new_row,
+                    *idx,
+                    ctx,
+                    self.clock,
+                )?;
+            }
+            validate_row_against_table(&table, &new_row.values)?;
+            if !outgoing_fks.is_empty() {
+                enforce_outgoing_foreign_keys_on_update(
+                    &table,
+                    &outgoing_fks,
+                    self.catalog,
+                    self.storage,
+                    stored_row,
+                    new_row,
+                )?;
+            }
+            if has_checks {
+                enforce_checks_on_row(
+                    &table,
+                    new_row,
+                    ctx,
                     self.catalog,
                     self.storage,
                     self.clock,
                 )?;
-                self.storage.update_row(table_id, idx, new_row.clone())?;
+            }
+            if let Some(ref mut validator) = unique_batch_validator {
+                validator.validate_and_record_update(
+                    &table,
+                    self.storage,
+                    table_id,
+                    stored_row,
+                    new_row,
+                    *idx,
+                )?;
+            }
+            if !unique_index_validator.is_empty() {
+                unique_index_validator.validate_and_record_update(
+                    &table,
+                    self.catalog,
+                    self.storage,
+                    table_id,
+                    stored_row,
+                    new_row,
+                    *idx,
+                    ctx,
+                    self.clock,
+                )?;
+            }
+        }
 
-                if !table_indexes.is_empty() {
-                    if let Some(index_storage) = self.storage.as_index_storage_mut() {
-                        for &idx_id in &table_indexes {
-                            if let Some(bi) = index_storage.get_index_mut(table_id, idx_id) {
-                                let _ = bi.update(idx, &stored_row.values, idx, &new_row.values);
-                            }
+        let dirty_key = format!("{}\x02{}", table.schema_name, table.name);
+        for (idx, stored_row, mut new_row, out_src) in staged_rows {
+            crate::executor::temporal::archive_old_row_on_update(
+                &table,
+                &stored_row,
+                &mut new_row,
+                self.catalog,
+                self.storage,
+                self.clock,
+            )?;
+            self.storage.update_row(table_id, idx, new_row.clone())?;
+
+            if !table_indexes.is_empty() {
+                if let Some(index_storage) = self.storage.as_index_storage_mut() {
+                    for &idx_id in &table_indexes {
+                        if let Some(bi) = index_storage.get_index_mut(table_id, idx_id) {
+                            let _ = bi.update(idx, &stored_row.values, idx, &new_row.values);
                         }
                     }
                 }
+            }
 
-                self.push_dirty_update(ctx, &dirty_key, idx, &new_row);
+            self.push_dirty_update(ctx, &dirty_key, idx, &new_row);
 
-                if collect_rows {
-                    inserted_rows_for_output.push(new_row);
-                    deleted_rows_for_output.push(stored_row);
-                    if let Some(src) = out_src {
-                        output_source_rows.push(src);
-                    }
+            if collect_rows {
+                inserted_rows_for_output.push(new_row);
+                deleted_rows_for_output.push(stored_row);
+                if let Some(src) = out_src {
+                    output_source_rows.push(src);
                 }
             }
         }

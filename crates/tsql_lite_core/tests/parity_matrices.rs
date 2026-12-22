@@ -4748,3 +4748,176 @@ fn matrix_23_merge_rowcount_indexes_atomic_update_fk() {
         .unwrap();
     assert_eq!(cas_c_ok.rows[0][0].to_integer_i64(), Some(100));
 }
+
+// ============================================================================
+// MATRIX 24: General DML Atomicity Invariant
+//            No target, child-FK cascade, or temporal-history writes before
+//            every validation in DELETE / UPDATE / MERGE succeeds.
+// ============================================================================
+#[test]
+fn matrix_24_general_dml_atomicity() {
+    let engine = Engine::new();
+    let exec_err_number = |sql: &str| {
+        engine
+            .execute_batch(parse_batch(sql).unwrap())
+            .unwrap_err()
+            .number()
+    };
+
+    // 1. DELETE on temporal parent with TWO incoming FKs (ChildA CASCADE, ChildB NO ACTION):
+    //    when ChildB blocks the delete (Msg 547), ChildA must NOT be deleted and History must stay 0.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M24_TP (
+             Id INT PRIMARY KEY,
+             Val INT NOT NULL,
+             SysStart DATETIME2 GENERATED ALWAYS AS ROW START NOT NULL,
+             SysEnd DATETIME2 GENERATED ALWAYS AS ROW END NOT NULL,
+             PERIOD FOR SYSTEM_TIME (SysStart, SysEnd)
+         ) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.M24_TPHist));
+         CREATE TABLE dbo.M24_ChildA (
+             ParentId INT REFERENCES dbo.M24_TP(Id) ON DELETE CASCADE ON UPDATE CASCADE
+         );
+         CREATE TABLE dbo.M24_ChildB (
+             ParentId INT REFERENCES dbo.M24_TP(Id)
+         );
+         INSERT INTO dbo.M24_TP (Id, Val) VALUES (1, 10), (2, 20);
+         INSERT INTO dbo.M24_ChildA VALUES (1);
+         INSERT INTO dbo.M24_ChildB VALUES (2);",
+    )
+    .unwrap();
+    assert_eq!(
+        exec_err_number("DELETE FROM dbo.M24_TP WHERE Id IN (1, 2);"),
+        547
+    );
+    assert_eq!(
+        engine.query("SELECT COUNT(*) FROM dbo.M24_TP;").unwrap().rows[0][0].to_integer_i64(),
+        Some(2)
+    );
+    assert_eq!(
+        engine.query("SELECT COUNT(*) FROM dbo.M24_ChildA;").unwrap().rows[0][0].to_integer_i64(),
+        Some(1)
+    );
+    assert_eq!(
+        engine.query("SELECT COUNT(*) FROM dbo.M24_TPHist;").unwrap().rows[0][0].to_integer_i64(),
+        Some(0)
+    );
+
+    // Deleting only row 1 (not blocked by ChildB) succeeds: cascades ChildA and archives history.
+    exec_batch(&engine, "DELETE FROM dbo.M24_TP WHERE Id = 1;").unwrap();
+    assert_eq!(
+        engine.query("SELECT COUNT(*) FROM dbo.M24_TP;").unwrap().rows[0][0].to_integer_i64(),
+        Some(1)
+    );
+    assert_eq!(
+        engine.query("SELECT COUNT(*) FROM dbo.M24_ChildA;").unwrap().rows[0][0].to_integer_i64(),
+        Some(0)
+    );
+    assert_eq!(
+        engine.query("SELECT COUNT(*) FROM dbo.M24_TPHist;").unwrap().rows[0][0].to_integer_i64(),
+        Some(1)
+    );
+
+    // 2. Multi-row UPDATE with TWO incoming FKs (ChildA CASCADE, ChildB NO ACTION):
+    //    when row 2 is blocked by ChildB (Msg 547), row 1 must NOT cascade into ChildA.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M24_UP (Id INT PRIMARY KEY, Code VARCHAR(20) NOT NULL UNIQUE);
+         CREATE TABLE dbo.M24_UChildA (
+             ParentId INT REFERENCES dbo.M24_UP(Id) ON UPDATE CASCADE ON DELETE CASCADE
+         );
+         CREATE TABLE dbo.M24_UChildB (
+             ParentId INT REFERENCES dbo.M24_UP(Id)
+         );
+         INSERT INTO dbo.M24_UP VALUES (1, 'A'), (2, 'B'), (3, 'C');
+         INSERT INTO dbo.M24_UChildA VALUES (1);
+         INSERT INTO dbo.M24_UChildB VALUES (2);",
+    )
+    .unwrap();
+    assert_eq!(
+        exec_err_number(
+            "UPDATE dbo.M24_UP
+             SET Id = CASE WHEN Id = 1 THEN 101 ELSE 202 END
+             WHERE Id IN (1, 2);"
+        ),
+        547
+    );
+    assert_eq!(
+        engine.query("SELECT ParentId FROM dbo.M24_UChildA;").unwrap().rows[0][0].to_integer_i64(),
+        Some(1)
+    );
+
+    // 3. MERGE combining ON UPDATE CASCADE (row 1) + ON DELETE CASCADE (row 3) + UNIQUE failure (row 2):
+    //    neither child update nor child delete may persist when UNIQUE fails (Msg 2627).
+    exec_batch(&engine, "INSERT INTO dbo.M24_UChildA VALUES (3);").unwrap();
+    assert_eq!(
+        exec_err_number(
+            "MERGE INTO dbo.M24_UP AS t
+             USING (VALUES (1, 100, 'A'), (2, 2, 'A')) AS s(OldId, NewId, Code)
+             ON t.Id = s.OldId
+             WHEN MATCHED THEN UPDATE SET t.Id = s.NewId, t.Code = s.Code
+             WHEN NOT MATCHED BY SOURCE THEN DELETE;"
+        ),
+        2627
+    );
+    let ua_after_fail: Vec<i64> = engine
+        .query("SELECT ParentId FROM dbo.M24_UChildA ORDER BY ParentId;")
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r[0].to_integer_i64().unwrap())
+        .collect();
+    assert_eq!(ua_after_fail, vec![1, 3]);
+    assert_eq!(
+        engine.query("SELECT COUNT(*) FROM dbo.M24_UP;").unwrap().rows[0][0].to_integer_i64(),
+        Some(3)
+    );
+
+    // Valid MERGE with both ON UPDATE CASCADE (row 1 -> 100) and ON DELETE CASCADE (row 3 deleted) commits both.
+    exec_batch(
+        &engine,
+        "MERGE INTO dbo.M24_UP AS t
+         USING (VALUES (1, 100, 'A'), (2, 2, 'B')) AS s(OldId, NewId, Code)
+         ON t.Id = s.OldId
+         WHEN MATCHED THEN UPDATE SET t.Id = s.NewId, t.Code = s.Code
+         WHEN NOT MATCHED BY SOURCE THEN DELETE;",
+    )
+    .unwrap();
+    let ua_after_ok: Vec<i64> = engine
+        .query("SELECT ParentId FROM dbo.M24_UChildA ORDER BY ParentId;")
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r[0].to_integer_i64().unwrap())
+        .collect();
+    assert_eq!(ua_after_ok, vec![100]);
+
+    // 4. MERGE with ON UPDATE CASCADE failing self-referencing FK (Msg 547): child stays untouched.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M24_Self (
+             Id INT PRIMARY KEY,
+             SelfParentId INT NULL REFERENCES dbo.M24_Self(Id)
+         );
+         CREATE TABLE dbo.M24_SelfChild (
+             SelfId INT REFERENCES dbo.M24_Self(Id) ON UPDATE CASCADE
+         );
+         INSERT INTO dbo.M24_Self VALUES (1, NULL), (2, 1);
+         INSERT INTO dbo.M24_SelfChild VALUES (1);",
+    )
+    .unwrap();
+    assert_eq!(
+        exec_err_number(
+            "MERGE INTO dbo.M24_Self AS t
+             USING (VALUES (1, 100, NULL), (3, 3, 999)) AS s(OldId, NewId, SelfParentId)
+             ON t.Id = s.OldId
+             WHEN MATCHED THEN UPDATE SET t.Id = s.NewId, t.SelfParentId = s.SelfParentId
+             WHEN NOT MATCHED THEN INSERT (Id, SelfParentId) VALUES (s.NewId, s.SelfParentId);"
+        ),
+        547
+    );
+    assert_eq!(
+        engine.query("SELECT SelfId FROM dbo.M24_SelfChild;").unwrap().rows[0][0].to_integer_i64(),
+        Some(1)
+    );
+}

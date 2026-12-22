@@ -107,6 +107,8 @@ impl<'a> ScriptExecutor<'a> {
         let mut deleted_rows_for_trigger = Vec::new();
         let mut updated_new_rows_for_trigger = Vec::new();
         let mut updated_old_rows_for_trigger = Vec::new();
+        let mut staged_child_writes: Vec<crate::executor::mutation::validation::StagedChildWrite> =
+            Vec::new();
 
         merge_process_matched_phase(
             stmt,
@@ -127,6 +129,7 @@ impl<'a> ScriptExecutor<'a> {
             &mut updated_new_rows_for_trigger,
             &mut updated_old_rows_for_trigger,
             &mut deleted_rows_for_trigger,
+            &mut staged_child_writes,
         )?;
 
         // Process WHEN NOT MATCHED (source rows not matched to target)
@@ -163,10 +166,11 @@ impl<'a> ScriptExecutor<'a> {
             &mut updated_new_rows_for_trigger,
             &mut updated_old_rows_for_trigger,
             &mut deleted_rows_for_trigger,
+            &mut staged_child_writes,
         )?;
 
         // Atomically validate PK / UNIQUE constraints, unique indexes, and self-referencing
-        // foreign keys across the complete post-MERGE rowset before clearing/rewriting storage.
+        // foreign keys across the complete post-MERGE rowset before mutating child or target storage.
         let final_row_refs: Vec<&crate::storage::StoredRow> = untouched_rows
             .iter()
             .chain(updated_target_rows.iter().filter(|r| !r.deleted))
@@ -183,6 +187,11 @@ impl<'a> ScriptExecutor<'a> {
         crate::executor::mutation::validation::validate_self_referencing_fks_on_rows(
             &target_table,
             &final_row_refs,
+        )?;
+
+        crate::executor::mutation::validation::apply_staged_child_writes(
+            self.storage,
+            staged_child_writes,
         )?;
 
         // Write all changes to storage and rebuild B-tree indexes against the new row positions.

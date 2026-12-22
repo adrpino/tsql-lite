@@ -239,6 +239,7 @@ pub(crate) fn merge_apply_update_action(
     merge_output_rows: &mut Vec<crate::executor::mutation::MergeOutputRow>,
     updated_new_rows_for_trigger: &mut Vec<StoredRow>,
     updated_old_rows_for_trigger: &mut Vec<StoredRow>,
+    staged_child_writes: &mut Vec<crate::executor::mutation::validation::StagedChildWrite>,
 ) -> Result<(), DbError> {
     let old_values = target_row.values.clone();
     let mut temp_row = target_row.clone();
@@ -303,7 +304,7 @@ pub(crate) fn merge_apply_update_action(
         target_table,
         &temp_row.values,
     )?;
-    crate::executor::mutation::validation::enforce_incoming_non_self_fks_on_update(
+    let child_writes = crate::executor::mutation::validation::plan_incoming_non_self_fks_on_update(
         target_table,
         catalog,
         storage,
@@ -313,6 +314,7 @@ pub(crate) fn merge_apply_update_action(
         ctx,
         clock,
     )?;
+    staged_child_writes.extend(child_writes);
     crate::executor::mutation::validation::enforce_outgoing_non_self_fks_on_row(
         target_table,
         catalog,
@@ -352,20 +354,24 @@ pub(crate) fn merge_apply_delete_action(
     target_row: &StoredRow,
     updated_target_rows: &mut [StoredRow],
     row_index: usize,
+    storage_row_index: usize,
     merge_output_rows: &mut Vec<crate::executor::mutation::MergeOutputRow>,
     deleted_rows_for_trigger: &mut Vec<StoredRow>,
+    staged_child_writes: &mut Vec<crate::executor::mutation::validation::StagedChildWrite>,
 ) -> Result<(), DbError> {
     let mut del_idx = std::collections::HashSet::with_capacity(1);
-    del_idx.insert(row_index);
-    crate::executor::mutation::validation::enforce_foreign_keys_on_delete_batch(
+    del_idx.insert(storage_row_index);
+    let child_writes = crate::executor::mutation::validation::plan_foreign_keys_on_delete_batch(
         target_table,
         catalog,
         storage,
         std::slice::from_ref(target_row),
         &del_idx,
+        true,
         ctx,
         clock,
     )?;
+    staged_child_writes.extend(child_writes);
     if stmt.output.is_some() {
         merge_output_rows.push(crate::executor::mutation::MergeOutputRow {
             inserted_values: None,
@@ -550,6 +556,7 @@ fn merge_apply_matched_pair(
     updated_new_rows_for_trigger: &mut Vec<StoredRow>,
     updated_old_rows_for_trigger: &mut Vec<StoredRow>,
     deleted_rows_for_trigger: &mut Vec<StoredRow>,
+    staged_child_writes: &mut Vec<crate::executor::mutation::validation::StagedChildWrite>,
 ) -> Result<(), DbError> {
     for when_clause in &stmt.when_clauses {
         if !matches!(when_clause.when, crate::ast::MergeWhen::Matched) {
@@ -594,6 +601,7 @@ fn merge_apply_matched_pair(
                     merge_output_rows,
                     updated_new_rows_for_trigger,
                     updated_old_rows_for_trigger,
+                    staged_child_writes,
                 )?;
             }
             crate::ast::MergeAction::Delete => {
@@ -607,8 +615,10 @@ fn merge_apply_matched_pair(
                     target_row,
                     updated_target_rows,
                     target_idx,
+                    storage_row_index,
                     merge_output_rows,
                     deleted_rows_for_trigger,
+                    staged_child_writes,
                 )?;
             }
             _ => {
@@ -642,6 +652,7 @@ pub(crate) fn merge_process_matched_phase(
     updated_new_rows_for_trigger: &mut Vec<StoredRow>,
     updated_old_rows_for_trigger: &mut Vec<StoredRow>,
     deleted_rows_for_trigger: &mut Vec<StoredRow>,
+    staged_child_writes: &mut Vec<crate::executor::mutation::validation::StagedChildWrite>,
 ) -> Result<(), DbError> {
     let source_alias = merge_source_alias(stmt)?;
     let target_table_arc = Arc::new(target_table.clone());
@@ -799,6 +810,7 @@ pub(crate) fn merge_process_matched_phase(
                                 updated_new_rows_for_trigger,
                                 updated_old_rows_for_trigger,
                                 deleted_rows_for_trigger,
+                                staged_child_writes,
                             )?;
                         }
                     }
@@ -841,6 +853,7 @@ pub(crate) fn merge_process_matched_phase(
                             updated_new_rows_for_trigger,
                             updated_old_rows_for_trigger,
                             deleted_rows_for_trigger,
+                            staged_child_writes,
                         )?;
                     }
                 }
@@ -901,6 +914,7 @@ pub(crate) fn merge_process_matched_phase(
                 updated_new_rows_for_trigger,
                 updated_old_rows_for_trigger,
                 deleted_rows_for_trigger,
+                staged_child_writes,
             )?;
         }
     }
@@ -1006,6 +1020,7 @@ pub(crate) fn merge_process_not_matched_by_source_phase(
     updated_new_rows_for_trigger: &mut Vec<StoredRow>,
     updated_old_rows_for_trigger: &mut Vec<StoredRow>,
     deleted_rows_for_trigger: &mut Vec<StoredRow>,
+    staged_child_writes: &mut Vec<crate::executor::mutation::validation::StagedChildWrite>,
 ) -> Result<(), DbError> {
     let has_not_matched_by_source = stmt
         .when_clauses
@@ -1071,6 +1086,7 @@ pub(crate) fn merge_process_not_matched_by_source_phase(
                         merge_output_rows,
                         updated_new_rows_for_trigger,
                         updated_old_rows_for_trigger,
+                        staged_child_writes,
                     )?;
                 }
                 crate::ast::MergeAction::Delete => {
@@ -1085,8 +1101,10 @@ pub(crate) fn merge_process_not_matched_by_source_phase(
                         &target_row_snapshot,
                         updated_target_rows,
                         i,
+                        target_storage_indices[i],
                         merge_output_rows,
                         deleted_rows_for_trigger,
+                        staged_child_writes,
                     )?;
                 }
                 _ => {

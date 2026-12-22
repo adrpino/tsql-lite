@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "tsql-lite-core"
-version = "0.3.55"
+version = "0.3.56"
 dependencies = [
  "aes-gcm",
  "chrono",
@@ -1238,7 +1238,7 @@ dependencies = [
 
 [[package]]
 name = "tsql-lite-server"
-version = "0.3.55"
+version = "0.3.56"
 dependencies = [
  "chrono",
  "log",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "tsql-lite-server-test-support"
-version = "0.3.55"
+version = "0.3.56"
 dependencies = [
  "log",
  "tiberius",
@@ -1268,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "tsql-lite-wasm"
-version = "0.3.55"
+version = "0.3.56"
 dependencies = [
  "console_error_panic_hook",
  "serde_json",

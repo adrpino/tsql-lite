@@ -158,21 +158,35 @@ fn eval_having_expr(
             negated,
         } => {
             let val = eval_having_expr(between_expr, row, group, ctx, catalog, storage, clock)?;
-            let low_val = eval_having_expr(low, row, group, ctx, catalog, storage, clock)?;
-            let high_val = eval_having_expr(high, row, group, ctx, catalog, storage, clock)?;
-            if val.is_null() || low_val.is_null() || high_val.is_null() {
+            if val.is_null() {
                 return Ok(Value::Null);
             }
-            let ge_low = matches!(
-                compare_values(&val, &low_val),
-                Ordering::Greater | Ordering::Equal
-            );
-            let le_high = matches!(
-                compare_values(&val, &high_val),
-                Ordering::Less | Ordering::Equal
-            );
-            let result = ge_low && le_high;
-            Ok(Value::Bit(if *negated { !result } else { result }))
+            let low_val = eval_having_expr(low, row, group, ctx, catalog, storage, clock)?;
+            let high_val = eval_having_expr(high, row, group, ctx, catalog, storage, clock)?;
+            let ge_low = if low_val.is_null() {
+                None
+            } else {
+                Some(matches!(
+                    compare_values(&val, &low_val),
+                    Ordering::Greater | Ordering::Equal
+                ))
+            };
+            if ge_low == Some(false) {
+                return Ok(Value::Bit(*negated));
+            }
+            let le_high = if high_val.is_null() {
+                None
+            } else {
+                Some(matches!(
+                    compare_values(&val, &high_val),
+                    Ordering::Less | Ordering::Equal
+                ))
+            };
+            match (ge_low, le_high) {
+                (Some(true), Some(true)) => Ok(Value::Bit(!*negated)),
+                (_, Some(false)) => Ok(Value::Bit(*negated)),
+                _ => Ok(Value::Null),
+            }
         }
         _ => eval_expr(expr, row, ctx, catalog, storage, clock),
     }

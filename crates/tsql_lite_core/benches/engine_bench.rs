@@ -856,3 +856,114 @@ fn bench_29_between_nullable_2000_rows(bencher: divan::Bencher) {
         black_box(query_rows(&db, sid, sql));
     });
 }
+
+fn seed_non_equi_join_db(left_rows: usize, right_rows: usize) -> (Database, SessionId) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.JoinL (Id INT NOT NULL, X INT NULL);
+         CREATE TABLE dbo.JoinR (Id INT NOT NULL, Y INT NULL);",
+    );
+    let lvals: Vec<String> = (1..=left_rows)
+        .map(|i| {
+            let x = if i % 10 == 0 {
+                "NULL".to_string()
+            } else {
+                (i * 3).to_string()
+            };
+            format!("({i}, {x})")
+        })
+        .collect();
+    exec_sql(
+        &db,
+        sid,
+        &format!("INSERT INTO dbo.JoinL (Id, X) VALUES {};", lvals.join(",")),
+    );
+    let rvals: Vec<String> = (1..=right_rows)
+        .map(|i| {
+            let y = if i % 10 == 0 {
+                "NULL".to_string()
+            } else {
+                (i * 2).to_string()
+            };
+            format!("({i}, {y})")
+        })
+        .collect();
+    exec_sql(
+        &db,
+        sid,
+        &format!("INSERT INTO dbo.JoinR (Id, Y) VALUES {};", rvals.join(",")),
+    );
+    (db, sid)
+}
+
+#[divan::bench]
+fn bench_30_non_equi_right_join_100x200(bencher: divan::Bencher) {
+    let (db, sid) = seed_non_equi_join_db(100, 200);
+    let sql = "SELECT l.X, r.Y
+               FROM dbo.JoinL l
+               RIGHT JOIN dbo.JoinR r ON l.X < r.Y AND r.Y - l.X < 25;";
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_31_non_equi_full_outer_join_100x200(bencher: divan::Bencher) {
+    let (db, sid) = seed_non_equi_join_db(100, 200);
+    let sql = "SELECT l.X, r.Y
+               FROM dbo.JoinL l
+               FULL OUTER JOIN dbo.JoinR r ON l.X < r.Y AND r.Y - l.X < 25;";
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_32_window_rows_frame_1000_rows(bencher: divan::Bencher) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.WinFrameT (Id INT NOT NULL, Val INT NOT NULL);",
+    );
+    exec_sql(&db, sid, &seed_int_rows_sql("dbo.WinFrameT", 1_000, 1));
+    let sql = "SELECT
+                   Id,
+                   LAST_VALUE(Val) OVER (ORDER BY Id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS PrevVal,
+                   FIRST_VALUE(Val) OVER (ORDER BY Id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS NextVal,
+                   SUM(Val) OVER (ORDER BY Id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS PrevSum
+               FROM dbo.WinFrameT
+               ORDER BY Id;";
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_33_projected_order_by_decimal_negate_1000_rows(bencher: divan::Bencher) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.OrderPriceT (Price DECIMAL(12, 2) NOT NULL);",
+    );
+    let mut i = 1usize;
+    while i <= 1_000 {
+        let end = (i + 499).min(1_000);
+        let vals: Vec<String> = (i..=end)
+            .map(|k| format!("({}.{:02})", (k * 37) % 10_000, (k * 13) % 100))
+            .collect();
+        exec_sql(
+            &db,
+            sid,
+            &format!("INSERT INTO dbo.OrderPriceT (Price) VALUES {};", vals.join(",")),
+        );
+        i = end + 1;
+    }
+    let sql = "SELECT Price FROM dbo.OrderPriceT GROUP BY Price ORDER BY -Price;";
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}

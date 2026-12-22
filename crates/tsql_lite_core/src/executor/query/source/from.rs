@@ -111,15 +111,14 @@ pub(crate) fn execute_from_stage(
                     });
                 }
                 return Ok(FromEval {
-                    iter: Box::new(from_tree::NestedLoopJoinIterator {
-                        left: left_eval.iter,
-                        right: right_eval.iter,
-                        current_left: None,
-                        join_type: JoinType::Cross,
-                        on: None,
-                        right_shape: right_eval.shape,
-                        matched_current_left: false,
-                    }),
+                    iter: Box::new(from_tree::NestedLoopJoinIterator::new(
+                        left_eval.iter,
+                        right_eval.iter,
+                        JoinType::Cross,
+                        None,
+                        left_eval.shape,
+                        right_eval.shape,
+                    )),
                     shape,
                     enforced_predicates,
                 });

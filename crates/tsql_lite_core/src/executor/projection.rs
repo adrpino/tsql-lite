@@ -234,25 +234,60 @@ pub fn resolve_projected_order_index_with_projection(
         }
         other => other,
     };
-    let target_label = match target_expr {
-        Expr::Identifier(name) => name.clone(),
-        Expr::QualifiedIdentifier(parts) => parts.last().cloned().unwrap_or_default(),
-        _ => expr_label(target_expr),
-    };
-    if let Some(idx) = columns
-        .iter()
-        .position(|c| c.eq_ignore_ascii_case(&target_label))
-    {
-        return Some(idx);
+    resolve_projected_order_expr_index(columns, projection, target_expr)
+}
+
+pub fn resolve_projected_order_expr_index(
+    columns: &[String],
+    projection: &[crate::ast::SelectItem],
+    target_expr: &Expr,
+) -> Option<usize> {
+    match target_expr {
+        Expr::Identifier(name) => {
+            let target_label = name.as_str();
+            if let Some(idx) = columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(target_label))
+            {
+                return Some(idx);
+            }
+            // Fall back to matching an unaliased column projection (e.g.
+            // `SELECT [e].[Category] AS [Key] ... GROUP BY [e].[Category] ORDER BY [e].[Category]`).
+            if !projection.is_empty() {
+                return projection.iter().position(|p| match &p.expr {
+                    Expr::Identifier(n) => n.eq_ignore_ascii_case(target_label),
+                    Expr::QualifiedIdentifier(parts) => parts
+                        .last()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(target_label)),
+                    _ => false,
+                });
+            }
+            None
+        }
+        Expr::QualifiedIdentifier(parts) => {
+            let target_label = parts.last().map(String::as_str).unwrap_or_default();
+            if let Some(idx) = columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(target_label))
+            {
+                return Some(idx);
+            }
+            if !projection.is_empty() {
+                return projection.iter().position(|p| match &p.expr {
+                    Expr::Identifier(n) => n.eq_ignore_ascii_case(target_label),
+                    Expr::QualifiedIdentifier(p_parts) => p_parts
+                        .last()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(target_label)),
+                    _ => false,
+                });
+            }
+            None
+        }
+        // Non-column ORDER BY expressions (e.g. `-price`, `ABS(price)`, `price + 1`)
+        // must only match a projected expression when it is the exact same AST expression,
+        // never by a stripped fallback label such as `price` or `expr`.
+        _ => projection.iter().position(|p| p.expr == *target_expr),
     }
-    // Fall back to matching the unaliased projection expression (e.g.
-    // `SELECT [e].[Category] AS [Key] ... GROUP BY [e].[Category] ORDER BY [e].[Category]`).
-    if !projection.is_empty() {
-        return projection
-            .iter()
-            .position(|p| expr_label(&p.expr).eq_ignore_ascii_case(&target_label));
-    }
-    None
 }
 
 pub fn deduplicate_projected_rows(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {

@@ -174,6 +174,7 @@ pub(crate) fn eval_like(
     }
 
     let s = val.to_string_value();
+    let s = s.trim_end_matches(' ');
     let p = pat.to_string_value();
     let esc = match escape {
         Some(e) => {
@@ -188,7 +189,7 @@ pub(crate) fn eval_like(
     let col_flags = super::collation::expr_collation(like_expr)
         .or_else(|| super::collation::expr_collation(pattern))
         .unwrap_or_default();
-    let matched = like_match(&s, &p, esc.as_deref(), col_flags);
+    let matched = like_match(s, &p, esc.as_deref(), col_flags);
     Ok(Value::Bit(if negated { !matched } else { matched }))
 }
 
@@ -462,6 +463,66 @@ pub(crate) fn eval_exists(
         !query_result.rows.is_empty()
     };
     Ok(Value::Bit(if negated { !exists } else { exists }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_quantified_subquery(
+    spec: &str,
+    lhs_expr: &Expr,
+    stmt: &crate::ast::SelectStmt,
+    row: &[ContextTable],
+    ctx: &mut ExecutionContext,
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+) -> Result<Value, DbError> {
+    let rest = spec.strip_prefix("__QUANT_").unwrap_or("");
+    let (quant, op_tag) = rest
+        .split_once('_')
+        .ok_or_else(|| DbError::Execution(format!("invalid quantified subquery spec: {spec}")))?;
+    let is_all = quant == "ALL";
+    let pred: fn(Ordering) -> bool = match op_tag {
+        "EQ" => |o| o == Ordering::Equal,
+        "NEQ" => |o| o != Ordering::Equal,
+        "GT" => |o| o == Ordering::Greater,
+        "LT" => |o| o == Ordering::Less,
+        "GTE" => |o| matches!(o, Ordering::Greater | Ordering::Equal),
+        "LTE" => |o| matches!(o, Ordering::Less | Ordering::Equal),
+        _ => return Err(DbError::Execution(format!("invalid quantified op: {op_tag}"))),
+    };
+
+    let lhs_val = eval_expr(lhs_expr, row, ctx, catalog, storage, clock)?;
+    let mut sub_ctx = ctx.with_outer_row(row.to_vec());
+    let query_result = execute_subquery_select(stmt, &mut sub_ctx, catalog, storage, clock)?;
+
+    if query_result.rows.is_empty() {
+        return Ok(Value::Bit(is_all));
+    }
+    if lhs_val.is_null() {
+        return Ok(Value::Null);
+    }
+
+    let mut has_null = false;
+    for r in &query_result.rows {
+        let rhs_val = r.first().cloned().unwrap_or(Value::Null);
+        if rhs_val.is_null() {
+            has_null = true;
+            continue;
+        }
+        let (lv, rv) = super::operators::coerce_mixed_numeric_strings(lhs_val.clone(), rhs_val)?;
+        let res = compare_bool(lv, rv, pred, ctx.metadata.ansi_nulls);
+        match res {
+            Value::Bit(true) if !is_all => return Ok(Value::Bit(true)),
+            Value::Bit(false) if is_all => return Ok(Value::Bit(false)),
+            Value::Null => has_null = true,
+            _ => {}
+        }
+    }
+    if has_null {
+        Ok(Value::Null)
+    } else {
+        Ok(Value::Bit(is_all))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

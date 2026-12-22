@@ -294,6 +294,21 @@ pub(super) fn parse_pratt_expr(parser: &mut Parser, min_bp: u8) -> ParseResult<E
             for _ in 0..op_token_count {
                 let _ = parser.next();
             }
+            if matches!(
+                op,
+                BinaryOp::Eq
+                    | BinaryOp::NotEq
+                    | BinaryOp::Gt
+                    | BinaryOp::Lt
+                    | BinaryOp::Gte
+                    | BinaryOp::Lte
+            ) && (parser.at_keyword(Keyword::All)
+                || parser.at_keyword(Keyword::Any)
+                || parser.at_keyword(Keyword::Some))
+            {
+                left = parse_quantified_subquery(parser, left, &op)?;
+                continue;
+            }
             let right = parse_pratt_expr(parser, r_bp)?;
             left = Expr::Binary {
                 left: Box::new(left),
@@ -306,6 +321,35 @@ pub(super) fn parse_pratt_expr(parser: &mut Parser, min_bp: u8) -> ParseResult<E
     })();
     parser.leave_recursion();
     res
+}
+
+#[inline(never)]
+fn parse_quantified_subquery(parser: &mut Parser, left: Expr, op: &BinaryOp) -> ParseResult<Expr> {
+    let quant = if parser.at_keyword(Keyword::All) {
+        "ALL"
+    } else {
+        "ANY"
+    };
+    let _ = parser.next();
+    parser.expect_lparen()?;
+    let subquery = Box::new(crate::parser::parse::statements::query::parse_select(
+        parser,
+    )?);
+    parser.expect_rparen()?;
+    let op_tag = match op {
+        BinaryOp::Eq => "EQ",
+        BinaryOp::NotEq => "NEQ",
+        BinaryOp::Gt => "GT",
+        BinaryOp::Lt => "LT",
+        BinaryOp::Gte => "GTE",
+        BinaryOp::Lte => "LTE",
+        _ => unreachable!(),
+    };
+    Ok(Expr::FunctionCall {
+        name: format!("__QUANT_{quant}_{op_tag}"),
+        args: vec![left, Expr::Subquery(subquery)],
+        within_group: None,
+    })
 }
 
 fn infix_binding_power(op: &BinaryOp) -> (u8, u8) {

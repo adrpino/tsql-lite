@@ -4147,3 +4147,180 @@ fn matrix_20_dml_query_cliff_regressions() {
         .unwrap();
     assert_eq!(tvf_res.rows[0][0].to_integer_i64(), Some(3));
 }
+
+// ============================================================================
+// Matrix 21: SQL Server 2019 Verified Correctness Quick Wins + TRIM/OBJECT_ID
+// ============================================================================
+#[test]
+fn matrix_21_sqlserver_correctness_quick_wins() {
+    let engine = Engine::new();
+
+    // 1. DATENAME hour / minute / second / millisecond (verified vs SQL Server 2019: 14, 30, 45, 123)
+    let dn = engine
+        .query(
+            "SELECT DATENAME(hour, CAST('2026-03-15 14:30:45.123' AS DATETIME2)),
+                    DATENAME(minute, CAST('2026-03-15 14:30:45.123' AS DATETIME2)),
+                    DATENAME(second, CAST('2026-03-15 14:30:45.123' AS DATETIME2)),
+                    DATENAME(millisecond, CAST('2026-03-15 14:30:45.123' AS DATETIME2));",
+        )
+        .unwrap();
+    assert_eq!(dn.rows[0][0].to_string_value(), "14");
+    assert_eq!(dn.rows[0][1].to_string_value(), "30");
+    assert_eq!(dn.rows[0][2].to_string_value(), "45");
+    assert_eq!(dn.rows[0][3].to_string_value(), "123");
+
+    // Space-separated DATETIME also resolves time parts.
+    let dn_dt = engine
+        .query(
+            "SELECT DATENAME(hour, CAST('2026-03-15 09:05:07' AS DATETIME)),
+                    DATENAME(minute, CAST('2026-03-15 09:05:07' AS DATETIME)),
+                    DATENAME(second, CAST('2026-03-15 09:05:07' AS DATETIME));",
+        )
+        .unwrap();
+    assert_eq!(dn_dt.rows[0][0].to_string_value(), "9");
+    assert_eq!(dn_dt.rows[0][1].to_string_value(), "5");
+    assert_eq!(dn_dt.rows[0][2].to_string_value(), "7");
+
+    // 2. INTERSECT / EXCEPT: SqlHashKey equality + deduplication (verified vs SQL Server 2019).
+    let ic = engine
+        .query("SELECT 'abc' AS v INTERSECT SELECT 'ABC' AS v;")
+        .unwrap();
+    assert_eq!(ic.rows.len(), 1);
+    let es = engine
+        .query("SELECT 1 AS v EXCEPT SELECT CAST(1.0 AS DECIMAL(5,1)) AS v;")
+        .unwrap();
+    assert_eq!(es.rows.len(), 0);
+    let ed = engine
+        .query("SELECT x FROM (VALUES (1), (1)) AS a(x) EXCEPT SELECT 2;")
+        .unwrap();
+    assert_eq!(ed.rows.len(), 1);
+    let id = engine
+        .query("SELECT 1 AS x INTERSECT SELECT x FROM (VALUES (1), (1)) AS b(x);")
+        .unwrap();
+    assert_eq!(id.rows.len(), 1);
+
+    // 3. ROUND: exact decimal math, NULL 3rd arg == 0, TINYINT promotion, Msg 8115 overflow (verified vs SQL Server 2019).
+    let rnd = engine
+        .query(
+            "SELECT ROUND(123.456, 2, NULL),
+                    ROUND(CAST(1.15 AS DECIMAL(10,2)), 2, 1),
+                    ROUND(CAST(2.30 AS DECIMAL(10,2)), 2, 1),
+                    ROUND(CAST(1.235 AS DECIMAL(10,3)), 2, 0),
+                    ROUND(CAST(-1.235 AS DECIMAL(10,3)), 2, 0),
+                    ROUND(CAST(125.6 AS DECIMAL(10,1)), -1, 0),
+                    ROUND(CAST(125.6 AS DECIMAL(10,1)), -1, 1),
+                    ROUND(CAST(250 AS TINYINT), -2);",
+        )
+        .unwrap();
+    assert_eq!(rnd.rows[0][0].to_string_value(), "123.460");
+    assert_eq!(rnd.rows[0][1].to_string_value(), "1.15");
+    assert_eq!(rnd.rows[0][2].to_string_value(), "2.30");
+    assert_eq!(rnd.rows[0][3].to_string_value(), "1.240");
+    assert_eq!(rnd.rows[0][4].to_string_value(), "-1.240");
+    assert_eq!(rnd.rows[0][5].to_string_value(), "130.0");
+    assert_eq!(rnd.rows[0][6].to_string_value(), "120.0");
+    assert_eq!(rnd.rows[0][7], Value::Int(300));
+
+    let ovf_int = engine
+        .query("SELECT ROUND(CAST(2147483647 AS INT), -1);")
+        .unwrap_err();
+    assert_eq!(ovf_int.number(), 8115);
+    let ovf_big = engine
+        .query("SELECT ROUND(CAST(9223372036854775807 AS BIGINT), -1);")
+        .unwrap_err();
+    assert_eq!(ovf_big.number(), 8115);
+
+    // 4. COALESCE: recognizes CAST(NULL AS INT) and propagates Msg 245 instead of swallowing errors.
+    let co = engine
+        .query("SELECT COALESCE(CAST(NULL AS INT), '10');")
+        .unwrap();
+    assert_eq!(co.rows[0][0], Value::Int(10));
+    let co_err = engine
+        .query("SELECT COALESCE(CAST(NULL AS INT), 'abc');")
+        .unwrap_err();
+    assert_eq!(co_err.number(), 245);
+
+    // 5. IIF: rejects non-boolean float/decimal/string conditions with Msg 4145.
+    assert_eq!(
+        engine.query("SELECT IIF(1 = 1, 'T', 'F');").unwrap().rows[0][0].to_string_value(),
+        "T"
+    );
+    assert_eq!(
+        engine.query("SELECT IIF(0.0, 'T', 'F');").unwrap_err().number(),
+        4145
+    );
+    assert_eq!(
+        engine
+            .query("SELECT IIF('false', 'T', 'F');")
+            .unwrap_err()
+            .number(),
+        4145
+    );
+
+    // 6. REPLACE: Unicode multi-codepoint lowercase expansion (verified vs SQL Server 2019: N'Xstanbul').
+    let rep = engine
+        .query("SELECT REPLACE(N'İstanbul', N'İ', N'X'), REPLACE('Hello World', 'world', 'SQL');")
+        .unwrap();
+    assert_eq!(rep.rows[0][0].to_string_value(), "Xstanbul");
+    assert_eq!(rep.rows[0][1].to_string_value(), "Hello SQL");
+
+    // 7. TRY_CAST / TRY_CONVERT: explicitly disallowed conversions still raise Msg 529.
+    assert_eq!(
+        engine
+            .query("SELECT TRY_CAST(CAST('<a/>' AS XML) AS INT);")
+            .unwrap_err()
+            .number(),
+        529
+    );
+    assert_eq!(
+        engine
+            .query("SELECT TRY_CONVERT(INT, CAST('<a/>' AS XML));")
+            .unwrap_err()
+            .number(),
+        529
+    );
+    assert!(engine
+        .query("SELECT TRY_CAST('not_an_int' AS INT);")
+        .unwrap()
+        .rows[0][0]
+        .is_null());
+
+    // 8. OBJECT_ID on virtual system views resolves without materializing rows.
+    let oid = engine
+        .query("SELECT OBJECT_ID('sys.columns'), OBJECT_ID('sys.does_not_exist');")
+        .unwrap();
+    assert!(!oid.rows[0][0].is_null());
+    assert!(oid.rows[0][1].is_null());
+
+    // 9. Deeply nested TRIM(...) parses linearly and evaluates accurately (including LEADING/TRAILING/column).
+    let mut nested = "'  hello  '".to_string();
+    for _ in 0..24 {
+        nested = format!("TRIM({nested})");
+    }
+    let trim_deep = engine.query(&format!("SELECT {nested};")).unwrap();
+    assert_eq!(trim_deep.rows[0][0].to_string_value(), "hello");
+
+    let trim_modes = engine
+        .query(
+            "SELECT TRIM(LEADING 'x' FROM 'xxabxx'),
+                    TRIM(TRAILING 'x' FROM 'xxabxx'),
+                    TRIM('x' FROM 'xxabxx'),
+                    TRIM(LEADING FROM '  ab  ');",
+        )
+        .unwrap();
+    assert_eq!(trim_modes.rows[0][0].to_string_value(), "abxx");
+    assert_eq!(trim_modes.rows[0][1].to_string_value(), "xxab");
+    assert_eq!(trim_modes.rows[0][2].to_string_value(), "ab");
+    assert_eq!(trim_modes.rows[0][3].to_string_value(), "ab  ");
+
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M21_TrimCol (LEADING VARCHAR(20));
+         INSERT INTO dbo.M21_TrimCol VALUES ('  ok  ');",
+    )
+    .unwrap();
+    let trim_col = engine
+        .query("SELECT TRIM(LEADING) FROM dbo.M21_TrimCol;")
+        .unwrap();
+    assert_eq!(trim_col.rows[0][0].to_string_value(), "ok");
+}

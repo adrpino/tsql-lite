@@ -16,8 +16,8 @@ use super::output::{build_output_result_with_context, validate_output_target_ali
 use super::shared::{extract_output_source_context, rowcount_limit, visit_target_rows};
 use super::validation::{
     apply_assignments, collect_incoming_foreign_keys, collect_outgoing_foreign_keys,
-    enforce_checks_on_row, enforce_foreign_keys_on_update_with_plan,
-    enforce_outgoing_foreign_keys_on_update, validate_row_against_table, UniqueBatchValidator,
+    enforce_checks_on_row, enforce_outgoing_foreign_keys_on_update,
+    plan_foreign_keys_on_update_with_plan, validate_row_against_table, UniqueBatchValidator,
     UniqueIndexBatchValidator,
 };
 use super::MutationExecutor;
@@ -421,12 +421,13 @@ impl<'a> MutationExecutor<'a> {
             },
         )?;
 
-        // Validate every row before mutating target storage so a failure on row 2+ (CHECK 547,
-        // NOT NULL 515, UNIQUE 2627, UNIQUE INDEX 2601, FK 547) leaves row 1 untouched, while
-        // preserving local @var assignments already evaluated (matching SQL Server 2019).
+        // Validate every row (and stage any incoming FK CASCADE/SET NULL/SET DEFAULT child writes)
+        // before mutating either target or child storage so a failure on row 2+ leaves both tables
+        // untouched while preserving local @var assignments already evaluated (SQL Server 2019).
+        let mut staged_child_writes: Vec<(u32, usize, crate::storage::StoredRow)> = Vec::new();
         for (idx, stored_row, new_row, _) in &staged_rows {
             if !incoming_fks.is_empty() {
-                enforce_foreign_keys_on_update_with_plan(
+                let child_writes = plan_foreign_keys_on_update_with_plan(
                     &table,
                     &incoming_fks,
                     self.catalog,
@@ -437,6 +438,7 @@ impl<'a> MutationExecutor<'a> {
                     ctx,
                     self.clock,
                 )?;
+                staged_child_writes.extend(child_writes);
             }
             validate_row_against_table(&table, &new_row.values)?;
             if !outgoing_fks.is_empty() {
@@ -482,6 +484,11 @@ impl<'a> MutationExecutor<'a> {
                     self.clock,
                 )?;
             }
+        }
+
+        for (child_table_id, child_idx, child_row) in staged_child_writes {
+            self.storage
+                .update_row(child_table_id, child_idx, child_row)?;
         }
 
         let dirty_key = format!("{}\x02{}", table.schema_name, table.name);

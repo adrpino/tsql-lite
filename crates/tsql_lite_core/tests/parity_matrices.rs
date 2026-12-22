@@ -4701,4 +4701,50 @@ fn matrix_23_merge_rowcount_indexes_atomic_update_fk() {
     );
     let sf4 = engine.query("SELECT COUNT(*) FROM dbo.M23_SelfFk;").unwrap();
     assert_eq!(sf4.rows[0][0].to_integer_i64(), Some(2));
+
+    // 6. Multi-row UPDATE with ON UPDATE CASCADE failing on row 2 (CHECK Msg 547 / UNIQUE Msg 2627)
+    //    must NOT leave cascaded child mutations behind (verified 1:1 against live SQL Server 2019).
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M23_CasParent (
+             Id INT PRIMARY KEY,
+             Val INT NOT NULL CHECK (Val > 0)
+         );
+         CREATE TABLE dbo.M23_CasChild (
+             ParentId INT REFERENCES dbo.M23_CasParent(Id) ON UPDATE CASCADE
+         );
+         INSERT INTO dbo.M23_CasParent VALUES (1, 10), (2, 20);
+         INSERT INTO dbo.M23_CasChild VALUES (1);",
+    )
+    .unwrap();
+    assert_eq!(
+        exec_err_number(
+            "UPDATE dbo.M23_CasParent
+             SET Id  = CASE WHEN Id = 1 THEN 100 ELSE Id END,
+                 Val = CASE WHEN Id = 2 THEN -5  ELSE Val END;"
+        ),
+        547
+    );
+    let cas_p = engine
+        .query("SELECT Id, Val FROM dbo.M23_CasParent ORDER BY Id;")
+        .unwrap();
+    let cas_c = engine
+        .query("SELECT ParentId FROM dbo.M23_CasChild ORDER BY ParentId;")
+        .unwrap();
+    assert_eq!(cas_p.rows[0][0].to_integer_i64(), Some(1));
+    assert_eq!(cas_p.rows[0][1].to_integer_i64(), Some(10));
+    assert_eq!(cas_p.rows[1][0].to_integer_i64(), Some(2));
+    assert_eq!(cas_p.rows[1][1].to_integer_i64(), Some(20));
+    assert_eq!(cas_c.rows[0][0].to_integer_i64(), Some(1));
+
+    // Also verify ON UPDATE CASCADE still commits child updates when the whole UPDATE succeeds.
+    exec_batch(
+        &engine,
+        "UPDATE dbo.M23_CasParent SET Id = 100 WHERE Id = 1;",
+    )
+    .unwrap();
+    let cas_c_ok = engine
+        .query("SELECT ParentId FROM dbo.M23_CasChild ORDER BY ParentId;")
+        .unwrap();
+    assert_eq!(cas_c_ok.rows[0][0].to_integer_i64(), Some(100));
 }

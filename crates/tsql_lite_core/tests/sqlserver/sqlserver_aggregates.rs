@@ -1,3 +1,4 @@
+use tsql_lite_core::types::Value;
 use tsql_lite_core::{parse_sql, Engine};
 
 
@@ -68,4 +69,106 @@ fn test_min_max_aggregate_compare() {
     assert!(!_engine_result.rows.is_empty());
 
 }
+
+#[test]
+fn test_having_case_null_and_wrapped_aggregates() {
+    let db = tsql_lite_core::Database::new();
+    let sid = db.create_session();
+    db.execute_session_batch_sql(
+        sid,
+        "CREATE TABLE h_t (g INT, x INT NULL);
+         INSERT INTO h_t VALUES (1, 10), (1, 20), (2, NULL), (3, 3);",
+    )
+    .unwrap();
+
+    // Simple CASE NULL WHEN NULL must NOT match under ANSI_NULLS ON
+    let r_case_on = db
+        .execute_session_batch_sql(
+            sid,
+            "SELECT g FROM h_t GROUP BY g HAVING CASE NULL WHEN NULL THEN 1 ELSE 0 END = 1;",
+        )
+        .unwrap()
+        .unwrap();
+    assert!(r_case_on.rows.is_empty());
+
+    // Simple CASE MAX(x) WHEN NULL must NOT match group 2 under ANSI_NULLS ON
+    let r_case_agg_null = db
+        .execute_session_batch_sql(
+            sid,
+            "SELECT g FROM h_t GROUP BY g HAVING CASE MAX(x) WHEN NULL THEN 1 ELSE 0 END = 1;",
+        )
+        .unwrap()
+        .unwrap();
+    assert!(r_case_agg_null.rows.is_empty());
+
+    // Wrapped aggregates in HAVING
+    let r_coalesce = db
+        .execute_session_batch_sql(
+            sid,
+            "SELECT g FROM h_t GROUP BY g HAVING COALESCE(SUM(x), 0) > 5 ORDER BY g;",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(r_coalesce.rows, vec![vec![Value::Int(1)]]);
+
+    let r_isnull = db
+        .execute_session_batch_sql(
+            sid,
+            "SELECT g FROM h_t GROUP BY g HAVING ISNULL(SUM(x), 0) = 0 ORDER BY g;",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(r_isnull.rows, vec![vec![Value::Int(2)]]);
+
+    let r_abs = db
+        .execute_session_batch_sql(
+            sid,
+            "SELECT g FROM h_t GROUP BY g HAVING ABS(SUM(x) - 30) = 0 ORDER BY g;",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(r_abs.rows, vec![vec![Value::Int(1)]]);
+
+    let r_cast = db
+        .execute_session_batch_sql(
+            sid,
+            "SELECT g FROM h_t GROUP BY g HAVING CAST(SUM(x) AS VARCHAR(20)) = '30' ORDER BY g;",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(r_cast.rows, vec![vec![Value::Int(1)]]);
+
+    let r_in = db
+        .execute_session_batch_sql(
+            sid,
+            "SELECT g FROM h_t GROUP BY g HAVING SUM(x) IN (3, 30) ORDER BY g;",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(r_in.rows, vec![vec![Value::Int(1)], vec![Value::Int(3)]]);
+
+    let r_is_null = db
+        .execute_session_batch_sql(
+            sid,
+            "SELECT g FROM h_t GROUP BY g HAVING SUM(x) IS NULL ORDER BY g;",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(r_is_null.rows, vec![vec![Value::Int(2)]]);
+
+    // ANSI_NULLS OFF must match NULL WHEN NULL
+    let r_case_off = db
+        .execute_session_batch_sql(
+            sid,
+            "SET ANSI_NULLS OFF;
+             SELECT g FROM h_t GROUP BY g HAVING CASE NULL WHEN NULL THEN 1 ELSE 0 END = 1 ORDER BY g;",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        r_case_off.rows,
+        vec![vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(3)]]
+    );
+}
+
 

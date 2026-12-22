@@ -417,17 +417,20 @@ pub(crate) fn eval_scalar_subquery(
         });
     }
 
-    if query_result.rows.is_empty() {
-        return Ok(Value::Null);
+    if query_result.rows.len() > 1 {
+        return Err(DbError::Custom {
+            class: 16,
+            number: 512,
+            message: "Subquery returned more than 1 value. This is not permitted when the subquery follows =, !=, <, <= , >, >= or when the subquery is used as an expression.".to_string(),
+        });
     }
 
-    let first_row = &query_result.rows[0];
-    if first_row.is_empty() {
-        return Ok(Value::Null);
-    }
-
-    let val = first_row[0].clone();
-    Ok(val)
+    Ok(query_result
+        .rows
+        .into_iter()
+        .next()
+        .and_then(|r| r.into_iter().next())
+        .unwrap_or(Value::Null))
 }
 
 pub(crate) fn eval_exists(

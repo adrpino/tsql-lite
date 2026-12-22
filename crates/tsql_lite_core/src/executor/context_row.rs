@@ -23,6 +23,10 @@ impl RowContext {
         self.apply_stack.pop();
     }
 
+    pub(crate) fn pop_apply_row_owned(&mut self) -> Option<JoinedRow> {
+        self.apply_stack.pop()
+    }
+
     pub fn get_window_value(&self, key: &str) -> Option<Value> {
         self.window_context.as_ref().and_then(|wc| wc.get(key))
     }

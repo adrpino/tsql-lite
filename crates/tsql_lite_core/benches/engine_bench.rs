@@ -967,3 +967,99 @@ fn bench_33_projected_order_by_decimal_negate_1000_rows(bencher: divan::Bencher)
         black_box(query_rows(&db, sid, sql));
     });
 }
+
+#[divan::bench]
+fn bench_34_scalar_subquery_correlated_500_rows(bencher: divan::Bencher) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.SqOuter (Id INT NOT NULL);
+         CREATE TABLE dbo.SqInner (Id INT NOT NULL, Val INT NOT NULL);",
+    );
+    exec_sql(
+        &db,
+        sid,
+        "WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 500)
+         INSERT INTO dbo.SqOuter (Id) SELECT n FROM N OPTION (MAXRECURSION 0);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 500)
+         INSERT INTO dbo.SqInner (Id, Val) SELECT n, n * 10 FROM N WHERE n % 2 = 0 OPTION (MAXRECURSION 0);",
+    );
+    let sql = "SELECT o.Id, (SELECT i.Val FROM dbo.SqInner i WHERE i.Id = o.Id) AS InnerVal
+               FROM dbo.SqOuter o;";
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_35_having_sum_and_case_1000_rows(bencher: divan::Bencher) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.HavT (Grp INT NOT NULL, Val INT NULL);",
+    );
+    exec_sql(
+        &db,
+        sid,
+        "WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 1000)
+         INSERT INTO dbo.HavT (Grp, Val)
+         SELECT n % 100, CASE WHEN n % 5 = 0 THEN NULL ELSE n % 50 END
+         FROM N OPTION (MAXRECURSION 0);",
+    );
+    let sql = "SELECT Grp, SUM(Val) AS TotalVal, COUNT(Val) AS NonNullCnt
+               FROM dbo.HavT
+               GROUP BY Grp
+               HAVING SUM(Val) > 50 AND CASE Grp % 2 WHEN 0 THEN 1 ELSE 0 END = 1;";
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_36_cross_apply_1_to_1_500_rows(bencher: divan::Bencher) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.AppOuter (Id INT NOT NULL, Payload NVARCHAR(32) NOT NULL);",
+    );
+    exec_sql(
+        &db,
+        sid,
+        "WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 500)
+         INSERT INTO dbo.AppOuter (Id, Payload) SELECT n, N'row_payload_value' FROM N OPTION (MAXRECURSION 0);",
+    );
+    let sql = "SELECT a.Id, a.Payload, x.Doubled
+               FROM dbo.AppOuter a
+               CROSS APPLY (SELECT a.Id * 2 AS Doubled) x;";
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_37_outer_apply_sparse_500_rows(bencher: divan::Bencher) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.AppLeft (Id INT NOT NULL, Payload NVARCHAR(32) NOT NULL);
+         CREATE TABLE dbo.AppRight (Id INT NOT NULL, Tag NVARCHAR(16) NOT NULL);",
+    );
+    exec_sql(
+        &db,
+        sid,
+        "WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 500)
+         INSERT INTO dbo.AppLeft (Id, Payload) SELECT n, N'left_payload_val' FROM N OPTION (MAXRECURSION 0);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 500)
+         INSERT INTO dbo.AppRight (Id, Tag) SELECT n, N'hit' FROM N WHERE n % 5 = 0 OPTION (MAXRECURSION 0);",
+    );
+    let sql = "SELECT l.Id, r.Tag
+               FROM dbo.AppLeft l
+               OUTER APPLY (SELECT rr.Tag FROM dbo.AppRight rr WHERE rr.Id = l.Id) r;";
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}

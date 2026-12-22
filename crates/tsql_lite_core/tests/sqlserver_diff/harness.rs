@@ -415,10 +415,13 @@ pub fn run_tsql_lite_batch_detailed(
         code: Some(e.number()),
         message: e.to_string(),
     })?;
-    let res: Option<QueryResult> = engine.execute_batch(stmts).map_err(|e| BatchError {
-        code: Some(e.number()),
-        message: e.to_string(),
-    })?;
+    let results = engine
+        .execute_batch_all_results(stmts)
+        .map_err(|e| BatchError {
+            code: Some(e.number()),
+            message: e.to_string(),
+        })?;
+    let res: Option<QueryResult> = results.into_iter().last();
     Ok(res
         .map(|qr| {
             qr.rows

@@ -757,6 +757,76 @@ fn validate_grouped_expr(
     }
 }
 
+/// Validates SQL Server Error 4151: the first argument to `NULLIF` cannot be an untyped `NULL`
+/// literal, even when the query returns zero rows.
+pub(crate) fn validate_nullif_expr(expr: &Expr) -> Result<(), DbError> {
+    match expr {
+        Expr::FunctionCall { name, args, .. } => {
+            if name.eq_ignore_ascii_case("NULLIF")
+                && args.first().is_some_and(|a| matches!(a, Expr::Null))
+            {
+                return Err(custom_err(
+                    16,
+                    4151,
+                    "The type of the first argument to NULLIF cannot be the NULL constant because the type of the first argument has to be known.",
+                ));
+            }
+            for a in args {
+                validate_nullif_expr(a)?;
+            }
+            Ok(())
+        }
+        Expr::Binary { left, right, .. } => {
+            validate_nullif_expr(left)?;
+            validate_nullif_expr(right)
+        }
+        Expr::Unary { expr: inner, .. }
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::Cast { expr: inner, .. }
+        | Expr::TryCast { expr: inner, .. }
+        | Expr::Convert { expr: inner, .. }
+        | Expr::TryConvert { expr: inner, .. } => validate_nullif_expr(inner),
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            validate_nullif_expr(inner)?;
+            validate_nullif_expr(low)?;
+            validate_nullif_expr(high)
+        }
+        Expr::InList {
+            expr: inner, list, ..
+        } => {
+            validate_nullif_expr(inner)?;
+            for item in list {
+                validate_nullif_expr(item)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_result,
+        } => {
+            if let Some(op) = operand.as_deref() {
+                validate_nullif_expr(op)?;
+            }
+            for wc in when_clauses {
+                validate_nullif_expr(&wc.condition)?;
+                validate_nullif_expr(&wc.result)?;
+            }
+            if let Some(el) = else_result.as_deref() {
+                validate_nullif_expr(el)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Validates SQL Server GROUP BY / aggregate nesting rules (Msg 130 & Msg 8120).
 /// Correlated outer-scope references (present in `outer_stack` and absent from `inner_shape`)
 /// are treated as constant across the inner group, matching SQL Server.

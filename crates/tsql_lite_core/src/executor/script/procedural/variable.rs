@@ -55,7 +55,14 @@ impl<'a> ScriptExecutor<'a> {
             )?;
             if matches!(
                 ty,
-                crate::types::DataType::Vector { .. } | crate::types::DataType::Xml
+                crate::types::DataType::Vector { .. }
+                    | crate::types::DataType::Xml
+                    | crate::types::DataType::Date
+                    | crate::types::DataType::DateTime
+                    | crate::types::DataType::DateTime2
+                    | crate::types::DataType::SmallDateTime
+                    | crate::types::DataType::DateTimeOffset
+                    | crate::types::DataType::Time
             ) && !raw.is_null()
             {
                 crate::executor::value_ops::coerce_value_to_type_with_dateformat(

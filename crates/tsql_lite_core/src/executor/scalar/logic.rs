@@ -239,6 +239,13 @@ pub(crate) fn eval_nullif(
     if args.len() != 2 {
         return Err(DbError::Execution("NULLIF expects 2 arguments".into()));
     }
+    if matches!(args[0], Expr::Null) {
+        return Err(DbError::Custom {
+            class: 16,
+            number: 4151,
+            message: "The type of the first argument to NULLIF cannot be the NULL constant because the type of the first argument has to be known.".to_string(),
+        });
+    }
     let left = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
     let right = eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
     if left.is_null() {

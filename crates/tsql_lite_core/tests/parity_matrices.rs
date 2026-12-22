@@ -5253,3 +5253,76 @@ fn matrix_27_batch2_errors_cte_tx_ddl_orderby() {
         2601
     );
 }
+
+// ============================================================================
+// MATRIX 28: Batch 3 — SET DATEFORMAT on DECLARE, NULLIF(NULL, ...) Msg 4151,
+//            SET ANSI_NULLS OFF, SET ROWCOUNT (verified vs SQL Server 2019)
+// ============================================================================
+#[test]
+fn matrix_28_batch3_dateformat_nullif_setopts() {
+    let engine = Engine::new();
+
+    // 1. SET DATEFORMAT dmy must apply to DECLARE @d DATE = '05/08/2024' (Aug 5, not May 8).
+    let df = exec_batch(
+        &engine,
+        "SET DATEFORMAT dmy;
+         DECLARE @d DATE = '05/08/2024';
+         SET DATEFORMAT mdy;
+         SELECT MONTH(@d) AS m, DAY(@d) AS d;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(df.rows[0][0].to_integer_i64(), Some(8));
+    assert_eq!(df.rows[0][1].to_integer_i64(), Some(5));
+
+    // 2. NULLIF(NULL, 0) must fail with exact SQL Server Error 4151 (even on a 0-row SELECT).
+    let err = engine
+        .query("SELECT NULLIF(NULL, 0);")
+        .unwrap_err();
+    assert_eq!(err.number(), 4151);
+    let err_empty = engine
+        .query("SELECT NULLIF(NULL, 0) WHERE 1 = 0;")
+        .unwrap_err();
+    assert_eq!(err_empty.number(), 4151);
+
+    // Typed NULL as first arg must still return NULL.
+    let ok_null = engine
+        .query("SELECT NULLIF(CAST(NULL AS INT), 0);")
+        .unwrap();
+    assert!(ok_null.rows[0][0].is_null());
+
+    // 3. SET ANSI_NULLS OFF makes V = NULL match NULL rows.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M28_An (Id INT PRIMARY KEY, V INT NULL);
+         INSERT INTO dbo.M28_An VALUES (1, NULL), (2, 1);",
+    )
+    .unwrap();
+    let an_res = engine
+        .execute_batch_all_results(
+            parse_batch("SET ANSI_NULLS OFF; SELECT Id FROM dbo.M28_An WHERE V = NULL; SET ANSI_NULLS ON;")
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(an_res.len(), 1);
+    assert_eq!(an_res[0].rows.len(), 1);
+    assert_eq!(an_res[0].rows[0][0].to_integer_i64(), Some(1));
+
+    // 4. SET ROWCOUNT 2 limits SELECT rows; subsequent SET ROWCOUNT 0 must preserve prior result set.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M28_Rc (Id INT PRIMARY KEY);
+         INSERT INTO dbo.M28_Rc VALUES (1), (2), (3), (4), (5);",
+    )
+    .unwrap();
+    let rc_res = engine
+        .execute_batch_all_results(
+            parse_batch("SET ROWCOUNT 2; SELECT Id FROM dbo.M28_Rc ORDER BY Id; SET ROWCOUNT 0;")
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(rc_res.len(), 1);
+    assert_eq!(rc_res[0].rows.len(), 2);
+    assert_eq!(rc_res[0].rows[0][0].to_integer_i64(), Some(1));
+    assert_eq!(rc_res[0].rows[1][0].to_integer_i64(), Some(2));
+}

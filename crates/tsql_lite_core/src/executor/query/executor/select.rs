@@ -67,6 +67,12 @@ pub(crate) fn execute_select_internal(
     query: &RelationalQuery,
     ctx: &mut ExecutionContext,
 ) -> Result<QueryResult, DbError> {
+    for item in query.projection.items.iter() {
+        crate::executor::schema_validation::validate_nullif_expr(&item.expr)?;
+    }
+    if let Some(ref sel) = query.filter.selection {
+        crate::executor::schema_validation::validate_nullif_expr(sel)?;
+    }
     super::with_virtual_table_cache(ctx, |ctx| {
         from_tree::enforce_query_governor_cost_limit(query, ctx)?;
         let early_limit = compute_early_materialize_limit(executor, query, ctx);

@@ -217,7 +217,13 @@ where
                 stmt,
                 ctx,
             ) {
-                Ok(r) => match r {
+                Ok(r) => {
+                    // Propagate doomed transaction state set inside TRY/CATCH under XACT_ABORT ON
+                    // back to the outer TransactionManager so subsequent statements see XACT_STATE() = -1.
+                    if ctx.frame.xact_state == -1 && tx_manager.depth > 0 {
+                        tx_manager.xact_state = -1;
+                    }
+                    match r {
                     StmtOutcome::Return(_) => {
                         on_result(BatchResultItem {
                             result: None,
@@ -268,7 +274,8 @@ where
                         });
                         idx += 1;
                     }
-                },
+                    }
+                }
                 Err(e) => {
                     if matches!(e, DbError::Deadlock(_)) {
                         transaction_exec::force_xact_abort(

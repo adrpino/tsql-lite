@@ -105,8 +105,8 @@ fn find_column_in_scope(
         };
         if let Some(idx) = col_idx {
             if found.is_some() {
-                return Err(DbError::invalid_identifier(format!(
-                    "ambiguous column '{}'",
+                return Err(DbError::Execution(format!(
+                    "Ambiguous column name '{}'.",
                     name
                 )));
             }

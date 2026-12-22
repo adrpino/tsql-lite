@@ -1075,6 +1075,116 @@ pub(crate) fn validate_existing_rows_for_unique_index(
     Ok(())
 }
 
+/// Distinguishes auto-created PK/UQ constraint-backing indexes (`PK__...`, `UQ__...`) from
+/// explicit unique indexes (`CREATE UNIQUE INDEX` / inline `INDEX ... UNIQUE`).
+#[inline]
+fn is_constraint_backing_index(idx: &IndexDef) -> bool {
+    idx.name.starts_with("PK__") || idx.name.starts_with("UQ__")
+}
+
+/// Validates unique indexes (including filtered unique indexes) over a candidate rowset,
+/// raising exact SQL Server Error 2601 for explicit unique indexes and 2627 for
+/// constraint-backing indexes.
+fn validate_unique_indexes_on_rows(
+    table: &TableDef,
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    rows: &[&StoredRow],
+    ctx: &mut ExecutionContext<'_>,
+    clock: &dyn Clock,
+    explicit_only: bool,
+) -> Result<(), DbError> {
+    for idx in catalog.get_indexes().iter().filter(|i| {
+        i.table_id == table.id && i.is_unique && (!explicit_only || !is_constraint_backing_index(i))
+    }) {
+        let key_cols: Vec<usize> = idx
+            .column_ids
+            .iter()
+            .filter_map(|&cid| table.columns.iter().position(|c| c.id == cid))
+            .collect();
+        if key_cols.len() != idx.column_ids.len() || key_cols.is_empty() {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        let mut fallback: Vec<&StoredRow> = Vec::new();
+        let can_hash = can_hash_unique_columns(table, &key_cols);
+        for row in rows {
+            if row.deleted {
+                continue;
+            }
+            if idx.filter_predicate.is_some()
+                && !row_matches_filter(table, row, &idx.filter_predicate, ctx, catalog, storage, clock)?
+            {
+                continue;
+            }
+            if can_hash {
+                let key: Vec<SqlHashKey> = key_cols
+                    .iter()
+                    .map(|&ci| SqlHashKey::from_value(&row.values[ci]))
+                    .collect();
+                if !seen.insert(key) {
+                    return Err(if is_constraint_backing_index(idx) {
+                        DbError::Custom {
+                            class: 14,
+                            number: 2627,
+                            message: format!(
+                                "Violation of PRIMARY KEY constraint '{}'. Cannot insert duplicate key in object '{}.{}'.",
+                                idx.name,
+                                table.schema_or_dbo(),
+                                table.name
+                            ),
+                        }
+                    } else {
+                        DbError::Custom {
+                            class: 14,
+                            number: 2601,
+                            message: format!(
+                                "Cannot insert duplicate key row in object '{}.{}' with unique index '{}'.",
+                                table.schema_or_dbo(),
+                                table.name,
+                                idx.name
+                            ),
+                        }
+                    });
+                }
+            } else {
+                for prev in &fallback {
+                    if key_cols
+                        .iter()
+                        .all(|&ci| compare_values(&row.values[ci], &prev.values[ci]) == Ordering::Equal)
+                    {
+                        return Err(if is_constraint_backing_index(idx) {
+                            DbError::Custom {
+                                class: 14,
+                                number: 2627,
+                                message: format!(
+                                    "Violation of PRIMARY KEY constraint '{}'. Cannot insert duplicate key in object '{}.{}'.",
+                                    idx.name,
+                                    table.schema_or_dbo(),
+                                    table.name
+                                ),
+                            }
+                        } else {
+                            DbError::Custom {
+                                class: 14,
+                                number: 2601,
+                                message: format!(
+                                    "Cannot insert duplicate key row in object '{}.{}' with unique index '{}'.",
+                                    table.schema_or_dbo(),
+                                    table.name,
+                                    idx.name
+                                ),
+                            }
+                        });
+                    }
+                }
+                fallback.push(row);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates a complete post-statement rowset (for example `MERGE`) against all
 /// `PRIMARY KEY`, `UNIQUE` constraints, and unique indexes without mutating storage.
 pub(crate) fn validate_rows_unique_constraints_and_indexes(
@@ -1088,6 +1198,11 @@ pub(crate) fn validate_rows_unique_constraints_and_indexes(
     if rows.is_empty() {
         return Ok(());
     }
+
+    // Check explicit unique indexes (Msg 2601) before PK / UNIQUE constraints (Msg 2627) to
+    // match SQL Server 2019 error precedence when both exist on the same column(s), while
+    // constraint-backing PK__/UQ__ indexes still raise Msg 2627 via the constraint checks below.
+    validate_unique_indexes_on_rows(table, catalog, storage, rows, ctx, clock, true)?;
 
     // 1. Single-column UNIQUE constraints (NULL == NULL per SQL Server semantics).
     for (col_idx, col) in table.columns.iter().enumerate().filter(|(_, c)| c.unique) {
@@ -1200,71 +1315,9 @@ pub(crate) fn validate_rows_unique_constraints_and_indexes(
         }
     }
 
-    // 4. Unique indexes (including filtered unique indexes).
-    for idx in catalog
-        .get_indexes()
-        .iter()
-        .filter(|i| i.table_id == table.id && i.is_unique)
-    {
-        let key_cols: Vec<usize> = idx
-            .column_ids
-            .iter()
-            .filter_map(|&cid| table.columns.iter().position(|c| c.id == cid))
-            .collect();
-        if key_cols.len() != idx.column_ids.len() || key_cols.is_empty() {
-            continue;
-        }
-        let mut seen = HashSet::new();
-        let mut fallback: Vec<&StoredRow> = Vec::new();
-        let can_hash = can_hash_unique_columns(table, &key_cols);
-        for row in rows {
-            if row.deleted {
-                continue;
-            }
-            if idx.filter_predicate.is_some()
-                && !row_matches_filter(table, row, &idx.filter_predicate, ctx, catalog, storage, clock)?
-            {
-                continue;
-            }
-            if can_hash {
-                let key: Vec<SqlHashKey> = key_cols
-                    .iter()
-                    .map(|&ci| SqlHashKey::from_value(&row.values[ci]))
-                    .collect();
-                if !seen.insert(key) {
-                    return Err(DbError::Custom {
-                        class: 14,
-                        number: 2601,
-                        message: format!(
-                            "Cannot insert duplicate key row in object '{}.{}' with unique index '{}'.",
-                            table.schema_or_dbo(),
-                            table.name,
-                            idx.name
-                        ),
-                    });
-                }
-            } else {
-                for prev in &fallback {
-                    if key_cols
-                        .iter()
-                        .all(|&ci| compare_values(&row.values[ci], &prev.values[ci]) == Ordering::Equal)
-                    {
-                        return Err(DbError::Custom {
-                            class: 14,
-                            number: 2601,
-                            message: format!(
-                                "Cannot insert duplicate key row in object '{}.{}' with unique index '{}'.",
-                                table.schema_or_dbo(),
-                                table.name,
-                                idx.name
-                            ),
-                        });
-                    }
-                }
-                fallback.push(row);
-            }
-        }
-    }
+    // Finally validate any constraint-backing PK__/UQ__ indexes (e.g. single-column PK),
+    // raising Msg 2627.
+    validate_unique_indexes_on_rows(table, catalog, storage, rows, ctx, clock, false)?;
 
     Ok(())
 }
@@ -1626,5 +1679,43 @@ mod tests {
             &clock,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn test_validate_rows_unique_index_takes_precedence_over_unique_constraint() {
+        let mut catalog = CatalogImpl::new();
+        let storage = InMemoryStorage::default();
+        let clock = SystemClock;
+        let table = make_table(
+            1,
+            "Mix",
+            vec![make_col(1, "K", DataType::Int, false, true)],
+        );
+        catalog.register_table(table.clone());
+        catalog.register_index(IndexDef {
+            id: 10,
+            schema_id: 1,
+            table_id: 1,
+            name: "IX_K".to_string(),
+            column_ids: vec![1],
+            is_clustered: false,
+            is_unique: true,
+            filter_predicate: None,
+        });
+        let mut rt = test_session();
+        let mut ctx = ExecutionContext::from_session(&mut rt, 1, None);
+
+        let r1 = row(vec![Value::Int(7)]);
+        let r2 = row(vec![Value::Int(7)]);
+        let err = validate_rows_unique_constraints_and_indexes(
+            &table,
+            &catalog,
+            &storage,
+            &[&r1, &r2],
+            &mut ctx,
+            &clock,
+        )
+        .unwrap_err();
+        assert_eq!(err.number(), 2601);
     }
 }

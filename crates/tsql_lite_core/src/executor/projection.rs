@@ -195,7 +195,7 @@ pub fn compare_projected_rows_with_projection(
     for item in order_by {
         let idx = resolve_projected_order_index_with_projection(columns, projection, item)
             .ok_or_else(|| {
-                DbError::invalid_identifier(format!(
+                DbError::Execution(format!(
                     "invalid column in ORDER BY: {}",
                     expr_label(&item.expr)
                 ))

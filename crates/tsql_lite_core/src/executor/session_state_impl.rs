@@ -148,7 +148,13 @@ impl<'a> SessionStateRefs<'a> {
         snapshot: session::SessionSnapshot,
         options: &mut tooling::SessionOptions,
     ) {
-        *self.variables = snapshot.variables;
+        // Restore values of variables that existed at the snapshot, while preserving
+        // local variables declared inside the rolled-back transaction (SQL Server).
+        let mut restored = snapshot.variables;
+        for (k, v) in self.variables.drain() {
+            restored.entry(k).or_insert(v);
+        }
+        *self.variables = restored;
         *self.last_identity = snapshot.identities.last_identity;
         *self.identity_stack = snapshot.identities.scope_stack;
         *self.temp_map = snapshot.tables.temp_map;

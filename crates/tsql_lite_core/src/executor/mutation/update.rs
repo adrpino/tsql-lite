@@ -402,6 +402,18 @@ impl<'a> MutationExecutor<'a> {
                         )?;
                     }
                     if !view_check_predicates.is_empty() {
+                        // Table CHECK constraints (Msg 547) take precedence over view WITH CHECK OPTION (Msg 550)
+                        // on live SQL Server 2019 when the same row violates both.
+                        if has_checks {
+                            enforce_checks_on_row(
+                                &table,
+                                &new_row,
+                                ctx,
+                                self.catalog,
+                                self.storage,
+                                self.clock,
+                            )?;
+                        }
                         super::view_dml::validate_view_check_option(
                             &table,
                             std::slice::from_ref(&new_row),

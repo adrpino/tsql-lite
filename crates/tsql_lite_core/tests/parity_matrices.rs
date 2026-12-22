@@ -4324,3 +4324,203 @@ fn matrix_21_sqlserver_correctness_quick_wins() {
         .unwrap();
     assert_eq!(trim_col.rows[0][0].to_string_value(), "ok");
 }
+
+// ============================================================================
+// Matrix 22: UPDATE single-eval, MERGE constraints & triggers, inline UNIQUE index
+// ============================================================================
+#[test]
+fn matrix_22_update_merge_inline_index_correctness() {
+    let engine = Engine::new();
+
+    // 1. UPDATE with WITH CHECK OPTION evaluates SET expressions exactly once per row
+    //    and does not leak @var mutations if validation fails.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M22_Items (Id INT PRIMARY KEY, Val INT NOT NULL);
+         INSERT INTO dbo.M22_Items VALUES (1, 10), (2, 20);
+         GO
+         CREATE VIEW dbo.v_M22_Items AS
+             SELECT Id, Val FROM dbo.M22_Items WHERE Val > 0 WITH CHECK OPTION;",
+    )
+    .unwrap();
+    let upd_cnt = exec_batch(
+        &engine,
+        "DECLARE @n INT = 0;
+         UPDATE dbo.v_M22_Items SET @n = @n + 1, Val = Val + 1;
+         SELECT @n, SUM(Val) FROM dbo.M22_Items;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(upd_cnt.rows[0][0].to_integer_i64(), Some(2));
+    assert_eq!(upd_cnt.rows[0][1].to_integer_i64(), Some(32));
+
+    // Matches live SQL Server 2019: fails with Msg 550 on row 1, stops before row 2,
+    // and does NOT roll back local @var mutations (@m = 101, not 100 or 102).
+    let failed_upd = exec_batch(
+        &engine,
+        "DECLARE @m INT = 100;
+         BEGIN TRY
+             UPDATE dbo.v_M22_Items SET @m = @m + 1, Val = -5;
+         END TRY
+         BEGIN CATCH
+             SELECT ERROR_NUMBER(), @m;
+         END CATCH",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(failed_upd.rows[0][0].to_integer_i64(), Some(550));
+    assert_eq!(failed_upd.rows[0][1].to_integer_i64(), Some(101));
+
+    // 2. MERGE enforces NOT NULL, CHECK, PK, UNIQUE, and unique indexes atomically before rewriting storage.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M22_MT (
+             Id INT PRIMARY KEY,
+             Code VARCHAR(10) NOT NULL UNIQUE,
+             Val INT NOT NULL CHECK (Val > 0)
+         );
+         INSERT INTO dbo.M22_MT VALUES (1, 'A', 10), (2, 'B', 20);",
+    )
+    .unwrap();
+    let exec_err_number = |sql: &str| {
+        engine
+            .execute_batch(parse_batch(sql).unwrap())
+            .unwrap_err()
+            .number()
+    };
+    // CHECK violation on UPDATE (SQL Server 2019: Msg 547)
+    assert_eq!(
+        exec_err_number(
+            "MERGE INTO dbo.M22_MT AS t
+             USING (VALUES (1, 'A', -5)) AS s(Id, Code, Val)
+             ON t.Id = s.Id
+             WHEN MATCHED THEN UPDATE SET t.Val = s.Val;"
+        ),
+        547
+    );
+    // NOT NULL violation on INSERT (SQL Server 2019: Msg 515)
+    assert_eq!(
+        exec_err_number(
+            "MERGE INTO dbo.M22_MT AS t
+             USING (VALUES (3, 'C', NULL)) AS s(Id, Code, Val)
+             ON t.Id = s.Id
+             WHEN NOT MATCHED THEN INSERT (Id, Code, Val) VALUES (s.Id, s.Code, s.Val);"
+        ),
+        515
+    );
+    // Duplicate UNIQUE constraint on INSERT (collides with existing row 'A'; SQL Server 2019: Msg 2627)
+    assert_eq!(
+        exec_err_number(
+            "MERGE INTO dbo.M22_MT AS t
+             USING (VALUES (3, 'A', 30)) AS s(Id, Code, Val)
+             ON t.Id = s.Id
+             WHEN NOT MATCHED THEN INSERT (Id, Code, Val) VALUES (s.Id, s.Code, s.Val);"
+        ),
+        2627
+    );
+    // Duplicate PK within two newly inserted source rows (must fail atomically; SQL Server 2019: Msg 2627)
+    assert_eq!(
+        exec_err_number(
+            "MERGE INTO dbo.M22_MT AS t
+             USING (VALUES (10, 'X', 100), (10, 'Y', 200)) AS s(Id, Code, Val)
+             ON t.Id = s.Id
+             WHEN NOT MATCHED THEN INSERT (Id, Code, Val) VALUES (s.Id, s.Code, s.Val);"
+        ),
+        2627
+    );
+    // Original rows remain completely intact after all failed MERGEs.
+    let intact = engine
+        .query("SELECT COUNT(*), SUM(Val) FROM dbo.M22_MT;")
+        .unwrap();
+    assert_eq!(intact.rows[0][0].to_integer_i64(), Some(2));
+    assert_eq!(intact.rows[0][1].to_integer_i64(), Some(30));
+
+    // 3. MERGE fires AFTER UPDATE (not AFTER INSERT + AFTER DELETE) for WHEN MATCHED THEN UPDATE,
+    //    and fires AFTER INSERT / AFTER DELETE for INSERT / DELETE actions.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M22_Log (Evt VARCHAR(20) NOT NULL, RowId INT NOT NULL);
+         CREATE TABLE dbo.M22_Trg (Id INT PRIMARY KEY, Val INT NOT NULL);
+         INSERT INTO dbo.M22_Trg VALUES (1, 10), (2, 20);
+         GO
+         CREATE TRIGGER dbo.trg_M22_Ins ON dbo.M22_Trg AFTER INSERT AS
+             INSERT INTO dbo.M22_Log SELECT 'INSERT', Id FROM INSERTED;
+         GO
+         CREATE TRIGGER dbo.trg_M22_Upd ON dbo.M22_Trg AFTER UPDATE AS
+             INSERT INTO dbo.M22_Log SELECT 'UPDATE', Id FROM INSERTED;
+         GO
+         CREATE TRIGGER dbo.trg_M22_Del ON dbo.M22_Trg AFTER DELETE AS
+             INSERT INTO dbo.M22_Log SELECT 'DELETE', Id FROM DELETED;
+         GO
+         MERGE INTO dbo.M22_Trg AS t
+         USING (VALUES (1, 100), (3, 300)) AS s(Id, Val)
+         ON t.Id = s.Id
+         WHEN MATCHED THEN UPDATE SET t.Val = s.Val
+         WHEN NOT MATCHED THEN INSERT (Id, Val) VALUES (s.Id, s.Val)
+         WHEN NOT MATCHED BY SOURCE THEN DELETE;",
+    )
+    .unwrap();
+    let log = engine
+        .query("SELECT Evt, RowId FROM dbo.M22_Log ORDER BY Evt, RowId;")
+        .unwrap();
+    let events: Vec<(String, i64)> = log
+        .rows
+        .iter()
+        .map(|r| (r[0].to_string_value(), r[1].to_integer_i64().unwrap()))
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            ("DELETE".to_string(), 2),
+            ("INSERT".to_string(), 3),
+            ("UPDATE".to_string(), 1),
+        ]
+    );
+
+    // 4. CREATE TABLE inline INDEX ... UNIQUE registers a real unique index (SQL Server 2019: Msg 2601),
+    //    including composite and filtered inline UNIQUE indexes.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M22_InlineU (
+             Id INT PRIMARY KEY,
+             Email VARCHAR(50) NULL,
+             INDEX IX_M22_Email UNIQUE (Email)
+         );
+         INSERT INTO dbo.M22_InlineU VALUES (1, 'a@example.com');",
+    )
+    .unwrap();
+    assert_eq!(
+        exec_err_number("INSERT INTO dbo.M22_InlineU VALUES (2, 'a@example.com');"),
+        2601
+    );
+
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M22_InlineComp (
+             A INT NOT NULL,
+             B INT NOT NULL,
+             INDEX IX_M22_AB UNIQUE (A, B)
+         );
+         INSERT INTO dbo.M22_InlineComp VALUES (1, 10), (1, 20);",
+    )
+    .unwrap();
+    assert_eq!(
+        exec_err_number("INSERT INTO dbo.M22_InlineComp VALUES (1, 10);"),
+        2601
+    );
+
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M22_InlineFiltered (
+             Id INT PRIMARY KEY,
+             Tag VARCHAR(20) NULL,
+             INDEX IX_M22_Tag UNIQUE (Tag) WHERE Tag IS NOT NULL
+         );
+         INSERT INTO dbo.M22_InlineFiltered VALUES (1, NULL), (2, NULL), (3, 'dup');",
+    )
+    .unwrap();
+    assert_eq!(
+        exec_err_number("INSERT INTO dbo.M22_InlineFiltered VALUES (4, 'dup');"),
+        2601
+    );
+}

@@ -101,6 +101,8 @@ impl<'a> ScriptExecutor<'a> {
         let mut merge_output_rows: Vec<crate::executor::mutation::MergeOutputRow> = Vec::new();
         let mut inserted_rows_for_trigger = Vec::new();
         let mut deleted_rows_for_trigger = Vec::new();
+        let mut updated_new_rows_for_trigger = Vec::new();
+        let mut updated_old_rows_for_trigger = Vec::new();
 
         merge_process_matched_phase(
             stmt,
@@ -117,7 +119,8 @@ impl<'a> ScriptExecutor<'a> {
             &mut target_matched_to_source,
             &mut updated_target_rows,
             &mut merge_output_rows,
-            &mut inserted_rows_for_trigger,
+            &mut updated_new_rows_for_trigger,
+            &mut updated_old_rows_for_trigger,
             &mut deleted_rows_for_trigger,
         )?;
 
@@ -151,8 +154,25 @@ impl<'a> ScriptExecutor<'a> {
             self.clock,
             &mut updated_target_rows,
             &mut merge_output_rows,
-            &mut inserted_rows_for_trigger,
+            &mut updated_new_rows_for_trigger,
+            &mut updated_old_rows_for_trigger,
             &mut deleted_rows_for_trigger,
+        )?;
+
+        // Atomically validate PK / UNIQUE constraints and unique indexes across the
+        // complete post-MERGE rowset before clearing or rewriting storage.
+        let final_row_refs: Vec<&crate::storage::StoredRow> = untouched_rows
+            .iter()
+            .chain(updated_target_rows.iter().filter(|r| !r.deleted))
+            .chain(inserted_new_rows.iter())
+            .collect();
+        crate::executor::mutation::validation::validate_rows_unique_constraints_and_indexes(
+            &target_table,
+            self.catalog,
+            self.storage,
+            &final_row_refs,
+            ctx,
+            self.clock,
         )?;
 
         // Write all changes to storage
@@ -193,6 +213,16 @@ impl<'a> ScriptExecutor<'a> {
                 ctx,
             )?;
         }
+        if !updated_new_rows_for_trigger.is_empty() {
+            mut_exec.execute_triggers(
+                &target_table,
+                crate::ast::TriggerEvent::Update,
+                false,
+                &updated_new_rows_for_trigger,
+                &updated_old_rows_for_trigger,
+                ctx,
+            )?;
+        }
         if !deleted_rows_for_trigger.is_empty() {
             mut_exec.execute_triggers(
                 &target_table,
@@ -203,11 +233,6 @@ impl<'a> ScriptExecutor<'a> {
                 ctx,
             )?;
         }
-        // UPDATE trigger is fired if both inserted and deleted rows for triggers are present and match by index?
-        // Actually SQL Server fires UPDATE trigger for MERGE when MATCHED ... UPDATE occurs.
-        // We can just fire INSERT and DELETE triggers as a simplification if we don't track which rows were updated.
-        // But we do track them. Let's fire UPDATE triggers too if appropriate.
-        // For now, firing INSERT/DELETE triggers based on what happened is a good start.
 
         if let Some(ref output) = stmt.output {
             let result = crate::executor::mutation::build_output_result_merge(

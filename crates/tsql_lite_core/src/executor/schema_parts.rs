@@ -106,7 +106,8 @@ pub(crate) fn apply_table_constraint(
             }
         }
         TableConstraintSpec::SystemTimePeriod { .. }
-        | TableConstraintSpec::SystemVersioning { .. } => {}
+        | TableConstraintSpec::SystemVersioning { .. }
+        | TableConstraintSpec::InlineIndex { .. } => {}
     }
     Ok(())
 }
@@ -269,8 +270,16 @@ pub(crate) fn create_table(
         });
     }
 
+    struct PendingInlineIndex {
+        name: String,
+        columns: Vec<crate::ast::IndexColumnSpec>,
+        is_clustered: bool,
+        is_unique: bool,
+        filter_predicate: Option<Box<crate::ast::Expr>>,
+    }
     let mut period_cols: Option<(String, String)> = None;
     let mut sys_versioning: Option<(bool, Option<crate::ast::ObjectName>)> = None;
+    let mut inline_indexes: Vec<PendingInlineIndex> = Vec::new();
     for tc in stmt.table_constraints {
         match tc {
             TableConstraintSpec::SystemTimePeriod { start_col, end_col } => {
@@ -281,6 +290,21 @@ pub(crate) fn create_table(
                 history_table,
             } => {
                 sys_versioning = Some((enabled, history_table));
+            }
+            TableConstraintSpec::InlineIndex {
+                name,
+                columns,
+                is_clustered,
+                is_unique,
+                filter_predicate,
+            } => {
+                inline_indexes.push(PendingInlineIndex {
+                    name,
+                    columns,
+                    is_clustered,
+                    is_unique,
+                    filter_predicate,
+                });
             }
             other => apply_table_constraint(&mut table, other)?,
         }
@@ -369,6 +393,19 @@ pub(crate) fn create_table(
                     DbError::Execution(format!("Failed to create constraint index: {}", e))
                 })?;
         }
+    }
+    for idx in inline_indexes {
+        let col_names: Vec<String> = idx.columns.into_iter().map(|c| c.name).collect();
+        executor.catalog.create_index_with_filter(
+            &table.schema_name,
+            &idx.name,
+            &table.schema_name,
+            &table.name,
+            &col_names,
+            idx.is_clustered,
+            idx.is_unique,
+            idx.filter_predicate,
+        )?;
     }
 
     let created_index_ids: Vec<u32> = executor

@@ -679,6 +679,24 @@ pub fn lower_table_constraint(
                 end_col,
             },
         ),
+        ast::TableConstraint::InlineIndex {
+            name,
+            columns,
+            is_clustered,
+            is_unique,
+            filter_predicate,
+        } => Ok(
+            executor_ast::statements::ddl::TableConstraintSpec::InlineIndex {
+                name,
+                columns: columns.into_iter().map(lower_index_column).collect(),
+                is_clustered,
+                is_unique,
+                filter_predicate: match filter_predicate {
+                    Some(expr) => Some(Box::new(lower_expr(expr)?)),
+                    None => None,
+                },
+            },
+        ),
         ast::TableConstraint::SystemVersioning {
             enabled,
             history_table,

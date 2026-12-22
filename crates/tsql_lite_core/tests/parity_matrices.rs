@@ -4524,3 +4524,181 @@ fn matrix_22_update_merge_inline_index_correctness() {
         2601
     );
 }
+
+// ============================================================================
+// MATRIX 23: MERGE @@ROWCOUNT / B-tree indexes / self-FK / atomic UPDATE
+//            (verified 1:1 against live SQL Server 2019)
+// ============================================================================
+#[test]
+fn matrix_23_merge_rowcount_indexes_atomic_update_fk() {
+    let engine = Engine::new();
+    let exec_err_number = |sql: &str| {
+        engine
+            .execute_batch(parse_batch(sql).unwrap())
+            .unwrap_err()
+            .number()
+    };
+
+    // 1. MERGE without OUTPUT sets @@ROWCOUNT = total affected rows (2 upd + 1 ins + 1 del = 4),
+    //    and B-tree nonclustered indexes stay consistent with table rows after MERGE.
+    let rc_qr = exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M23_RC (Id INT PRIMARY KEY, Code VARCHAR(20) NOT NULL, Val INT NOT NULL);
+         CREATE NONCLUSTERED INDEX IX_M23_RC_Code ON dbo.M23_RC (Code);
+         INSERT INTO dbo.M23_RC VALUES (1, 'OLD1', 10), (2, 'OLD2', 20), (3, 'DEL3', 30);
+
+         MERGE INTO dbo.M23_RC AS t
+         USING (VALUES (1, 'NEW1', 11), (2, 'NEW2', 22), (4, 'INS4', 44)) AS s(Id, Code, Val)
+         ON t.Id = s.Id
+         WHEN MATCHED THEN UPDATE SET t.Code = s.Code, t.Val = s.Val
+         WHEN NOT MATCHED THEN INSERT (Id, Code, Val) VALUES (s.Id, s.Code, s.Val)
+         WHEN NOT MATCHED BY SOURCE THEN DELETE;
+         SELECT @@ROWCOUNT AS rc;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(rc_qr.rows[0][0].to_integer_i64(), Some(4));
+
+    // Verify indexed lookups return exact post-MERGE state (no stale deleted keys, no missing inserts).
+    let idx_chk = engine
+        .query(
+            "SELECT
+                 (SELECT COUNT(*) FROM dbo.M23_RC WITH (INDEX(IX_M23_RC_Code)) WHERE Code = 'DEL3') AS del3,
+                 (SELECT COUNT(*) FROM dbo.M23_RC WITH (INDEX(IX_M23_RC_Code)) WHERE Code = 'OLD1') AS old1,
+                 (SELECT COUNT(*) FROM dbo.M23_RC WITH (INDEX(IX_M23_RC_Code)) WHERE Code = 'NEW1') AS new1,
+                 (SELECT COUNT(*) FROM dbo.M23_RC WITH (INDEX(IX_M23_RC_Code)) WHERE Code = 'INS4') AS ins4,
+                 (SELECT COUNT(*) FROM dbo.M23_RC) AS total;",
+        )
+        .unwrap();
+    assert_eq!(idx_chk.rows[0][0].to_integer_i64(), Some(0));
+    assert_eq!(idx_chk.rows[0][1].to_integer_i64(), Some(0));
+    assert_eq!(idx_chk.rows[0][2].to_integer_i64(), Some(1));
+    assert_eq!(idx_chk.rows[0][3].to_integer_i64(), Some(1));
+    assert_eq!(idx_chk.rows[0][4].to_integer_i64(), Some(3));
+
+    // 2. Multi-row UPDATE failing on row 2 with CHECK (Msg 547) must roll back row 1 atomically
+    //    while preserving local @var mutations (SQL Server 2019: @cnt = 2, table stays (1,10),(2,20)).
+    let upd_chk = exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M23_UChk (Id INT PRIMARY KEY, Val INT NOT NULL CHECK (Val > 0));
+         INSERT INTO dbo.M23_UChk VALUES (1, 10), (2, 20);
+         DECLARE @cnt INT = 0, @err INT = 0;
+         BEGIN TRY
+             UPDATE dbo.M23_UChk
+             SET @cnt = @cnt + 1,
+                 Val = CASE WHEN Id = 1 THEN 999 ELSE -5 END;
+         END TRY
+         BEGIN CATCH
+             SET @err = ERROR_NUMBER();
+         END CATCH;
+         SELECT @err AS err, @cnt AS cnt;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(upd_chk.rows[0][0].to_integer_i64(), Some(547));
+    assert_eq!(upd_chk.rows[0][1].to_integer_i64(), Some(2));
+    let after_chk = engine
+        .query("SELECT Id, Val FROM dbo.M23_UChk ORDER BY Id;")
+        .unwrap();
+    assert_eq!(after_chk.rows[0][1].to_integer_i64(), Some(10));
+    assert_eq!(after_chk.rows[1][1].to_integer_i64(), Some(20));
+
+    // 3. Multi-row UPDATE failing on row 2 with UNIQUE (Msg 2627) must roll back row 1 atomically.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M23_UUq (Id INT PRIMARY KEY, Code VARCHAR(20) NOT NULL UNIQUE);
+         INSERT INTO dbo.M23_UUq VALUES (1, 'A'), (2, 'B'), (3, 'C');",
+    )
+    .unwrap();
+    assert_eq!(
+        exec_err_number(
+            "UPDATE dbo.M23_UUq
+             SET Code = CASE WHEN Id = 1 THEN 'Z' ELSE 'C' END
+             WHERE Id IN (1, 2);"
+        ),
+        2627
+    );
+    let after_uq = engine
+        .query("SELECT Code FROM dbo.M23_UUq ORDER BY Id;")
+        .unwrap();
+    assert_eq!(after_uq.rows[0][0].to_string_value(), "A");
+    assert_eq!(after_uq.rows[1][0].to_string_value(), "B");
+    assert_eq!(after_uq.rows[2][0].to_string_value(), "C");
+
+    // 4. Multi-row UPDATE failing on row 2 with NOT NULL (Msg 515) must roll back row 1 atomically.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M23_UNn (Id INT PRIMARY KEY, Name VARCHAR(20) NOT NULL);
+         INSERT INTO dbo.M23_UNn VALUES (1, 'One'), (2, 'Two');",
+    )
+    .unwrap();
+    assert_eq!(
+        exec_err_number(
+            "UPDATE dbo.M23_UNn
+             SET Name = CASE WHEN Id = 1 THEN 'Changed' ELSE NULL END;"
+        ),
+        515
+    );
+    let after_nn = engine
+        .query("SELECT Name FROM dbo.M23_UNn ORDER BY Id;")
+        .unwrap();
+    assert_eq!(after_nn.rows[0][0].to_string_value(), "One");
+    assert_eq!(after_nn.rows[1][0].to_string_value(), "Two");
+
+    // 5. Intra-MERGE self-referencing FK: parent-before-child AND child-before-parent succeed,
+    //    while a dangling FK fails with Msg 547 leaving the table intact.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M23_SelfFk (
+             Id INT PRIMARY KEY,
+             ParentId INT NULL REFERENCES dbo.M23_SelfFk(Id)
+         );
+         MERGE INTO dbo.M23_SelfFk AS t
+         USING (VALUES (1, NULL), (2, 1)) AS s(Id, ParentId)
+         ON t.Id = s.Id
+         WHEN NOT MATCHED THEN INSERT (Id, ParentId) VALUES (s.Id, s.ParentId);",
+    )
+    .unwrap();
+    let sf1 = engine
+        .query("SELECT Id, ParentId FROM dbo.M23_SelfFk ORDER BY Id;")
+        .unwrap();
+    assert_eq!(sf1.rows.len(), 2);
+    assert!(sf1.rows[0][1].is_null());
+    assert_eq!(sf1.rows[1][1].to_integer_i64(), Some(1));
+
+    exec_batch(
+        &engine,
+        "DELETE FROM dbo.M23_SelfFk;
+         MERGE INTO dbo.M23_SelfFk AS t
+         USING (VALUES (2, 1), (1, NULL)) AS s(Id, ParentId)
+         ON t.Id = s.Id
+         WHEN NOT MATCHED THEN INSERT (Id, ParentId) VALUES (s.Id, s.ParentId);",
+    )
+    .unwrap();
+    let sf2 = engine
+        .query("SELECT Id, ParentId FROM dbo.M23_SelfFk ORDER BY Id;")
+        .unwrap();
+    assert_eq!(sf2.rows.len(), 2);
+    assert!(sf2.rows[0][1].is_null());
+    assert_eq!(sf2.rows[1][1].to_integer_i64(), Some(1));
+
+    assert_eq!(
+        exec_err_number(
+            "MERGE INTO dbo.M23_SelfFk AS t
+             USING (VALUES (3, 999)) AS s(Id, ParentId)
+             ON t.Id = s.Id
+             WHEN NOT MATCHED THEN INSERT (Id, ParentId) VALUES (s.Id, s.ParentId);"
+        ),
+        547
+    );
+    let sf3 = engine.query("SELECT COUNT(*) FROM dbo.M23_SelfFk;").unwrap();
+    assert_eq!(sf3.rows[0][0].to_integer_i64(), Some(2));
+
+    // Negative check for DELETE self-FK fix: deleting only the referenced parent row still fails (Msg 547).
+    assert_eq!(
+        exec_err_number("DELETE FROM dbo.M23_SelfFk WHERE Id = 1;"),
+        547
+    );
+    let sf4 = engine.query("SELECT COUNT(*) FROM dbo.M23_SelfFk;").unwrap();
+    assert_eq!(sf4.rows[0][0].to_integer_i64(), Some(2));
+}

@@ -244,6 +244,9 @@ pub(crate) fn enforce_foreign_keys_on_delete_batch(
 
             if let Some(slice) = storage.get_table_slice(other_table.id) {
                 for (idx, other_row) in slice.iter().enumerate() {
+                    if other_table.id == table.id && deleted_indices.contains(&idx) {
+                        continue;
+                    }
                     if check_child(other_row) {
                         matching_indices.push(idx);
                     }
@@ -251,6 +254,9 @@ pub(crate) fn enforce_foreign_keys_on_delete_batch(
             } else {
                 for (idx, other_row) in storage.scan_rows(other_table.id)?.enumerate() {
                     let other_row = other_row?;
+                    if other_table.id == table.id && deleted_indices.contains(&idx) {
+                        continue;
+                    }
                     if check_child(&other_row) {
                         matching_indices.push(idx);
                     }
@@ -396,34 +402,6 @@ pub(crate) fn collect_incoming_foreign_keys(
         }
     }
     Ok(incoming)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn enforce_foreign_keys_on_update(
-    table: &TableDef,
-    catalog: &mut dyn Catalog,
-    storage: &mut dyn Storage,
-    old_row: &StoredRow,
-    new_row: &StoredRow,
-    updated_idx: usize,
-    ctx: &mut ExecutionContext<'_>,
-    clock: &dyn Clock,
-) -> Result<(), DbError> {
-    let incoming = collect_incoming_foreign_keys(table, catalog)?;
-    if incoming.is_empty() {
-        return Ok(());
-    }
-    enforce_foreign_keys_on_update_with_plan(
-        table,
-        &incoming,
-        catalog,
-        storage,
-        old_row,
-        new_row,
-        updated_idx,
-        ctx,
-        clock,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -719,6 +697,119 @@ impl ForeignKeyBatchValidator {
             }
         }
     }
+}
+
+pub(crate) fn is_self_referencing_fk(
+    table: &TableDef,
+    fk: &crate::catalog::ForeignKeyDef,
+) -> bool {
+    fk.referenced_table
+        .schema_or_dbo()
+        .eq_ignore_ascii_case(table.schema_or_dbo())
+        && fk.referenced_table.name.eq_ignore_ascii_case(&table.name)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enforce_incoming_non_self_fks_on_update(
+    table: &TableDef,
+    catalog: &mut dyn Catalog,
+    storage: &mut dyn Storage,
+    old_row: &StoredRow,
+    new_row: &StoredRow,
+    updated_idx: usize,
+    ctx: &mut ExecutionContext<'_>,
+    clock: &dyn Clock,
+) -> Result<(), DbError> {
+    let incoming: Vec<IncomingForeignKey> = collect_incoming_foreign_keys(table, catalog)?
+        .into_iter()
+        .filter(|entry| entry.other_table_id != table.id)
+        .collect();
+    if incoming.is_empty() {
+        return Ok(());
+    }
+    enforce_foreign_keys_on_update_with_plan(
+        table,
+        &incoming,
+        catalog,
+        storage,
+        old_row,
+        new_row,
+        updated_idx,
+        ctx,
+        clock,
+    )
+}
+
+pub(crate) fn enforce_outgoing_non_self_fks_on_row(
+    table: &TableDef,
+    catalog: &mut dyn Catalog,
+    storage: &mut dyn Storage,
+    row: &StoredRow,
+) -> Result<(), DbError> {
+    for fk in &table.foreign_keys {
+        if !fk.enabled || is_self_referencing_fk(table, fk) {
+            continue;
+        }
+        enforce_single_outgoing_fk(table, fk, catalog, storage, row)?;
+    }
+    Ok(())
+}
+
+/// Validates all enabled self-referencing foreign keys across a complete post-statement
+/// rowset (e.g. `MERGE`), allowing parent and child rows in any order within the same statement.
+pub(crate) fn validate_self_referencing_fks_on_rows(
+    table: &TableDef,
+    rows: &[&StoredRow],
+) -> Result<(), DbError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    for fk in &table.foreign_keys {
+        if !fk.enabled || !is_self_referencing_fk(table, fk) {
+            continue;
+        }
+        let col_indices = resolve_col_indices(table, &fk.columns)?;
+        let ref_col_indices = resolve_col_indices(table, &fk.referenced_columns)?;
+        let can_hash = col_indices
+            .iter()
+            .chain(ref_col_indices.iter())
+            .all(|&ci| !matches!(table.columns[ci].data_type, DataType::SqlVariant | DataType::DateTimeOffset));
+        let mut ref_keys = FkKeySet::new(ref_col_indices.len());
+        if can_hash {
+            for row in rows {
+                if !row.deleted {
+                    ref_keys.insert_row(row, &ref_col_indices);
+                }
+            }
+        }
+        for row in rows {
+            if row.deleted || col_indices.iter().any(|&ci| row.values[ci].is_null()) {
+                continue;
+            }
+            let found = if can_hash {
+                ref_keys.contains_row(row, &col_indices)
+            } else {
+                rows.iter().any(|ref_row| {
+                    !ref_row.deleted
+                        && row_matches_row_cols(row, &col_indices, ref_row, &ref_col_indices)
+                })
+            };
+            if !found {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 547,
+                    message: format!(
+                        "The MERGE statement conflicted with the FOREIGN KEY SAME TABLE constraint \"{}\". The conflict occurred in database \"master\", table \"{}.{}\", column '{}'.",
+                        fk.name,
+                        table.schema_or_dbo(),
+                        table.name,
+                        fk.referenced_columns[0]
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn enforce_foreign_keys_on_insert(

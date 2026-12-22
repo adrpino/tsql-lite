@@ -432,10 +432,14 @@ pub(crate) fn drop_table(
         &schema_name,
         &stmt.name.name,
     ) {
-        return Err(DbError::Execution(format!(
-            "Cannot DROP TABLE '{}.{}' because it is being referenced by object '{}'.",
-            schema_name, stmt.name.name, dep
-        )));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 3729,
+            message: format!(
+                "Cannot DROP TABLE '{}.{}' because it is being referenced by object '{}'.",
+                schema_name, stmt.name.name, dep
+            ),
+        });
     }
     let table_id = executor.catalog.drop_table(&schema_name, &stmt.name.name)?;
     executor.catalog.remove_table_masks(table_id);
@@ -537,10 +541,14 @@ pub(crate) fn drop_view(
         schema,
         &stmt.name.name,
     ) {
-        return Err(DbError::Execution(format!(
-            "Cannot DROP VIEW '{}.{}' because it is being referenced by object '{}'.",
-            schema, stmt.name.name, dep
-        )));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 3729,
+            message: format!(
+                "Cannot DROP VIEW '{}.{}' because it is being referenced by object '{}'.",
+                schema, stmt.name.name, dep
+            ),
+        });
     }
     executor.catalog.drop_view(schema, &stmt.name.name)
 }
@@ -946,6 +954,20 @@ pub(crate) fn alter_table(
                     });
                     if let Some(pos) = removed {
                         table_mut.unique_constraints.remove(pos);
+                    } else if let Some(col) = table_mut.columns.iter_mut().find(|c| {
+                        c.check_constraint_name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&constraint_name))
+                    }) {
+                        col.check = None;
+                        col.check_constraint_name = None;
+                    } else if let Some(col) = table_mut.columns.iter_mut().find(|c| {
+                        c.default_constraint_name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&constraint_name))
+                    }) {
+                        col.default = None;
+                        col.default_constraint_name = None;
                     } else {
                         return Err(DbError::constraint_not_found(
                             &stmt.table.name,

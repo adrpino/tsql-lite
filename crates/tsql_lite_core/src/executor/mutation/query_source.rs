@@ -109,15 +109,15 @@ pub(crate) fn attach_base_rows_from_cte(
 ) -> Result<Vec<crate::executor::model::JoinedRow>, crate::error::DbError> {
     let mut mapped = Vec::with_capacity(joined_rows.len());
     for mut jr in joined_rows {
-        let cte_idx = jr
-            .iter()
-            .find(|ct| {
-                ct.table.id == 0
-                    && (ct.alias.eq_ignore_ascii_case(target_alias)
-                        || ct.table.name.eq_ignore_ascii_case(cte_name))
-            })
-            .and_then(|ct| ct.storage_index);
-        let Some(cte_idx) = cte_idx else {
+        let cte_pos = jr.iter().position(|ct| {
+            ct.table.id == 0
+                && (ct.alias.eq_ignore_ascii_case(target_alias)
+                    || ct.table.name.eq_ignore_ascii_case(cte_name))
+        });
+        let Some(cte_pos) = cte_pos else {
+            continue;
+        };
+        let Some(cte_idx) = jr[cte_pos].storage_index else {
             continue;
         };
         let Some(base_idx) = base_target.row_indices.get(cte_idx).copied().flatten() else {
@@ -129,13 +129,15 @@ pub(crate) fn attach_base_rows_from_cte(
         if stored.deleted {
             continue;
         }
-        jr.push(crate::executor::model::ContextTable {
+        // Replace the CTE binding in place so unqualified column references do not collide
+        // with the underlying base table binding (false ambiguous column error).
+        jr[cte_pos] = crate::executor::model::ContextTable {
             table: std::sync::Arc::new(base_target.table_def.clone()),
             alias: std::sync::Arc::from(target_alias),
             row: Some(std::sync::Arc::new(stored)),
             storage_index: Some(base_idx),
             source_aliases: Vec::new(),
-        });
+        };
         mapped.push(jr);
     }
     Ok(mapped)

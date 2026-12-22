@@ -323,10 +323,14 @@ impl<'a> ScriptExecutor<'a> {
                         &stmt.name.name,
                     )
                 {
-                    return Err(DbError::Execution(format!(
-                        "Cannot DROP FUNCTION '{}.{}' because it is being referenced by object '{}'.",
-                        schema, stmt.name.name, dep
-                    )));
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 3729,
+                        message: format!(
+                            "Cannot DROP FUNCTION '{}.{}' because it is being referenced by object '{}'.",
+                            schema, stmt.name.name, dep
+                        ),
+                    });
                 }
                 ignore_missing_if_exists(
                     self.catalog.drop_routine(&schema, &stmt.name.name, true),

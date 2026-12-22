@@ -5137,3 +5137,119 @@ fn matrix_26_batch1_dml_keys_top_truncate_triggers() {
         547
     );
 }
+
+// ============================================================================
+// MATRIX 27: Batch 2 — DbError messages, updatable CTE UPDATE, XACT_ABORT ON
+//            ROLLBACK var preservation, ORDER BY COALESCE, inline CHECK drop,
+//            SCHEMABINDING Msg 3729, CHECK vs WITH CHECK OPTION, 2601 vs 2627
+// ============================================================================
+#[test]
+fn matrix_27_batch2_errors_cte_tx_ddl_orderby() {
+    let engine = Engine::new();
+    let exec_err = |sql: &str| {
+        engine
+            .execute_batch(parse_batch(sql).unwrap())
+            .unwrap_err()
+    };
+
+    // 1. Updatable CTE UPDATE works cleanly without false "ambiguous column" error.
+    let cte = exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M27_N (Id INT PRIMARY KEY, Val INT NOT NULL);
+         INSERT INTO dbo.M27_N VALUES (1, 10), (2, 20), (3, 30), (4, 40);
+         WITH T AS (SELECT Id, Val FROM dbo.M27_N WHERE Id IN (2, 4))
+         UPDATE T SET Val = Val + 1;
+         SELECT Id, Val FROM dbo.M27_N ORDER BY Id;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(cte.rows[0][1].to_integer_i64(), Some(10));
+    assert_eq!(cte.rows[1][1].to_integer_i64(), Some(21));
+    assert_eq!(cte.rows[2][1].to_integer_i64(), Some(30));
+    assert_eq!(cte.rows[3][1].to_integer_i64(), Some(41));
+
+    // 2. SET XACT_ABORT ON doomed tx + DECLARE @xs = XACT_STATE() + ROLLBACK preserves @xs.
+    let tx = exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M27_Tx (Id INT PRIMARY KEY, Val INT NOT NULL CHECK (Val > 0));
+         INSERT INTO dbo.M27_Tx VALUES (1, 10);
+         SET XACT_ABORT ON;
+         BEGIN TRAN;
+         INSERT INTO dbo.M27_Tx VALUES (2, 20);
+         BEGIN TRY INSERT INTO dbo.M27_Tx VALUES (3, -1); END TRY BEGIN CATCH END CATCH;
+         DECLARE @xs INT = XACT_STATE();
+         IF @xs <> 0 ROLLBACK;
+         SET XACT_ABORT OFF;
+         SELECT @xs, (SELECT COUNT(*) FROM dbo.M27_Tx);",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(tx.rows[0][0].to_integer_i64(), Some(-1));
+    assert_eq!(tx.rows[0][1].to_integer_i64(), Some(1));
+
+    // 3. GROUP BY / HAVING / STRING_AGG with ORDER BY COALESCE(...) works.
+    let ob = exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M27_L (Id INT PRIMARY KEY, Grp VARCHAR(10) NULL, Amt INT NULL);
+         INSERT INTO dbo.M27_L VALUES (1, 'X', 10), (2, 'X', 10), (3, 'Y', NULL), (4, NULL, 40);
+         SELECT l.Grp, COUNT(*) FROM dbo.M27_L l
+         GROUP BY l.Grp
+         HAVING SUM(l.Amt) > 15
+         ORDER BY COALESCE(l.Grp, 'ZZZ');",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(ob.rows[0][0].to_string_value(), "X");
+    assert!(ob.rows[1][0].is_null());
+
+    // 4. ALTER TABLE DROP CONSTRAINT finds inline column CHECK constraints.
+    let dc = exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M27_Chk (Id INT PRIMARY KEY, V INT CONSTRAINT CK_M27 CHECK (V > 0));
+         ALTER TABLE dbo.M27_Chk DROP CONSTRAINT CK_M27;
+         INSERT INTO dbo.M27_Chk VALUES (1, -5);
+         SELECT V FROM dbo.M27_Chk;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(dc.rows[0][0].to_integer_i64(), Some(-5));
+
+    // 5. DROP TABLE blocked by WITH SCHEMABINDING view reports exact Msg 3729.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M27_Sb (Id INT PRIMARY KEY);
+         EXEC('CREATE VIEW dbo.V_M27_Sb WITH SCHEMABINDING AS SELECT Id FROM dbo.M27_Sb');",
+    )
+    .unwrap();
+    assert_eq!(exec_err("DROP TABLE dbo.M27_Sb;").number(), 3729);
+
+    // 6. Invalid ORDER BY column does NOT emit misleading "too long. Maximum length is 128."
+    let bad_ob = exec_err("SELECT l.Grp, COUNT(*) FROM dbo.M27_L l GROUP BY l.Grp ORDER BY NoSuchCol;");
+    assert!(!bad_ob.to_string().contains("Maximum length is 128"));
+
+    // 7. UPDATE view WITH CHECK OPTION reports CHECK Msg 547 before Msg 550 when both fail.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M27_VP (Id INT PRIMARY KEY, Val INT NOT NULL CHECK (Val > 0));
+         EXEC('CREATE VIEW dbo.V_M27_VP AS SELECT Id, Val FROM dbo.M27_VP WHERE Val > 0 WITH CHECK OPTION');
+         INSERT INTO dbo.M27_VP VALUES (1, 10);",
+    )
+    .unwrap();
+    assert_eq!(exec_err("UPDATE dbo.V_M27_VP SET Val = -9 WHERE Id = 1;").number(), 547);
+
+    // 8. MERGE with both UNIQUE constraint and UNIQUE INDEX returns Msg 2601 (SQL Server 2019).
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M27_Mix (Id INT PRIMARY KEY, Code VARCHAR(10) NOT NULL UNIQUE, INDEX IX_M27 UNIQUE (Code));
+         INSERT INTO dbo.M27_Mix VALUES (1, 'A');",
+    )
+    .unwrap();
+    assert_eq!(
+        exec_err(
+            "MERGE dbo.M27_Mix t USING (VALUES (2, 'A')) s(Id, Code) ON t.Id = s.Id
+             WHEN NOT MATCHED THEN INSERT (Id, Code) VALUES (s.Id, s.Code);"
+        )
+        .number(),
+        2601
+    );
+}

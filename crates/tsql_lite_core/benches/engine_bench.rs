@@ -787,3 +787,72 @@ fn bench_27_object_id_sys_columns_500_rows(bencher: divan::Bencher) {
         ));
     });
 }
+
+fn seed_predicate_bench_db(row_count: usize) -> (Database, SessionId) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.PredT (
+            Id INT NOT NULL,
+            Tag VARCHAR(32) NOT NULL,
+            Lo INT NULL,
+            Hi INT NULL
+        );",
+    );
+    let mut i = 0usize;
+    while i < row_count {
+        let end = (i + 499).min(row_count - 1);
+        let vals: Vec<String> = (i..=end)
+            .map(|k| {
+                let lo = if k % 10 == 0 {
+                    "NULL".to_string()
+                } else {
+                    (k % 100).to_string()
+                };
+                let hi = if k % 13 == 0 {
+                    "NULL".to_string()
+                } else {
+                    ((k % 100) + 50).to_string()
+                };
+                format!("({k}, 'category_label_{:02}', {lo}, {hi})", k % 25)
+            })
+            .collect();
+        exec_sql(
+            &db,
+            sid,
+            &format!(
+                "INSERT INTO dbo.PredT (Id, Tag, Lo, Hi) VALUES {};",
+                vals.join(",")
+            ),
+        );
+        i = end + 1;
+    }
+    (db, sid)
+}
+
+#[divan::bench]
+fn bench_28_in_list_varchar_2000_rows(bencher: divan::Bencher) {
+    let (db, sid) = seed_predicate_bench_db(2_000);
+    let sql = "SELECT Id FROM dbo.PredT
+               WHERE Tag IN (
+                   'category_label_01','category_label_02','category_label_03',
+                   'category_label_04','category_label_05','category_label_06',
+                   'category_label_07','category_label_08','category_label_09',
+                   'category_label_10'
+               );";
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_29_between_nullable_2000_rows(bencher: divan::Bencher) {
+    let (db, sid) = seed_predicate_bench_db(2_000);
+    let sql = "SELECT Id FROM dbo.PredT
+               WHERE Tag BETWEEN 'category_label_05' AND 'category_label_20'
+                 AND (Id % 150) NOT BETWEEN Lo AND Hi;";
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}

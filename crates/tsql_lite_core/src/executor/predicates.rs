@@ -13,7 +13,7 @@ use super::operators::compare_bool;
 use super::query::plan::RelationalQuery;
 use super::query::QueryExecutor;
 use super::result::QueryResult;
-use super::value_ops::truthy;
+use super::value_ops::{compare_values, truthy};
 use crate::storage::Storage;
 
 #[allow(clippy::too_many_arguments)]
@@ -69,34 +69,36 @@ pub(crate) fn eval_in_list(
     clock: &dyn Clock,
 ) -> Result<Value, DbError> {
     let val = eval_expr(in_expr, row, ctx, catalog, storage, clock)?;
+    if list.is_empty() {
+        return Ok(Value::Bit(negated));
+    }
     if val.is_null() {
         return Ok(Value::Null);
     }
     let lhs_col = super::collation::expr_collation(in_expr);
-    let mut found = false;
+    let mut has_null = false;
     for item in list {
         let item_val = eval_expr(item, row, ctx, catalog, storage, clock)?;
         if item_val.is_null() {
-            return Ok(Value::Null);
+            has_null = true;
+            continue;
         }
         let col_flags = lhs_col.or_else(|| super::collation::expr_collation(item));
-        let matched = if let Some(flags) = col_flags {
-            super::collation::compare_values_with_collation(&val, &item_val, flags)
-                == Ordering::Equal
-        } else {
-            compare_bool(
-                val.clone(),
-                item_val,
-                |o| o == Ordering::Equal,
-                ctx.metadata.ansi_nulls,
-            ) == Value::Bit(true)
+        let matched = match col_flags {
+            Some(flags) => {
+                super::collation::compare_values_with_collation(&val, &item_val, flags)
+                    == Ordering::Equal
+            }
+            None => compare_values(&val, &item_val) == Ordering::Equal,
         };
         if matched {
-            found = true;
-            break;
+            return Ok(Value::Bit(!negated));
         }
     }
-    Ok(Value::Bit(if negated { !found } else { found }))
+    if has_null {
+        return Ok(Value::Null);
+    }
+    Ok(Value::Bit(negated))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -121,37 +123,36 @@ pub(crate) fn eval_between(
     let col_flags = super::collation::expr_collation(between_expr)
         .or_else(|| super::collation::expr_collation(low))
         .or_else(|| super::collation::expr_collation(high));
-    let (ge_low, le_high) = if let Some(flags) = col_flags {
-        if low_val.is_null() || high_val.is_null() {
-            return Ok(Value::Null);
-        }
-        let ge = matches!(
-            super::collation::compare_values_with_collation(&val, &low_val, flags),
-            Ordering::Greater | Ordering::Equal
-        );
-        let le = matches!(
-            super::collation::compare_values_with_collation(&val, &high_val, flags),
-            Ordering::Less | Ordering::Equal
-        );
-        (ge, le)
+
+    let ge_low = if low_val.is_null() {
+        None
     } else {
-        let ge = compare_bool(
-            val.clone(),
-            low_val,
-            |o| matches!(o, Ordering::Greater | Ordering::Equal),
-            ctx.metadata.ansi_nulls,
-        ) == Value::Bit(true);
-        let le = compare_bool(
-            val,
-            high_val,
-            |o| matches!(o, Ordering::Less | Ordering::Equal),
-            ctx.metadata.ansi_nulls,
-        ) == Value::Bit(true);
-        (ge, le)
+        let ord = match col_flags {
+            Some(flags) => super::collation::compare_values_with_collation(&val, &low_val, flags),
+            None => compare_values(&val, &low_val),
+        };
+        Some(matches!(ord, Ordering::Greater | Ordering::Equal))
     };
 
-    let result = ge_low && le_high;
-    Ok(Value::Bit(if negated { !result } else { result }))
+    if ge_low == Some(false) {
+        return Ok(Value::Bit(negated));
+    }
+
+    let le_high = if high_val.is_null() {
+        None
+    } else {
+        let ord = match col_flags {
+            Some(flags) => super::collation::compare_values_with_collation(&val, &high_val, flags),
+            None => compare_values(&val, &high_val),
+        };
+        Some(matches!(ord, Ordering::Less | Ordering::Equal))
+    };
+
+    match (ge_low, le_high) {
+        (Some(true), Some(true)) => Ok(Value::Bit(!negated)),
+        (_, Some(false)) => Ok(Value::Bit(negated)),
+        _ => Ok(Value::Null),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

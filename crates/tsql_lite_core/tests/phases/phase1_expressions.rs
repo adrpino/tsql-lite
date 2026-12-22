@@ -689,3 +689,140 @@ fn test_between_in_case() {
     let r = query(&mut e, "SELECT CASE WHEN val BETWEEN 10 AND 15 THEN 'range1' WHEN val BETWEEN 20 AND 25 THEN 'range2' ELSE 'other' END AS result FROM t WHERE name = 'Charlie'");
     assert_eq!(r.rows[0][0], Value::VarChar("other".to_string()));
 }
+
+// ─── 3VL regressions: IN / NOT IN (#66) and BETWEEN / NOT BETWEEN (#68) ───
+
+fn eval_3vl(e: &mut Engine, pred: &str) -> String {
+    let sql = format!(
+        "SELECT CASE WHEN ({pred}) THEN 'TRUE' WHEN NOT ({pred}) THEN 'FALSE' ELSE 'NULL' END"
+    );
+    query(e, &sql).rows[0][0].to_string_value()
+}
+
+#[test]
+fn test_in_not_in_3vl_null_matrix() {
+    let mut e = Engine::new();
+
+    // Match after/before NULL
+    assert_eq!(eval_3vl(&mut e, "1 IN (NULL, 1)"), "TRUE");
+    assert_eq!(eval_3vl(&mut e, "1 IN (1, NULL)"), "TRUE");
+    assert_eq!(eval_3vl(&mut e, "1 IN (2, NULL, 1)"), "TRUE");
+    assert_eq!(eval_3vl(&mut e, "1 NOT IN (NULL, 1)"), "FALSE");
+    assert_eq!(eval_3vl(&mut e, "1 NOT IN (1, NULL)"), "FALSE");
+    assert_eq!(eval_3vl(&mut e, "1 NOT IN (2, NULL, 1)"), "FALSE");
+
+    // No match with NULL present => UNKNOWN
+    assert_eq!(eval_3vl(&mut e, "1 IN (NULL, 2)"), "NULL");
+    assert_eq!(eval_3vl(&mut e, "1 IN (2, NULL)"), "NULL");
+    assert_eq!(eval_3vl(&mut e, "1 NOT IN (NULL, 2)"), "NULL");
+    assert_eq!(eval_3vl(&mut e, "1 NOT IN (2, NULL)"), "NULL");
+
+    // NULL LHS => UNKNOWN
+    assert_eq!(eval_3vl(&mut e, "NULL IN (1, 2)"), "NULL");
+    assert_eq!(eval_3vl(&mut e, "NULL NOT IN (1, 2)"), "NULL");
+    assert_eq!(eval_3vl(&mut e, "NULL IN (NULL, 1)"), "NULL");
+    assert_eq!(eval_3vl(&mut e, "NULL NOT IN (NULL, 1)"), "NULL");
+
+    // No NULLs
+    assert_eq!(eval_3vl(&mut e, "1 IN (2, 3)"), "FALSE");
+    assert_eq!(eval_3vl(&mut e, "1 NOT IN (2, 3)"), "TRUE");
+
+    // Collated IN / NOT IN with NULL before match
+    assert_eq!(
+        eval_3vl(&mut e, "'abc' COLLATE Latin1_General_CS_AS IN (NULL, 'ABC', 'abc')"),
+        "TRUE"
+    );
+    assert_eq!(
+        eval_3vl(&mut e, "'abc' COLLATE Latin1_General_CS_AS NOT IN (NULL, 'ABC', 'abc')"),
+        "FALSE"
+    );
+    assert_eq!(
+        eval_3vl(&mut e, "'abc' COLLATE Latin1_General_CS_AS IN (NULL, 'ABC')"),
+        "NULL"
+    );
+
+    // WHERE clause table filtering
+    setup(&mut e);
+    let r_in = query(
+        &mut e,
+        "SELECT name FROM t WHERE val IN (NULL, 10, 30) ORDER BY id",
+    );
+    assert_eq!(
+        r_in.rows,
+        vec![
+            vec![Value::VarChar("Alice".into())],
+            vec![Value::VarChar("Charlie".into())],
+        ]
+    );
+    let r_not_in = query(&mut e, "SELECT name FROM t WHERE val NOT IN (NULL, 10)");
+    assert!(r_not_in.rows.is_empty());
+}
+
+#[test]
+fn test_between_not_between_3vl_null_matrix() {
+    let mut e = Engine::new();
+
+    // Low is NULL
+    assert_eq!(eval_3vl(&mut e, "5 BETWEEN NULL AND 10"), "NULL");
+    assert_eq!(eval_3vl(&mut e, "5 NOT BETWEEN NULL AND 10"), "NULL");
+    assert_eq!(eval_3vl(&mut e, "5 BETWEEN NULL AND 3"), "FALSE");
+    assert_eq!(eval_3vl(&mut e, "5 NOT BETWEEN NULL AND 3"), "TRUE");
+
+    // High is NULL
+    assert_eq!(eval_3vl(&mut e, "5 BETWEEN 1 AND NULL"), "NULL");
+    assert_eq!(eval_3vl(&mut e, "5 NOT BETWEEN 1 AND NULL"), "NULL");
+    assert_eq!(eval_3vl(&mut e, "5 BETWEEN 10 AND NULL"), "FALSE");
+    assert_eq!(eval_3vl(&mut e, "5 NOT BETWEEN 10 AND NULL"), "TRUE");
+
+    // Both bounds NULL or LHS NULL
+    assert_eq!(eval_3vl(&mut e, "5 BETWEEN NULL AND NULL"), "NULL");
+    assert_eq!(eval_3vl(&mut e, "5 NOT BETWEEN NULL AND NULL"), "NULL");
+    assert_eq!(eval_3vl(&mut e, "NULL BETWEEN 1 AND 10"), "NULL");
+    assert_eq!(eval_3vl(&mut e, "NULL NOT BETWEEN 1 AND 10"), "NULL");
+    assert_eq!(eval_3vl(&mut e, "NULL BETWEEN 10 AND 1"), "NULL");
+    assert_eq!(eval_3vl(&mut e, "NULL NOT BETWEEN 10 AND 1"), "NULL");
+
+    // Collated BETWEEN / NOT BETWEEN with NULL bounds
+    assert_eq!(
+        eval_3vl(&mut e, "'b' COLLATE Latin1_General_CS_AS BETWEEN 'c' AND NULL"),
+        "FALSE"
+    );
+    assert_eq!(
+        eval_3vl(&mut e, "'b' COLLATE Latin1_General_CS_AS NOT BETWEEN 'c' AND NULL"),
+        "TRUE"
+    );
+    assert_eq!(
+        eval_3vl(&mut e, "'b' COLLATE Latin1_General_CS_AS BETWEEN NULL AND 'c'"),
+        "NULL"
+    );
+    assert_eq!(
+        eval_3vl(&mut e, "'b' COLLATE Latin1_General_CS_AS NOT BETWEEN NULL AND 'c'"),
+        "NULL"
+    );
+
+    // WHERE clause with nullable bound columns
+    exec(&mut e, "CREATE TABLE bounds_t (id INT, x INT, lo INT, hi INT)");
+    exec(
+        &mut e,
+        "INSERT INTO bounds_t VALUES (1, 5, NULL, 10), (2, 5, NULL, 3), (3, 5, 10, NULL), (4, 5, 1, NULL)",
+    );
+    let r_nb = query(
+        &mut e,
+        "SELECT id FROM bounds_t WHERE x NOT BETWEEN lo AND hi ORDER BY id",
+    );
+    assert_eq!(r_nb.rows, vec![vec![Value::Int(2)], vec![Value::Int(3)]]);
+
+    // HAVING BETWEEN / NOT BETWEEN with NULL bounds
+    exec(&mut e, "CREATE TABLE grp_b (g INT, v INT)");
+    exec(&mut e, "INSERT INTO grp_b VALUES (1, 5), (2, 50)");
+    let r_hav_false = query(
+        &mut e,
+        "SELECT g FROM grp_b GROUP BY g HAVING SUM(v) NOT BETWEEN 20 AND NULL ORDER BY g",
+    );
+    assert_eq!(r_hav_false.rows, vec![vec![Value::Int(1)]]);
+    let r_hav_null = query(
+        &mut e,
+        "SELECT g FROM grp_b GROUP BY g HAVING SUM(v) NOT BETWEEN NULL AND 100 ORDER BY g",
+    );
+    assert!(r_hav_null.rows.is_empty());
+}

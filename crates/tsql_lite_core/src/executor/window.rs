@@ -1,4 +1,4 @@
-use crate::ast::{Expr, OrderByExpr, SelectItem, WindowFrame, WindowFunc};
+use crate::ast::{Expr, OrderByExpr, SelectItem, UnaryOp, WindowFrame, WindowFunc};
 use crate::error::DbError;
 use crate::types::Value;
 
@@ -11,6 +11,36 @@ use super::value_ops::compare_values;
 use super::window_agg::{eval_window_aggregate_partition, resolve_frame_bounds};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+
+fn parse_lag_lead_offset(arg: Option<&Expr>) -> Result<usize, DbError> {
+    let Some(e) = arg else {
+        return Ok(1);
+    };
+    let signed = match e {
+        Expr::Integer(v) => Some(*v),
+        Expr::Unary {
+            op: UnaryOp::Negate,
+            expr: inner,
+        } => {
+            if let Expr::Integer(v) = inner.as_ref() {
+                v.checked_neg()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    match signed {
+        Some(v) if v < 0 => Err(DbError::Custom {
+            class: 16,
+            number: 8730,
+            message: "Offset parameter for Lag and Lead functions cannot be a negative value."
+                .into(),
+        }),
+        Some(v) => Ok(v as usize),
+        None => Ok(1),
+    }
+}
 
 pub struct WindowExecutor<'a> {
     catalog: &'a dyn crate::catalog::Catalog,
@@ -461,16 +491,7 @@ impl<'a> WindowExecutor<'a> {
                 Ok(out)
             }
             WindowFunc::Lag => {
-                let offset = args
-                    .get(1)
-                    .and_then(|e| {
-                        if let Expr::Integer(v) = e {
-                            Some(*v as usize)
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(1);
+                let offset = parse_lag_lead_offset(args.get(1))?;
                 let mut out = Vec::with_capacity(n);
                 if ignore_nulls && offset > 0 {
                     // O(n): evaluate args[0] once per row and track non-null values in a stack.
@@ -537,16 +558,7 @@ impl<'a> WindowExecutor<'a> {
                 Ok(out)
             }
             WindowFunc::Lead => {
-                let offset = args
-                    .get(1)
-                    .and_then(|e| {
-                        if let Expr::Integer(v) = e {
-                            Some(*v as usize)
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(1);
+                let offset = parse_lag_lead_offset(args.get(1))?;
                 if ignore_nulls && offset > 0 {
                     // O(n): reverse scan tracking non-null values seen ahead.
                     let mut out = vec![Value::Null; n];
@@ -775,7 +787,15 @@ impl<'a> WindowExecutor<'a> {
                 }
                 Ok(out)
             }
-            WindowFunc::Aggregate(name) => eval_window_aggregate_partition(
+            WindowFunc::Aggregate(name) => {
+                if name.to_ascii_uppercase().ends_with("_DISTINCT") {
+                    return Err(DbError::Custom {
+                        class: 15,
+                        number: 10759,
+                        message: "Use of DISTINCT is not allowed with the OVER clause.".into(),
+                    });
+                }
+                eval_window_aggregate_partition(
                 name.as_str(),
                 args,
                 part_rows,
@@ -786,7 +806,8 @@ impl<'a> WindowExecutor<'a> {
                 self.catalog,
                 self.storage,
                 self.clock,
-            ),
+            )
+            }
         }
     }
 

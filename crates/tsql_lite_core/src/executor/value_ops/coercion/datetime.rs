@@ -15,6 +15,19 @@ pub(crate) enum DateTimeKind {
     DateTime2,
 }
 
+/// Rounds a `NaiveDateTime` to SQL Server `DATETIME`'s 1/300-second tick grid
+/// (`0, 3, 7, ..., 997 ms`; `.999` rounds up to the next second/day `00:00:00`).
+pub(crate) fn round_datetime_3ms(dt: NaiveDateTime) -> NaiveDateTime {
+    let ms = (dt.nanosecond() / 1_000_000) as i64;
+    if ms == 0 && dt.nanosecond() == 0 {
+        return dt;
+    }
+    let ticks = (ms * 300 + 500) / 1000;
+    let rounded_ms = (ticks * 1000 + 150) / 300;
+    let base = dt.with_nanosecond(0).unwrap_or(dt);
+    base + chrono::Duration::milliseconds(rounded_ms)
+}
+
 /// Rounds a `NaiveDateTime` to minute precision per SQL Server `SMALLDATETIME` rules:
 /// seconds `>= 30` (or `29.998s`) round up to the next minute; seconds `< 30` truncate.
 pub(crate) fn round_smalldatetime(dt: NaiveDateTime) -> NaiveDateTime {
@@ -292,7 +305,7 @@ pub(crate) fn coerce_datetime_value_with_kind(
             };
             format_string_for_char_target(formatted, ty, false, false)
         }
-        DataType::DateTime => Ok(Value::DateTime(v)),
+        DataType::DateTime => Ok(Value::DateTime(round_datetime_3ms(v))),
         DataType::DateTime2 => {
             let dt = match target_temporal_scale {
                 Some(s) => round_datetime_to_scale(v, s),

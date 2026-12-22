@@ -183,6 +183,13 @@ fn eval_expr_inner(
                     &ctx.options.dateformat,
                 );
             }
+            if name.starts_with("__QUANT_") && args.len() == 2 {
+                if let Expr::Subquery(subq) = &args[1] {
+                    return crate::executor::predicates::eval_quantified_subquery(
+                        name, &args[0], subq, row, ctx, catalog, storage, clock,
+                    );
+                }
+            }
             if name == "__XML_EXIST" && args.len() == 2 {
                 let xml_val = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
                 if xml_val.is_null() {

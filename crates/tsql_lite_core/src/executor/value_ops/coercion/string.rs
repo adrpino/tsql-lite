@@ -182,7 +182,7 @@ pub(crate) fn coerce_string_with_options(
                         Some(s) => round_datetime_to_scale(dt, s),
                         None => dt,
                     }),
-                    _ => Value::DateTime(dt),
+                    _ => Value::DateTime(super::datetime::round_datetime_3ms(dt)),
                 }),
                 Err(_) => Err(DbError::Execution(format!("invalid datetime: {}", v))),
             }

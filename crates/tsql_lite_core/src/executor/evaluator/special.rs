@@ -15,9 +15,13 @@ pub(crate) fn eval_special_runtime_expr(
             if let Some(val) = ctx.get_window_value(&key) {
                 Ok(val)
             } else {
-                Err(DbError::Execution(
-                    "window function value not found in context".into(),
-                ))
+                Err(DbError::Custom {
+                    class: 15,
+                    number: 4108,
+                    message:
+                        "Windowed functions can only appear in the SELECT or ORDER BY clauses."
+                            .into(),
+                })
             }
         }
         Expr::NextValueFor { sequence_name } => {

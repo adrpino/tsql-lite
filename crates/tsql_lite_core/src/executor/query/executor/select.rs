@@ -72,6 +72,14 @@ pub(crate) fn execute_select_internal(
     }
     if let Some(ref sel) = query.filter.selection {
         crate::executor::schema_validation::validate_nullif_expr(sel)?;
+        if crate::executor::window::has_window_function(sel) {
+            return Err(DbError::Custom {
+                class: 15,
+                number: 4108,
+                message: "Windowed functions can only appear in the SELECT or ORDER BY clauses."
+                    .into(),
+            });
+        }
     }
     super::with_virtual_table_cache(ctx, |ctx| {
         from_tree::enforce_query_governor_cost_limit(query, ctx)?;

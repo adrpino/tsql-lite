@@ -32,6 +32,12 @@ fn lookup_virtual_table(schema: &str, name: &str) -> Option<Box<dyn VirtualTable
     }
 }
 
+/// Returns `true` if `(schema, name)` names a known virtual metadata table,
+/// without allocating its `TableDef` or materializing its rows.
+pub(crate) fn virtual_table_exists(schema: &str, name: &str) -> bool {
+    lookup_virtual_table(schema, name).is_some()
+}
+
 /// Returns only the schema definition of a virtual metadata table without
 /// materializing its rows (used for subquery shape probing / decorrelation).
 pub(crate) fn resolve_virtual_table_def(schema: &str, name: &str) -> Option<TableDef> {

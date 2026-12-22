@@ -200,38 +200,110 @@ fn replace_case_insensitive(
     if needle.is_empty() {
         return Ok(source.to_string());
     }
-    let src_chars: Vec<char> = source.chars().collect();
+    if source.is_ascii() && needle.is_ascii() {
+        let src_bytes = source.as_bytes();
+        let needle_bytes = needle.as_bytes();
+        let nlen = needle_bytes.len();
+        if nlen > src_bytes.len() {
+            return Ok(source.to_string());
+        }
+        let mut out = String::with_capacity(source.len().min(super::MAX_STRING_RESULT_BYTES));
+        let mut i = 0;
+        let mut last = 0;
+        while i + nlen <= src_bytes.len() {
+            if src_bytes[i..i + nlen].eq_ignore_ascii_case(needle_bytes) {
+                let seg_len = i - last;
+                if out
+                    .len()
+                    .saturating_add(seg_len)
+                    .saturating_add(replacement.len())
+                    > super::MAX_STRING_RESULT_BYTES
+                {
+                    return Err(DbError::Execution(
+                        "REPLACE result exceeds maximum allowed string size".into(),
+                    ));
+                }
+                out.push_str(&source[last..i]);
+                out.push_str(replacement);
+                i += nlen;
+                last = i;
+            } else {
+                i += 1;
+            }
+        }
+        if last == 0 {
+            return Ok(source.to_string());
+        }
+        let tail = &source[last..];
+        if out.len().saturating_add(tail.len()) > super::MAX_STRING_RESULT_BYTES {
+            return Err(DbError::Execution(
+                "REPLACE result exceeds maximum allowed string size".into(),
+            ));
+        }
+        out.push_str(tail);
+        return Ok(out);
+    }
+
+    // Unicode path: expand each source char via full `to_lowercase()` while tracking
+    // its originating `(byte_start, byte_end)` in `source` so multi-codepoint
+    // lowercase expansions (e.g. 'İ' -> "i\u{307}") match accurately.
     let needle_lower: Vec<char> = needle.to_lowercase().chars().collect();
-    let src_lower: Vec<char> = src_chars
-        .iter()
-        .map(|c| c.to_lowercase().next().unwrap_or(*c))
-        .collect();
     let nlen = needle_lower.len();
-    if nlen == 0 || nlen > src_chars.len() {
+    if nlen == 0 {
+        return Ok(source.to_string());
+    }
+    let mut src_lower: Vec<char> = Vec::with_capacity(source.len());
+    let mut src_ranges: Vec<(usize, usize)> = Vec::with_capacity(source.len());
+    for (byte_start, ch) in source.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        for lch in ch.to_lowercase() {
+            src_lower.push(lch);
+            src_ranges.push((byte_start, byte_end));
+        }
+    }
+    if nlen > src_lower.len() {
         return Ok(source.to_string());
     }
     let mut out = String::with_capacity(source.len().min(super::MAX_STRING_RESULT_BYTES));
     let mut i = 0;
-    while i < src_chars.len() {
-        if i + nlen <= src_chars.len() && src_lower[i..i + nlen] == needle_lower[..] {
-            if out.len().saturating_add(replacement.len()) > super::MAX_STRING_RESULT_BYTES {
+    let mut last_byte = 0;
+    while i < src_lower.len() {
+        if i + nlen <= src_lower.len() && src_lower[i..i + nlen] == needle_lower[..] {
+            let match_start = src_ranges[i].0;
+            let match_end = src_ranges[i + nlen - 1].1;
+            let seg = &source[last_byte..match_start];
+            if out
+                .len()
+                .saturating_add(seg.len())
+                .saturating_add(replacement.len())
+                > super::MAX_STRING_RESULT_BYTES
+            {
                 return Err(DbError::Execution(
                     "REPLACE result exceeds maximum allowed string size".into(),
                 ));
             }
+            out.push_str(seg);
             out.push_str(replacement);
+            last_byte = match_end;
+            // Advance past every lowered code point belonging to the replaced source span.
             i += nlen;
-        } else {
-            let ch = src_chars[i];
-            if out.len().saturating_add(ch.len_utf8()) > super::MAX_STRING_RESULT_BYTES {
-                return Err(DbError::Execution(
-                    "REPLACE result exceeds maximum allowed string size".into(),
-                ));
+            while i < src_lower.len() && src_ranges[i].0 < match_end {
+                i += 1;
             }
-            out.push(ch);
+        } else {
             i += 1;
         }
     }
+    if last_byte == 0 {
+        return Ok(source.to_string());
+    }
+    let tail = &source[last_byte..];
+    if out.len().saturating_add(tail.len()) > super::MAX_STRING_RESULT_BYTES {
+        return Err(DbError::Execution(
+            "REPLACE result exceeds maximum allowed string size".into(),
+        ));
+    }
+    out.push_str(tail);
     Ok(out)
 }
 
@@ -479,5 +551,35 @@ pub(crate) fn eval_unicode(
         Ok(Value::Int(c as i32))
     } else {
         Ok(Value::Null)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_case_insensitive_ascii_and_unicode_expansions() {
+        assert_eq!(
+            replace_case_insensitive("Hello World WORLD", "world", "SQL").unwrap(),
+            "Hello SQL SQL"
+        );
+        assert_eq!(
+            replace_case_insensitive("abcdef", "xyz", "SQL").unwrap(),
+            "abcdef"
+        );
+        assert_eq!(
+            replace_case_insensitive("abcdef", "", "SQL").unwrap(),
+            "abcdef"
+        );
+        // Unicode multi-codepoint lowercase expansion: 'İ' -> "i\u{307}".
+        assert_eq!(
+            replace_case_insensitive("İstanbul İ", "İ", "X").unwrap(),
+            "Xstanbul X"
+        );
+        assert_eq!(
+            replace_case_insensitive("Café", "CAFÉ", "Tea").unwrap(),
+            "Tea"
+        );
     }
 }

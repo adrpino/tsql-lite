@@ -112,6 +112,7 @@ pub(crate) fn eval_conversion_expr(
             let opts = infer_coercion_options(expr, target, row, ctx);
             match coerce_value_to_type_with_options(value, &runtime_ty, opts) {
                 Ok(v) => Ok(truncate_cast_string(v, &runtime_ty)),
+                Err(err @ DbError::Custom { number: 529, .. }) => Err(err),
                 Err(_) => Ok(Value::Null),
             }
         }
@@ -145,6 +146,7 @@ pub(crate) fn eval_conversion_expr(
             };
             match result {
                 Ok(v) => Ok(truncate_cast_string(v, &runtime_ty)),
+                Err(err @ DbError::Custom { number: 529, .. }) => Err(err),
                 Err(_) => Ok(Value::Null),
             }
         }

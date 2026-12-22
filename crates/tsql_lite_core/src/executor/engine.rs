@@ -34,18 +34,38 @@ pub(crate) fn execute_set_op(
             rows
         }
         ast::SetOpKind::Intersect => {
-            let left_set: std::collections::HashSet<_> = left.rows.iter().cloned().collect();
+            let left_set: std::collections::HashSet<Vec<super::value_ops::SqlHashKey>> = left
+                .rows
+                .iter()
+                .map(|r| r.iter().map(super::value_ops::SqlHashKey::from_value).collect())
+                .collect();
+            let mut emitted: std::collections::HashSet<Vec<super::value_ops::SqlHashKey>> =
+                std::collections::HashSet::new();
             right
                 .rows
                 .into_iter()
-                .filter(|r| left_set.contains(r))
+                .filter(|r| {
+                    let key: Vec<super::value_ops::SqlHashKey> =
+                        r.iter().map(super::value_ops::SqlHashKey::from_value).collect();
+                    left_set.contains(&key) && emitted.insert(key)
+                })
                 .collect()
         }
         ast::SetOpKind::Except => {
-            let right_set: std::collections::HashSet<_> = right.rows.iter().cloned().collect();
+            let right_set: std::collections::HashSet<Vec<super::value_ops::SqlHashKey>> = right
+                .rows
+                .iter()
+                .map(|r| r.iter().map(super::value_ops::SqlHashKey::from_value).collect())
+                .collect();
+            let mut emitted: std::collections::HashSet<Vec<super::value_ops::SqlHashKey>> =
+                std::collections::HashSet::new();
             left.rows
                 .into_iter()
-                .filter(|r| !right_set.contains(r))
+                .filter(|r| {
+                    let key: Vec<super::value_ops::SqlHashKey> =
+                        r.iter().map(super::value_ops::SqlHashKey::from_value).collect();
+                    !right_set.contains(&key) && emitted.insert(key)
+                })
                 .collect()
         }
     };

@@ -757,3 +757,33 @@ fn bench_25_btree_seek_range_10000_entries(bencher: divan::Bencher) {
         black_box(idx.seek_range(Some(&lo), Some(&hi)));
     });
 }
+
+#[divan::bench]
+fn bench_26_parse_nested_trim_depth_16(bencher: divan::Bencher) {
+    let mut expr = "'  hello  '".to_string();
+    for _ in 0..16 {
+        expr = format!("TRIM({expr})");
+    }
+    let sql = format!("SELECT {expr};");
+    bencher.bench_local(|| {
+        black_box(parse_batch(&sql).expect("parse nested TRIM"));
+    });
+}
+
+#[divan::bench]
+fn bench_27_object_id_sys_columns_500_rows(bencher: divan::Bencher) {
+    let (db, sid) = seed_wide_catalog_db(100, 10);
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.ObjProbe (Id INT NOT NULL, Val INT NOT NULL);",
+    );
+    exec_sql(&db, sid, &seed_int_rows_sql("dbo.ObjProbe", 500, 1));
+    bencher.bench_local(|| {
+        black_box(query_rows(
+            &db,
+            sid,
+            "SELECT OBJECT_ID('sys.columns') FROM dbo.ObjProbe;",
+        ));
+    });
+}

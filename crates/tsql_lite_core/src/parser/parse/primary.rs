@@ -786,78 +786,75 @@ fn parse_identifier_or_function(parser: &mut Parser, name: String) -> ParseResul
         }
         // SQL Server TRIM([LEADING | TRAILING | BOTH] [characters FROM] string)
         if parts.len() == 1 && parts[0].eq_ignore_ascii_case("TRIM") && !has_distinct {
-            let mut trim_fn: Option<&str> = None;
-            let has_mode = matches!(
-                parser.peek(),
-                Some(Token::Identifier(id))
-                    if id.eq_ignore_ascii_case("LEADING")
+            let trim_mode_fn = match (parser.peek(), parser.peek_at(1)) {
+                (Some(Token::Identifier(id)), Some(next))
+                    if (id.eq_ignore_ascii_case("LEADING")
                         || id.eq_ignore_ascii_case("TRAILING")
-                        || id.eq_ignore_ascii_case("BOTH")
-            );
-            let mut mode_consumed = false;
-            if has_mode {
-                // Only treat LEADING/TRAILING/BOTH as a trim direction when followed by FROM or `<expr> FROM`
-                let saved = parser.save();
-                if let Some(Token::Identifier(id)) = parser.next().cloned() {
-                    if parser.at_keyword(Keyword::From) {
-                        let _ = parser.next();
-                        let target = parse_expr(parser)?;
-                        parser.expect_rparen()?;
-                        let fn_name = if id.eq_ignore_ascii_case("LEADING") {
-                            "LTRIM"
-                        } else if id.eq_ignore_ascii_case("TRAILING") {
-                            "RTRIM"
-                        } else {
-                            "TRIM"
-                        };
-                        let call_expr = Expr::FunctionCall {
-                            name: fn_name.to_string(),
-                            args: vec![target],
-                            within_group: None,
-                        };
-                        return parse_chained_type_methods(parser, call_expr, true);
-                    }
-                    if let Ok(chars_expr) = parse_expr(parser) {
-                        if parser.at_keyword(Keyword::From) {
-                            let _ = parser.next();
-                            let target = parse_expr(parser)?;
-                            parser.expect_rparen()?;
-                            let fn_name = if id.eq_ignore_ascii_case("LEADING") {
-                                "LTRIM"
-                            } else if id.eq_ignore_ascii_case("TRAILING") {
-                                "RTRIM"
-                            } else {
-                                "TRIM"
-                            };
-                            let call_expr = Expr::FunctionCall {
-                                name: fn_name.to_string(),
-                                args: vec![target, chars_expr],
-                                within_group: None,
-                            };
-                            return parse_chained_type_methods(parser, call_expr, true);
-                        }
+                        || id.eq_ignore_ascii_case("BOTH"))
+                        && !matches!(next, Token::RParen | Token::Comma) =>
+                {
+                    if id.eq_ignore_ascii_case("LEADING") {
+                        Some("LTRIM")
+                    } else if id.eq_ignore_ascii_case("TRAILING") {
+                        Some("RTRIM")
+                    } else {
+                        Some("TRIM")
                     }
                 }
-                parser.restore(saved);
-                mode_consumed = false;
-                trim_fn = None;
+                _ => None,
+            };
+            if let Some(mode_fn) = trim_mode_fn {
+                // Consume direction keyword (`LEADING` / `TRAILING` / `BOTH`).
+                let _ = parser.next();
+                if parser.at_keyword(Keyword::From) {
+                    let _ = parser.next();
+                    let target = parse_expr(parser)?;
+                    parser.expect_rparen()?;
+                    let call_expr = Expr::FunctionCall {
+                        name: mode_fn.to_string(),
+                        args: vec![target],
+                        within_group: None,
+                    };
+                    return parse_chained_type_methods(parser, call_expr, true);
+                }
+                let chars_expr = parse_expr(parser)?;
+                parser.expect_keyword(Keyword::From)?;
+                let target = parse_expr(parser)?;
+                parser.expect_rparen()?;
+                let call_expr = Expr::FunctionCall {
+                    name: mode_fn.to_string(),
+                    args: vec![target, chars_expr],
+                    within_group: None,
+                };
+                return parse_chained_type_methods(parser, call_expr, true);
             }
-            if !mode_consumed && !matches!(parser.peek(), Some(Token::RParen)) {
-                let saved = parser.save();
-                if let Ok(first) = parse_expr(parser) {
-                    if parser.at_keyword(Keyword::From) {
-                        let _ = parser.next();
-                        let target = parse_expr(parser)?;
-                        parser.expect_rparen()?;
-                        let call_expr = Expr::FunctionCall {
-                            name: trim_fn.unwrap_or("TRIM").to_string(),
-                            args: vec![target, first],
-                            within_group: None,
-                        };
-                        return parse_chained_type_methods(parser, call_expr, true);
-                    }
+            // Single-pass parse for TRIM(expr), TRIM(chars FROM expr), and TRIM(a, b) —
+            // eliminates exponential O(2^d) backtracking on nested TRIM(...) calls.
+            if !matches!(parser.peek(), Some(Token::RParen)) {
+                let first = parse_expr(parser)?;
+                if parser.at_keyword(Keyword::From) {
+                    let _ = parser.next();
+                    let target = parse_expr(parser)?;
+                    parser.expect_rparen()?;
+                    let call_expr = Expr::FunctionCall {
+                        name: "TRIM".to_string(),
+                        args: vec![target, first],
+                        within_group: None,
+                    };
+                    return parse_chained_type_methods(parser, call_expr, true);
                 }
-                parser.restore(saved);
+                let mut args = vec![first];
+                while matches!(parser.peek(), Some(Token::Comma)) {
+                    let _ = parser.next();
+                    args.push(parse_expr(parser)?);
+                }
+                parser.expect_rparen()?;
+                let call_expr = Expr::FunctionCall {
+                    name: "TRIM".to_string(),
+                    args,
+                    within_group: None,
+                };
+                return parse_chained_type_methods(parser, call_expr, true);
             }
         }
         let args = if matches!(parser.peek(), Some(Token::Star)) {

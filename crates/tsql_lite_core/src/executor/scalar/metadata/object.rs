@@ -243,9 +243,9 @@ pub(crate) fn eval_object_id(
         return Ok(Value::Int((hasher.finish() as i32).abs()));
     }
 
-    // Check virtual tables (system views)
+    // Check virtual tables (system views) without building definitions or materializing rows.
     if (object_type.is_none() || matches!(object_type.as_deref(), Some("V" | "S" | "U")))
-        && crate::executor::metadata::resolve_virtual_table(schema, name, catalog, ctx).is_some()
+        && crate::executor::metadata::virtual_table_exists(schema, name)
     {
         // Assign a stable but fake ID for system objects if needed, or use a hashing scheme.
         // For now, let's use a simple deterministic hash of the name for virtual tables.

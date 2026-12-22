@@ -349,7 +349,7 @@ pub(crate) fn eval_datename(
         return Ok(Value::Null);
     }
     let date_str = date_val.to_string_value();
-    let (y, m, d, _, _, _) = parse_datetime_parts(&date_str, &ctx.options.dateformat)?;
+    let (y, m, d, h, mi, s) = parse_datetime_parts(&date_str, &ctx.options.dateformat)?;
 
     let result = match part.as_str() {
         "year" | "yy" | "yyyy" => format!("{}", y),
@@ -393,29 +393,10 @@ pub(crate) fn eval_datename(
             format!("{}", (days - jan1) + 1)
         }
         "quarter" | "qq" | "q" => format!("{}", ((m - 1) / 3 + 1)),
-        "hour" | "hh" => {
-            let time_part = date_str.split('T').nth(1).unwrap_or("00:00:00");
-            let hour: i32 = time_part
-                .split(':')
-                .next()
-                .unwrap_or("0")
-                .parse()
-                .unwrap_or(0);
-            format!("{}", hour)
-        }
-        "minute" | "mi" | "n" => {
-            let time_part = date_str.split('T').nth(1).unwrap_or("00:00:00");
-            let parts: Vec<&str> = time_part.split(':').collect();
-            let minute: i32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
-            format!("{}", minute)
-        }
-        "second" | "ss" | "s" => {
-            let time_part = date_str.split('T').nth(1).unwrap_or("00:00:00");
-            let parts: Vec<&str> = time_part.split(':').collect();
-            let second: i32 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
-            format!("{}", second)
-        }
-        "millisecond" | "ms" => "0".to_string(),
+        "hour" | "hh" => format!("{}", h),
+        "minute" | "mi" | "n" => format!("{}", mi),
+        "second" | "ss" | "s" => format!("{}", s),
+        "millisecond" | "ms" => format!("{}", extract_nanosecond(&date_val) / 1_000_000),
         _ => return Err(DbError::Execution(format!("unknown datepart '{}'", part))),
     };
 

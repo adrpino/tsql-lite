@@ -37,6 +37,8 @@ cargo bench -p tsql-lite-core --bench engine_bench -- --sample-count 10 --sample
 | `bench_23_window_with_scalar_subquery_500_rows` | 616.3 us | **630.1 us** | 640.3 us | 752 us |
 | `bench_24_query_cte_view_over_3000_rows` | 691.2 us | **740.9 us** | 734.6 us | 759 us |
 | `bench_25_btree_seek_range_10000_entries` | 457.2 ns | **520.2 ns** | 703.3 ns | 2.207 us |
+| `bench_26_parse_nested_trim_depth_16` | 5.124 us | **7.853 us** | 64.54 us | 566.1 us |
+| `bench_27_object_id_sys_columns_500_rows` | 269.6 us | **270.7 us** | 288.5 us | 440.4 us |
 
 ## Recent Optimization History (Before / After Medians)
 
@@ -57,3 +59,5 @@ cargo bench -p tsql-lite-core --bench engine_bench -- --sample-count 10 --sample
 | `v0.3.47` | `bench_23_window_with_scalar_subquery_500_rows` | 1.539 ms | 630.1 us | **2.44x** | Drop `window_context` on `RowContext::fork`, wrap `CteTable` in `Arc`, remove double subquery fork |
 | `v0.3.47` | `bench_24_query_cte_view_over_3000_rows` | 901.9 us | 740.9 us | **1.22x** | Read-only `try_execute_readonly_with_cte` skips `catalog`/`storage` `clone_boxed()` for CTE views & iTVFs |
 | `v0.3.47` | `bench_25_btree_seek_range_10000_entries` | 29.85 us | 520.2 ns | **57.4x** | Use `BTreeMap::range` instead of scanning the full B-tree |
+| `v0.3.48` | `bench_26_parse_nested_trim_depth_16` | 5.883 ms | 7.853 us | **749x** | Single-pass `TRIM(...)` parsing eliminates exponential O(2^d) backtracking |
+| `v0.3.48` | `bench_27_object_id_sys_columns_500_rows` | 394.6 us | 270.7 us | **1.46x** | `virtual_table_exists` skips both `TableDef` allocation and row materialization |

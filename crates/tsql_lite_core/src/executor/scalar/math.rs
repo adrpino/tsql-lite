@@ -154,45 +154,102 @@ pub(crate) fn eval_round(
         return Ok(Value::Null);
     }
 
-    let f = match &val {
-        Value::Decimal(raw, scale) => {
-            let divisor = 10f64.powi(*scale as i32);
-            *raw as f64 / divisor
+    let round_i128 = |raw: i128, drop_digits: i64, ty_name: &str| -> Result<i128, DbError> {
+        if drop_digits <= 0 {
+            return Ok(raw);
         }
-        Value::Float(bits) => f64::from_bits(*bits),
-        Value::TinyInt(v) => *v as f64,
-        Value::SmallInt(v) => *v as f64,
-        Value::Int(v) => *v as f64,
-        Value::BigInt(v) => *v as f64,
-        Value::Money(v) => *v as f64 / 10000.0,
-        Value::SmallMoney(v) => *v as f64 / 10000.0,
-        _ => {
-            return Err(DbError::Execution(
-                "ROUND requires a numeric argument".into(),
-            ))
+        if drop_digits >= 39 {
+            return Ok(0);
         }
-    };
-
-    let multiplier = 10f64.powi(precision);
-    let rounded = if truncate {
-        (f * multiplier).trunc() / multiplier
-    } else {
-        (f * multiplier).round() / multiplier
+        let divisor = 10_i128.pow(drop_digits as u32);
+        let mut quot = raw / divisor;
+        let rem = raw % divisor;
+        if !truncate && rem.unsigned_abs() >= (divisor / 2) as u128 {
+            if raw >= 0 {
+                quot += 1;
+            } else {
+                quot -= 1;
+            }
+        }
+        quot.checked_mul(divisor).ok_or_else(|| DbError::Custom {
+            class: 16,
+            number: 8115,
+            message: format!("Arithmetic overflow error converting expression to data type {ty_name}."),
+        })
     };
 
     match &val {
-        Value::Decimal(_raw, scale) => {
-            let result_raw = (rounded * 10f64.powi(*scale as i32)).round() as i128;
+        Value::Decimal(raw, scale) => {
+            let drop_digits = (*scale as i64) - (precision as i64);
+            let result_raw = round_i128(*raw, drop_digits, "numeric")?;
             Ok(Value::Decimal(result_raw, *scale))
         }
-        Value::Float(_) => Ok(Value::Float(rounded.to_bits())),
-        Value::Int(_) => Ok(Value::Int(rounded as i32)),
-        Value::BigInt(_) => Ok(Value::BigInt(rounded as i64)),
-        Value::TinyInt(_) => Ok(Value::TinyInt(rounded as u8)),
-        Value::SmallInt(_) => Ok(Value::SmallInt(rounded as i16)),
-        Value::Money(_) => Ok(Value::Money((rounded * 10000.0).round() as i128)),
-        Value::SmallMoney(_) => Ok(Value::SmallMoney((rounded * 10000.0).round() as i64)),
-        _ => Ok(Value::Float(rounded.to_bits())),
+        Value::Money(raw) => {
+            let drop_digits = 4i64 - (precision as i64);
+            let result_raw = round_i128(*raw, drop_digits, "money")?;
+            Ok(Value::Money(result_raw))
+        }
+        Value::SmallMoney(raw) => {
+            let drop_digits = 4i64 - (precision as i64);
+            let result_raw = round_i128(*raw as i128, drop_digits, "smallmoney")?;
+            let narrowed = i64::try_from(result_raw).map_err(|_| DbError::Custom {
+                class: 16,
+                number: 8115,
+                message: "Arithmetic overflow error converting expression to data type smallmoney."
+                    .into(),
+            })?;
+            Ok(Value::SmallMoney(narrowed))
+        }
+        Value::TinyInt(v) => {
+            let result_raw = round_i128(*v as i128, -(precision as i64), "int")?;
+            let narrowed = i32::try_from(result_raw).map_err(|_| DbError::Custom {
+                class: 16,
+                number: 8115,
+                message: "Arithmetic overflow error converting expression to data type int.".into(),
+            })?;
+            Ok(Value::Int(narrowed))
+        }
+        Value::SmallInt(v) => {
+            let result_raw = round_i128(*v as i128, -(precision as i64), "int")?;
+            let narrowed = i32::try_from(result_raw).map_err(|_| DbError::Custom {
+                class: 16,
+                number: 8115,
+                message: "Arithmetic overflow error converting expression to data type int.".into(),
+            })?;
+            Ok(Value::Int(narrowed))
+        }
+        Value::Int(v) => {
+            let result_raw = round_i128(*v as i128, -(precision as i64), "int")?;
+            let narrowed = i32::try_from(result_raw).map_err(|_| DbError::Custom {
+                class: 16,
+                number: 8115,
+                message: "Arithmetic overflow error converting expression to data type int.".into(),
+            })?;
+            Ok(Value::Int(narrowed))
+        }
+        Value::BigInt(v) => {
+            let result_raw = round_i128(*v as i128, -(precision as i64), "bigint")?;
+            let narrowed = i64::try_from(result_raw).map_err(|_| DbError::Custom {
+                class: 16,
+                number: 8115,
+                message: "Arithmetic overflow error converting expression to data type bigint."
+                    .into(),
+            })?;
+            Ok(Value::BigInt(narrowed))
+        }
+        Value::Float(bits) => {
+            let f = f64::from_bits(*bits);
+            let multiplier = 10f64.powi(precision);
+            let rounded = if truncate {
+                (f * multiplier).trunc() / multiplier
+            } else {
+                (f * multiplier).round() / multiplier
+            };
+            Ok(Value::Float(rounded.to_bits()))
+        }
+        _ => Err(DbError::Execution(
+            "ROUND requires a numeric argument".into(),
+        )),
     }
 }
 

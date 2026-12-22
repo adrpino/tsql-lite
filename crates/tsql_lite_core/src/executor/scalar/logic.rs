@@ -34,56 +34,36 @@ pub(crate) fn eval_coalesce(
         return Ok(Value::Null);
     }
     // SQL Server COALESCE returns the highest-precedence data type among all arguments;
-    // when an earlier NULL argument is a numeric column and the fallback is a string (e.g. ''),
-    // coerce the fallback to the numeric column's type.
+    // when an earlier NULL argument is numeric and the fallback is a string (e.g. '' or '10'),
+    // coerce the fallback to the highest numeric type (propagating conversion errors like Msg 245).
     if matches!(
         chosen,
         Value::Char(_) | Value::VarChar(_) | Value::NChar(_) | Value::NVarChar(_)
     ) {
-        if let Some(target_ty) = highest_numeric_arg_type(args, row) {
-            if let Ok(coerced) = crate::executor::value_ops::coerce_value_to_type_with_dateformat(
-                chosen.clone(),
+        if let Some(target_ty) = highest_numeric_arg_type(args, row, ctx) {
+            return crate::executor::value_ops::coerce_value_to_type_with_dateformat(
+                chosen,
                 &target_ty,
                 &ctx.options.dateformat,
-            ) {
-                return Ok(coerced);
-            }
+            );
         }
     }
     Ok(chosen)
 }
 
-fn highest_numeric_arg_type(args: &[Expr], row: &[ContextTable]) -> Option<crate::types::DataType> {
+fn highest_numeric_arg_type(
+    args: &[Expr],
+    row: &[ContextTable],
+    ctx: &ExecutionContext,
+) -> Option<crate::types::DataType> {
     let mut best: Option<crate::types::DataType> = None;
     for arg in args {
-        let col_ty = match arg {
-            Expr::Identifier(col) => row.iter().find_map(|ct| {
-                ct.table
-                    .columns
-                    .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(col))
-                    .map(|c| c.data_type.clone())
-            }),
-            Expr::QualifiedIdentifier(parts) if parts.len() >= 2 => {
-                let col = parts.last().unwrap();
-                let qual = &parts[parts.len() - 2];
-                row.iter().find_map(|ct| {
-                    if ct.alias.eq_ignore_ascii_case(qual)
-                        || ct.table.name.eq_ignore_ascii_case(qual)
-                    {
-                        ct.table
-                            .columns
-                            .iter()
-                            .find(|c| c.name.eq_ignore_ascii_case(col))
-                            .map(|c| c.data_type.clone())
-                    } else {
-                        None
-                    }
-                })
-            }
-            _ => None,
+        let arg_ty = match arg {
+            Expr::Integer(_) => Some(crate::types::DataType::Int),
+            Expr::FloatLiteral(_) => Some(crate::types::DataType::Float),
+            other => declared_first_arg_type(other, row, ctx),
         };
-        if let Some(ty) = col_ty {
+        if let Some(ty) = arg_ty {
             if matches!(
                 ty,
                 crate::types::DataType::Bit
@@ -233,7 +213,13 @@ pub(crate) fn eval_iif(
         Value::BigInt(v) => v != 0,
         Value::TinyInt(v) => v != 0,
         Value::SmallInt(v) => v != 0,
-        _ => !condition.to_string_value().is_empty(),
+        _ => {
+            return Err(DbError::Custom {
+                class: 15,
+                number: 4145,
+                message: "An expression of non-boolean type specified in a context where a condition is expected.".into(),
+            });
+        }
     };
     if is_true {
         eval_expr(&args[1], row, ctx, catalog, storage, clock)

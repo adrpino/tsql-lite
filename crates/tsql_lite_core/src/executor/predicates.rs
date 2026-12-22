@@ -35,18 +35,17 @@ pub(crate) fn eval_case(
     for clause in when_clauses {
         let match_found = if let Some(ref op_val) = operand_val {
             let when_val = eval_expr(&clause.condition, row, ctx, catalog, storage, clock)?;
-            compare_bool(
-                op_val.clone(),
-                when_val,
-                |o| o == Ordering::Equal,
-                ctx.metadata.ansi_nulls,
-            )
+            if op_val.is_null() || when_val.is_null() {
+                !ctx.metadata.ansi_nulls && op_val.is_null() && when_val.is_null()
+            } else {
+                compare_values(op_val, &when_val) == Ordering::Equal
+            }
         } else {
             let cond = eval_expr(&clause.condition, row, ctx, catalog, storage, clock)?;
-            Value::Bit(truthy(&cond))
+            truthy(&cond)
         };
 
-        if let Value::Bit(true) = match_found {
+        if match_found {
             return eval_expr(&clause.result, row, ctx, catalog, storage, clock);
         }
     }
@@ -398,6 +397,29 @@ fn like_match_dp(
     dp[pn]
 }
 
+struct OuterRowGuard<'a, 'b> {
+    ctx: &'a mut ExecutionContext<'b>,
+    prev_window_context: Option<super::context::WindowContext>,
+}
+
+impl<'a, 'b> OuterRowGuard<'a, 'b> {
+    fn new(ctx: &'a mut ExecutionContext<'b>, row: &[ContextTable]) -> Self {
+        let prev_window_context = ctx.row.window_context.take();
+        ctx.row.outer_stack.push(row.to_vec());
+        Self {
+            ctx,
+            prev_window_context,
+        }
+    }
+}
+
+impl Drop for OuterRowGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.ctx.row.outer_stack.pop();
+        self.ctx.row.window_context = self.prev_window_context.take();
+    }
+}
+
 pub(crate) fn eval_scalar_subquery(
     stmt: &crate::ast::SelectStmt,
     row: &[ContextTable],
@@ -406,8 +428,9 @@ pub(crate) fn eval_scalar_subquery(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<Value, DbError> {
-    let mut sub_ctx = ctx.with_outer_row(row.to_vec());
-    let query_result = execute_subquery_select(stmt, &mut sub_ctx, catalog, storage, clock)?;
+    let guard = OuterRowGuard::new(ctx, row);
+    let query_result = execute_subquery_select(stmt, guard.ctx, catalog, storage, clock)?;
+    drop(guard);
 
     if query_result.columns.len() > 1 {
         return Err(DbError::Custom {
@@ -442,7 +465,7 @@ pub(crate) fn eval_exists(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<Value, DbError> {
-    let mut sub_ctx = ctx.with_outer_row(row.to_vec());
+    let guard = OuterRowGuard::new(ctx, row);
     let exists = if stmt.group_by.is_empty()
         && stmt.having.is_none()
         && stmt.set_op.is_none()
@@ -458,14 +481,15 @@ pub(crate) fn eval_exists(
             clock,
         };
         let query = RelationalQuery::from_ref(stmt);
-        let mut src = crate::executor::query::source::execute_source(&qe, &query, &mut sub_ctx)?;
+        let mut src = crate::executor::query::source::execute_source(&qe, &query, guard.ctx)?;
         src.iter
-            .next_row(&mut sub_ctx, catalog, storage, clock)?
+            .next_row(guard.ctx, catalog, storage, clock)?
             .is_some()
     } else {
-        let query_result = execute_subquery_select(stmt, &mut sub_ctx, catalog, storage, clock)?;
+        let query_result = execute_subquery_select(stmt, guard.ctx, catalog, storage, clock)?;
         !query_result.rows.is_empty()
     };
+    drop(guard);
     Ok(Value::Bit(if negated { !exists } else { exists }))
 }
 
@@ -496,8 +520,9 @@ pub(crate) fn eval_quantified_subquery(
     };
 
     let lhs_val = eval_expr(lhs_expr, row, ctx, catalog, storage, clock)?;
-    let mut sub_ctx = ctx.with_outer_row(row.to_vec());
-    let query_result = execute_subquery_select(stmt, &mut sub_ctx, catalog, storage, clock)?;
+    let guard = OuterRowGuard::new(ctx, row);
+    let query_result = execute_subquery_select(stmt, guard.ctx, catalog, storage, clock)?;
+    drop(guard);
 
     if query_result.rows.is_empty() {
         return Ok(Value::Bit(is_all));
@@ -542,8 +567,9 @@ pub(crate) fn eval_in_subquery(
 ) -> Result<Value, DbError> {
     let val = eval_expr(in_expr, row, ctx, catalog, storage, clock)?;
 
-    let mut sub_ctx = ctx.with_outer_row(row.to_vec());
-    let query_result = execute_subquery_select(stmt, &mut sub_ctx, catalog, storage, clock)?;
+    let guard = OuterRowGuard::new(ctx, row);
+    let query_result = execute_subquery_select(stmt, guard.ctx, catalog, storage, clock)?;
+    drop(guard);
 
     if query_result.rows.is_empty() {
         return Ok(Value::Bit(negated));
@@ -567,13 +593,7 @@ pub(crate) fn eval_in_subquery(
             continue;
         }
 
-        if compare_bool(
-            val.clone(),
-            subq_val.clone(),
-            |o| o == Ordering::Equal,
-            ctx.metadata.ansi_nulls,
-        ) == Value::Bit(true)
-        {
+        if compare_values(&val, subq_val) == Ordering::Equal {
             found = true;
             break;
         }

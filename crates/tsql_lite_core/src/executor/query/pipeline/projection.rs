@@ -21,6 +21,7 @@ pub(crate) fn execute_projection_stage(
     if !query.filter.group_by.is_empty()
         || !query.filter.grouping_sets.is_empty()
         || state.has_aggregate
+        || query.filter.having.is_some()
     {
         let group_executor = GroupExecutor {
             catalog: executor.catalog,

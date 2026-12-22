@@ -561,16 +561,38 @@ fn execute_subquery_select(
 }
 
 fn is_uncorrelated(stmt: &crate::ast::SelectStmt) -> bool {
-    // If it has NO FromNode, it's uncorrelated if selection/projection are uncorrelated.
-    if stmt.from_clause.is_none() {
-        return stmt
-            .projection
-            .iter()
-            .all(|i| is_expr_uncorrelated(&i.expr))
-            && stmt.selection.as_ref().is_none_or(is_expr_uncorrelated);
-    }
-    // For now, only literals are considered uncorrelated.
-    false
+    let crate::ast::SelectStmt {
+        from_clause,
+        applies,
+        projection,
+        into_table,
+        distinct: _,
+        top,
+        selection,
+        group_by,
+        having,
+        order_by,
+        offset,
+        fetch,
+        set_op,
+        extra,
+    } = stmt;
+    // Destructure every field so future SelectStmt additions cannot bypass this check.
+    // Only pure literal-only single-block SELECTs without FROM/APPLY/set_op/etc. are safe
+    // to cache in the batch-scoped subquery_cache.
+    from_clause.is_none()
+        && applies.is_empty()
+        && into_table.is_none()
+        && top.is_none()
+        && group_by.is_empty()
+        && having.is_none()
+        && order_by.is_empty()
+        && offset.is_none()
+        && fetch.is_none()
+        && set_op.is_none()
+        && extra.is_none()
+        && projection.iter().all(|i| is_expr_uncorrelated(&i.expr))
+        && selection.as_ref().is_none_or(is_expr_uncorrelated)
 }
 
 fn is_expr_uncorrelated(expr: &Expr) -> bool {
@@ -589,7 +611,10 @@ fn is_expr_uncorrelated(expr: &Expr) -> bool {
         | Expr::TryCast { expr, .. }
         | Expr::Convert { expr, .. }
         | Expr::TryConvert { expr, .. } => is_expr_uncorrelated(expr),
-        Expr::FunctionCall { args, .. } => args.iter().all(is_expr_uncorrelated),
+        // Never cache FunctionCall in the batch-scoped subquery_cache: zero-arg and
+        // side-effecting/volatile functions (NEWID, RAND, GETDATE, SCOPE_IDENTITY, UDFs, ...)
+        // must be evaluated freshly instead of replaying a cached result.
+        Expr::FunctionCall { .. } => false,
         _ => false,
     }
 }

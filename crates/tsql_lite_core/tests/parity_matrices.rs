@@ -4921,3 +4921,90 @@ fn matrix_24_general_dml_atomicity() {
         Some(1)
     );
 }
+
+// ============================================================================
+// MATRIX 25: Subquery cache purity & correlated clause guards
+//            (verified against live SQL Server 2019)
+// ============================================================================
+#[test]
+fn matrix_25_subquery_cache_purity() {
+    let engine = Engine::new();
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M25_T (Id INT PRIMARY KEY);
+         INSERT INTO dbo.M25_T VALUES (1), (2), (3);",
+    )
+    .unwrap();
+
+    // 1. NEWID() inside a scalar subquery must produce a distinct GUID per row (SQL Server 2019: 3/3).
+    let g = engine
+        .query(
+            "SELECT COUNT(DISTINCT G) AS DistinctGuids, COUNT(*) AS TotalRows
+             FROM (SELECT (SELECT NEWID()) AS G FROM dbo.M25_T) AS x;",
+        )
+        .unwrap();
+    assert_eq!(g.rows[0][0].to_integer_i64(), Some(3));
+    assert_eq!(g.rows[0][1].to_integer_i64(), Some(3));
+
+    // 2. Two separate SELECT (SELECT RAND()) statements in the same batch must not share a cached value.
+    let r_batch = engine
+        .execute_batch(
+            parse_batch(
+                "CREATE TABLE dbo.M25_R (R FLOAT NOT NULL);
+                 INSERT INTO dbo.M25_R VALUES ((SELECT RAND()));
+                 INSERT INTO dbo.M25_R VALUES ((SELECT RAND()));
+                 SELECT COUNT(DISTINCT R) AS DistinctRands FROM dbo.M25_R;",
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(r_batch.rows[0][0].to_integer_i64(), Some(2));
+
+    // 3. Subquery whose first branch has no FROM but whose UNION branch references outer columns
+    //    must NOT be cached across outer rows (SQL Server 2019: 0/1/0, 0/1/0, 1/0/0).
+    let u = engine
+        .query(
+            "SELECT Id,
+                    CASE WHEN EXISTS (SELECT 1 WHERE 1 = 0 UNION SELECT 1 WHERE t.Id = 2) THEN 1 ELSE 0 END AS ExistsHit2,
+                    CASE WHEN 2 IN (SELECT 99 UNION SELECT t.Id) THEN 1 ELSE 0 END AS InHit2,
+                    CASE WHEN EXISTS (SELECT 1 WHERE 1 = 0 UNION SELECT 1 WHERE t.Id = 1) THEN 1 ELSE 0 END AS ExistsHit1
+             FROM dbo.M25_T AS t
+             ORDER BY Id;",
+        )
+        .unwrap();
+    let rows: Vec<(i64, i64, i64, i64)> = u
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                r[0].to_integer_i64().unwrap(),
+                r[1].to_integer_i64().unwrap(),
+                r[2].to_integer_i64().unwrap(),
+                r[3].to_integer_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(rows, vec![(1, 0, 0, 1), (2, 1, 1, 0), (3, 0, 0, 0)]);
+
+    // 4. Correlated HAVING on a FROM-less subquery must not be cached across outer rows.
+    let h = engine
+        .query(
+            "SELECT Id, (SELECT 1 HAVING t.Id = 2) AS Hit
+             FROM dbo.M25_T AS t
+             ORDER BY Id;",
+        )
+        .unwrap();
+    assert!(h.rows[0][1].is_null());
+    assert_eq!(h.rows[1][1].to_integer_i64(), Some(1));
+    assert!(h.rows[2][1].is_null());
+
+    // 5. Pure literal-only subqueries continue to evaluate properly.
+    let lit = engine
+        .query("SELECT Id, (SELECT 1 + 2) AS Three FROM dbo.M25_T ORDER BY Id;")
+        .unwrap();
+    assert_eq!(lit.rows.len(), 3);
+    for row in &lit.rows {
+        assert_eq!(row[1].to_integer_i64(), Some(3));
+    }
+}

@@ -362,6 +362,8 @@ impl<'a> GroupExecutor<'a> {
             &projection,
             &group_by,
             having.as_ref(),
+            source_shape.map(Vec::as_slice),
+            &ctx.row.outer_stack,
         )?;
         if rows.is_empty() {
             if let Some(shape) = source_shape {

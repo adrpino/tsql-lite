@@ -603,7 +603,50 @@ fn is_datepart_unit_first_arg(fn_name: &str) -> bool {
     )
 }
 
-fn validate_grouped_expr(expr: &Expr, group_by: &[Expr]) -> Result<(), DbError> {
+fn shape_has_col(shape: &[crate::executor::model::ContextTable], expr: &Expr) -> bool {
+    match expr {
+        Expr::Identifier(col) if !col.starts_with('@') => shape.iter().any(|ct| {
+            ct.table
+                .columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(col))
+        }),
+        Expr::QualifiedIdentifier(parts) if parts.len() >= 2 => {
+            let tbl = &parts[parts.len() - 2];
+            let col = &parts[parts.len() - 1];
+            shape.iter().any(|ct| {
+                (ct.alias.eq_ignore_ascii_case(tbl) || ct.table.name.eq_ignore_ascii_case(tbl))
+                    && ct
+                        .table
+                        .columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(col))
+            })
+        }
+        _ => false,
+    }
+}
+
+fn is_outer_correlated_ref(
+    expr: &Expr,
+    inner_shape: Option<&[crate::executor::model::ContextTable]>,
+    outer_stack: &[crate::executor::model::JoinedRow],
+) -> bool {
+    if outer_stack.is_empty() {
+        return false;
+    }
+    if inner_shape.is_some_and(|s| shape_has_col(s, expr)) {
+        return false;
+    }
+    outer_stack.iter().rev().any(|outer| shape_has_col(outer, expr))
+}
+
+fn validate_grouped_expr(
+    expr: &Expr,
+    group_by: &[Expr],
+    inner_shape: Option<&[crate::executor::model::ContextTable]>,
+    outer_stack: &[crate::executor::model::JoinedRow],
+) -> Result<(), DbError> {
     if expr_matches_group_by(expr, group_by) {
         return Ok(());
     }
@@ -624,18 +667,26 @@ fn validate_grouped_expr(expr: &Expr, group_by: &[Expr]) -> Result<(), DbError> 
                 if skip_first && idx == 0 {
                     continue;
                 }
-                validate_grouped_expr(arg, group_by)?;
+                validate_grouped_expr(arg, group_by, inner_shape, outer_stack)?;
             }
             Ok(())
         }
-        Expr::Identifier(col) if !col.starts_with('@') => Err(custom_err(
-            16,
-            8120,
-            format!(
-                "Column '{col}' is invalid in the select list because it is not contained in either an aggregate function or the GROUP BY clause."
-            ),
-        )),
+        Expr::Identifier(col) if !col.starts_with('@') => {
+            if is_outer_correlated_ref(expr, inner_shape, outer_stack) {
+                return Ok(());
+            }
+            Err(custom_err(
+                16,
+                8120,
+                format!(
+                    "Column '{col}' is invalid in the select list because it is not contained in either an aggregate function or the GROUP BY clause."
+                ),
+            ))
+        }
         Expr::QualifiedIdentifier(parts) => {
+            if is_outer_correlated_ref(expr, inner_shape, outer_stack) {
+                return Ok(());
+            }
             let col = parts.join(".");
             Err(custom_err(
                 16,
@@ -646,8 +697,8 @@ fn validate_grouped_expr(expr: &Expr, group_by: &[Expr]) -> Result<(), DbError> 
             ))
         }
         Expr::Binary { left, right, .. } => {
-            validate_grouped_expr(left, group_by)?;
-            validate_grouped_expr(right, group_by)
+            validate_grouped_expr(left, group_by, inner_shape, outer_stack)?;
+            validate_grouped_expr(right, group_by, inner_shape, outer_stack)
         }
         Expr::Unary { expr, .. }
         | Expr::IsNull(expr)
@@ -655,18 +706,20 @@ fn validate_grouped_expr(expr: &Expr, group_by: &[Expr]) -> Result<(), DbError> 
         | Expr::Cast { expr, .. }
         | Expr::TryCast { expr, .. }
         | Expr::Convert { expr, .. }
-        | Expr::TryConvert { expr, .. } => validate_grouped_expr(expr, group_by),
+        | Expr::TryConvert { expr, .. } => {
+            validate_grouped_expr(expr, group_by, inner_shape, outer_stack)
+        }
         Expr::Between {
             expr, low, high, ..
         } => {
-            validate_grouped_expr(expr, group_by)?;
-            validate_grouped_expr(low, group_by)?;
-            validate_grouped_expr(high, group_by)
+            validate_grouped_expr(expr, group_by, inner_shape, outer_stack)?;
+            validate_grouped_expr(low, group_by, inner_shape, outer_stack)?;
+            validate_grouped_expr(high, group_by, inner_shape, outer_stack)
         }
         Expr::InList { expr, list, .. } => {
-            validate_grouped_expr(expr, group_by)?;
+            validate_grouped_expr(expr, group_by, inner_shape, outer_stack)?;
             for item in list {
-                validate_grouped_expr(item, group_by)?;
+                validate_grouped_expr(item, group_by, inner_shape, outer_stack)?;
             }
             Ok(())
         }
@@ -676,10 +729,10 @@ fn validate_grouped_expr(expr: &Expr, group_by: &[Expr]) -> Result<(), DbError> 
             escape,
             ..
         } => {
-            validate_grouped_expr(expr, group_by)?;
-            validate_grouped_expr(pattern, group_by)?;
+            validate_grouped_expr(expr, group_by, inner_shape, outer_stack)?;
+            validate_grouped_expr(pattern, group_by, inner_shape, outer_stack)?;
             if let Some(esc) = escape.as_deref() {
-                validate_grouped_expr(esc, group_by)?;
+                validate_grouped_expr(esc, group_by, inner_shape, outer_stack)?;
             }
             Ok(())
         }
@@ -689,14 +742,14 @@ fn validate_grouped_expr(expr: &Expr, group_by: &[Expr]) -> Result<(), DbError> 
             else_result,
         } => {
             if let Some(op) = operand.as_deref() {
-                validate_grouped_expr(op, group_by)?;
+                validate_grouped_expr(op, group_by, inner_shape, outer_stack)?;
             }
             for wc in when_clauses {
-                validate_grouped_expr(&wc.condition, group_by)?;
-                validate_grouped_expr(&wc.result, group_by)?;
+                validate_grouped_expr(&wc.condition, group_by, inner_shape, outer_stack)?;
+                validate_grouped_expr(&wc.result, group_by, inner_shape, outer_stack)?;
             }
             if let Some(el) = else_result.as_deref() {
-                validate_grouped_expr(el, group_by)?;
+                validate_grouped_expr(el, group_by, inner_shape, outer_stack)?;
             }
             Ok(())
         }
@@ -705,16 +758,20 @@ fn validate_grouped_expr(expr: &Expr, group_by: &[Expr]) -> Result<(), DbError> 
 }
 
 /// Validates SQL Server GROUP BY / aggregate nesting rules (Msg 130 & Msg 8120).
+/// Correlated outer-scope references (present in `outer_stack` and absent from `inner_shape`)
+/// are treated as constant across the inner group, matching SQL Server.
 pub(crate) fn validate_grouped_query(
     projection: &[SelectItem],
     group_by: &[Expr],
     having: Option<&Expr>,
+    inner_shape: Option<&[crate::executor::model::ContextTable]>,
+    outer_stack: &[crate::executor::model::JoinedRow],
 ) -> Result<(), DbError> {
     for item in projection {
-        validate_grouped_expr(&item.expr, group_by)?;
+        validate_grouped_expr(&item.expr, group_by, inner_shape, outer_stack)?;
     }
     if let Some(h) = having {
-        validate_grouped_expr(h, group_by)?;
+        validate_grouped_expr(h, group_by, inner_shape, outer_stack)?;
     }
     Ok(())
 }

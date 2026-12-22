@@ -343,8 +343,8 @@ fn named_window_clause_supports_over_name_and_inheritance() {
         vec![
             Value::VarChar("A".into()),
             Value::Int(1),
-            Value::BigInt(60),
-            Value::BigInt(10),
+            Value::Int(60),
+            Value::Int(10),
             Value::Int(3)
         ]
     );
@@ -353,8 +353,8 @@ fn named_window_clause_supports_over_name_and_inheritance() {
         vec![
             Value::VarChar("A".into()),
             Value::Int(2),
-            Value::BigInt(60),
-            Value::BigInt(30),
+            Value::Int(60),
+            Value::Int(30),
             Value::Int(2)
         ]
     );
@@ -363,8 +363,8 @@ fn named_window_clause_supports_over_name_and_inheritance() {
         vec![
             Value::VarChar("A".into()),
             Value::Int(3),
-            Value::BigInt(60),
-            Value::BigInt(60),
+            Value::Int(60),
+            Value::Int(60),
             Value::Int(1)
         ]
     );
@@ -373,8 +373,8 @@ fn named_window_clause_supports_over_name_and_inheritance() {
         vec![
             Value::VarChar("B".into()),
             Value::Int(1),
-            Value::BigInt(20),
-            Value::BigInt(5),
+            Value::Int(20),
+            Value::Int(5),
             Value::Int(2)
         ]
     );
@@ -383,8 +383,8 @@ fn named_window_clause_supports_over_name_and_inheritance() {
         vec![
             Value::VarChar("B".into()),
             Value::Int(2),
-            Value::BigInt(20),
-            Value::BigInt(20),
+            Value::Int(20),
+            Value::Int(20),
             Value::Int(1)
         ]
     );

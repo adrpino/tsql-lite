@@ -199,7 +199,7 @@ fn test_sum_aggregate() {
     exec(&mut engine, "INSERT INTO dbo.t (val) VALUES (20)");
     exec(&mut engine, "INSERT INTO dbo.t (val) VALUES (30)");
     let r = query(&mut engine, "SELECT SUM(val) AS total FROM dbo.t");
-    assert_eq!(r.rows[0][0], Value::BigInt(60));
+    assert_eq!(r.rows[0][0], Value::Int(60));
 }
 
 #[test]
@@ -284,9 +284,9 @@ fn test_sum_group_by() {
     );
     assert_eq!(r.rows.len(), 2);
     assert_eq!(r.rows[0][0], Value::VarChar("A".to_string()));
-    assert_eq!(r.rows[0][1], Value::BigInt(30));
+    assert_eq!(r.rows[0][1], Value::Int(30));
     assert_eq!(r.rows[1][0], Value::VarChar("B".to_string()));
-    assert_eq!(r.rows[1][1], Value::BigInt(5));
+    assert_eq!(r.rows[1][1], Value::Int(5));
 }
 
 #[test]

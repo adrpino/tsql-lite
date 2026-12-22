@@ -338,18 +338,44 @@ fn eval_expr_inner(
                     return Ok(Value::Bit(b));
                 }
             }
+            let (lv, rv) = if matches!(
+                op,
+                crate::ast::BinaryOp::Eq
+                    | crate::ast::BinaryOp::NotEq
+                    | crate::ast::BinaryOp::Gt
+                    | crate::ast::BinaryOp::Lt
+                    | crate::ast::BinaryOp::Gte
+                    | crate::ast::BinaryOp::Lte
+            ) {
+                crate::executor::operators::coerce_mixed_numeric_strings(lv, rv)?
+            } else {
+                (lv, rv)
+            };
             let (l_meta, r_meta) = if matches!(
                 op,
                 crate::ast::BinaryOp::Add
                     | crate::ast::BinaryOp::Subtract
                     | crate::ast::BinaryOp::Multiply
                     | crate::ast::BinaryOp::Divide
+                    | crate::ast::BinaryOp::Modulo
             ) && (matches!(&lv, Value::Decimal(_, _))
                 || matches!(&rv, Value::Decimal(_, _)))
             {
+                let lm =
+                    crate::executor::decimal_precision::infer_decimal_precision(left, row, ctx);
+                let rm =
+                    crate::executor::decimal_precision::infer_decimal_precision(right, row, ctx);
+                let l_str = matches!(
+                    &lv,
+                    Value::Char(_) | Value::VarChar(_) | Value::NChar(_) | Value::NVarChar(_)
+                );
+                let r_str = matches!(
+                    &rv,
+                    Value::Char(_) | Value::VarChar(_) | Value::NChar(_) | Value::NVarChar(_)
+                );
                 (
-                    crate::executor::decimal_precision::infer_decimal_precision(left, row, ctx),
-                    crate::executor::decimal_precision::infer_decimal_precision(right, row, ctx),
+                    if l_str { rm } else { lm },
+                    if r_str { lm } else { rm },
                 )
             } else {
                 (None, None)

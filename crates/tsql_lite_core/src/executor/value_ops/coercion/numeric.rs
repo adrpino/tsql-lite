@@ -606,6 +606,17 @@ pub fn parse_numeric_literal(s: &str) -> Result<Value, DbError> {
         return parse_decimal_string(trimmed, scale);
     }
 
+    let abs_digits = trimmed
+        .strip_prefix('+')
+        .or_else(|| trimmed.strip_prefix('-'))
+        .unwrap_or(trimmed);
+    if !abs_digits.is_empty()
+        && abs_digits.len() <= 38
+        && abs_digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return parse_decimal_string(trimmed, 0);
+    }
+
     let f = trimmed
         .parse::<f64>()
         .map_err(|_| DbError::Execution(format!("invalid float literal '{}'", s)))?;

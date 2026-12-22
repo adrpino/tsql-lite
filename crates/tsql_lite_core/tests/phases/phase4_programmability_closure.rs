@@ -124,7 +124,7 @@ fn test_scalar_udf_in_select() {
     ",
     );
     let r = query(&mut e, "SELECT dbo.add1(5) AS v");
-    assert_eq!(r.rows[0][0], Value::BigInt(6));
+    assert_eq!(r.rows[0][0], Value::Int(6));
 }
 
 #[test]

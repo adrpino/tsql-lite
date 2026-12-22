@@ -72,6 +72,7 @@ fn eval_having_expr(
                     | crate::ast::BinaryOp::Subtract
                     | crate::ast::BinaryOp::Multiply
                     | crate::ast::BinaryOp::Divide
+                    | crate::ast::BinaryOp::Modulo
             ) && (matches!(&lv, Value::Decimal(_, _))
                 || matches!(&rv, Value::Decimal(_, _)))
             {

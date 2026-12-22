@@ -217,8 +217,8 @@ fn test_multiple_ctes() {
 
     let r = query(&mut e, "WITH doubled AS (SELECT v, v * 2 AS v2 FROM t), tripled AS (SELECT v, v * 3 AS v3 FROM t) SELECT d.v, d.v2, t.v3 FROM doubled d INNER JOIN tripled t ON d.v = t.v ORDER BY d.v");
     assert_eq!(r.rows.len(), 3);
-    assert_eq!(r.rows[0][1], Value::BigInt(2));
-    assert_eq!(r.rows[0][2], Value::BigInt(3));
+    assert_eq!(r.rows[0][1], Value::Int(2));
+    assert_eq!(r.rows[0][2], Value::Int(3));
 }
 
 #[test]

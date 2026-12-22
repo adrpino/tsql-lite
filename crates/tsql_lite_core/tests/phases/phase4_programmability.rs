@@ -199,7 +199,7 @@ fn test_multiple_variables() {
         &mut e,
         "DECLARE @a INT = 3; DECLARE @b INT = 4; SELECT @a + @b AS val",
     );
-    assert_eq!(r.rows[0][0], Value::BigInt(7));
+    assert_eq!(r.rows[0][0], Value::Int(7));
 }
 
 #[test]

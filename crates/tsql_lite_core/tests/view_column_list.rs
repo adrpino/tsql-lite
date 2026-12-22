@@ -34,7 +34,7 @@ fn create_view_with_schemabinding_and_column_list() {
     let r = e
         .query("SELECT order_id, doubled_qty FROM dbo.v_orders")
         .unwrap();
-    assert_eq!(r.rows[0], vec![Value::Int(10), Value::BigInt(8)]);
+    assert_eq!(r.rows[0], vec![Value::Int(10), Value::Int(8)]);
 }
 
 #[test]

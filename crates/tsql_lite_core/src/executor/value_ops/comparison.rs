@@ -74,16 +74,17 @@ pub fn compare_values(a: &Value, b: &Value) -> Ordering {
 
         (ValueCategory::Decimal, ValueCategory::Decimal)
         | (ValueCategory::Decimal, ValueCategory::Integer)
-        | (ValueCategory::Integer, ValueCategory::Decimal) => {
-            let (a_dec, b_dec) = to_comparable_decimals(&a, &b);
-            a_dec.cmp(&b_dec)
+        | (ValueCategory::Integer, ValueCategory::Decimal)
+        | (ValueCategory::Money, ValueCategory::Decimal)
+        | (ValueCategory::Decimal, ValueCategory::Money) => {
+            let (ar, as_) = a.to_decimal_parts();
+            let (br, bs) = b.to_decimal_parts();
+            crate::executor::decimal_precision::compare_decimals_exact(ar, as_, br, bs)
         }
 
         (ValueCategory::Money, ValueCategory::Money)
         | (ValueCategory::Money, ValueCategory::Integer)
-        | (ValueCategory::Integer, ValueCategory::Money)
-        | (ValueCategory::Money, ValueCategory::Decimal)
-        | (ValueCategory::Decimal, ValueCategory::Money) => {
+        | (ValueCategory::Integer, ValueCategory::Money) => {
             let am = extract_money_raw(&a);
             let bm = extract_money_raw(&b);
             am.cmp(&bm)
@@ -272,8 +273,7 @@ fn compare_numeric_with_string(num: &Value, str_val: &Value) -> Ordering {
     if let Some((ar, as_)) = parse_string_as_numeric(&num_str) {
         let str_parsed = parse_string_as_numeric(&extract_string(str_val));
         if let Some((br, bs)) = str_parsed {
-            let (an, bn) = normalize_decimals(ar, as_, br, bs);
-            return an.cmp(&bn);
+            return crate::executor::decimal_precision::compare_decimals_exact(ar, as_, br, bs);
         }
     }
     num_str.cmp(&str_val.to_string_value())
@@ -326,27 +326,10 @@ fn extract_money_raw(v: &Value) -> i128 {
         Value::BigInt(v) => *v as i128 * 10000,
         Value::TinyInt(v) => *v as i128 * 10000,
         Value::SmallInt(v) => *v as i128 * 10000,
+        Value::Bit(true) => 10000,
+        Value::Bit(false) => 0,
         _ => 0,
     }
-}
-
-fn normalize_decimals(ar: i128, as_: u8, br: i128, bs: u8) -> (i128, i128) {
-    let max_scale = as_.max(bs);
-    let an = rescale_raw(ar, as_, max_scale);
-    let bn = rescale_raw(br, bs, max_scale);
-    (an, bn)
-}
-
-fn to_comparable_decimals(a: &Value, b: &Value) -> (i128, i128) {
-    let (ar, as_) = match a {
-        Value::Decimal(r, s) => (*r, *s),
-        _ => (a.to_integer_i64().unwrap_or(0) as i128, 0),
-    };
-    let (br, bs) = match b {
-        Value::Decimal(r, s) => (*r, *s),
-        _ => (b.to_integer_i64().unwrap_or(0) as i128, 0),
-    };
-    normalize_decimals(ar, as_, br, bs)
 }
 
 fn parse_string_as_numeric(input: &str) -> Option<(i128, u8)> {

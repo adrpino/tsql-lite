@@ -181,9 +181,34 @@ impl<'a> QueryExecutor<'a> {
         query: RelationalQuery<'_>,
         ctx: &mut ExecutionContext,
     ) -> Result<Vec<JoinedRow>, DbError> {
+        let top_spec = if query.sort.order_by.is_empty() {
+            query.pagination.top.as_deref().cloned()
+        } else {
+            None
+        };
         with_virtual_table_cache(ctx, |ctx| {
             let mut source_eval = source::execute_source(self, &query, ctx)?;
-            source_eval.materialize(ctx, self.catalog, self.storage, self.clock)
+            let mut rows = source_eval.materialize(ctx, self.catalog, self.storage, self.clock)?;
+            if let Some(ref top) = top_spec {
+                let top_val = crate::executor::evaluator::eval_expr(
+                    &top.value,
+                    &[],
+                    ctx,
+                    self.catalog,
+                    self.storage,
+                    self.clock,
+                )?;
+                let raw_n = top_val.to_integer_i64().unwrap_or(0).max(0) as usize;
+                let limit = if top.percent {
+                    ((rows.len() as f64) * (raw_n as f64) / 100.0).ceil() as usize
+                } else {
+                    raw_n
+                };
+                if limit < rows.len() {
+                    rows.truncate(limit);
+                }
+            }
+            Ok(rows)
         })
     }
 

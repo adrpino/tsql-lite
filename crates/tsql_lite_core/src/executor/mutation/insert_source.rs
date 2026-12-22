@@ -230,8 +230,8 @@ impl<'a> MutationExecutor<'a> {
         };
 
         if use_batch_validators {
-            // Validate all rows before mutating storage so a constraint failure on row K
-            // never leaves rows 0..K-1 committed (SQL Server statement atomicity).
+            // Validate uniqueness/checks and record self-referencing parent keys for every row
+            // first so child-before-parent multi-row INSERTs succeed atomically (SQL Server).
             for row in &rows {
                 if let Some(ref mut validator) = unique_batch {
                     validator.validate_and_record(table, self.storage, table_id, row)?;
@@ -247,9 +247,6 @@ impl<'a> MutationExecutor<'a> {
                         self.clock,
                     )?;
                 }
-                if let Some(ref validator) = fk_batch {
-                    validator.validate_row(row, self.storage)?;
-                }
                 if has_checks {
                     crate::executor::mutation::validation::enforce_checks_on_row(
                         table,
@@ -262,6 +259,11 @@ impl<'a> MutationExecutor<'a> {
                 }
                 if let Some(ref mut validator) = fk_batch {
                     validator.record_inserted_row(row);
+                }
+            }
+            if let Some(ref validator) = fk_batch {
+                for row in &rows {
+                    validator.validate_row(row, self.storage)?;
                 }
             }
         }

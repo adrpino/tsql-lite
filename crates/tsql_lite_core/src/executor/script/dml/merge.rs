@@ -248,7 +248,6 @@ impl<'a> ScriptExecutor<'a> {
         let affected_rows = inserted_rows_for_trigger.len()
             + updated_new_rows_for_trigger.len()
             + deleted_rows_for_trigger.len();
-        ctx.set_last_rowcount(affected_rows);
 
         let mut mut_exec = crate::executor::mutation::MutationExecutor {
             catalog: self.catalog,
@@ -286,6 +285,8 @@ impl<'a> ScriptExecutor<'a> {
                 ctx,
             )?;
         }
+        // Preserve MERGE's affected row count even when AFTER triggers run DML statements.
+        ctx.set_last_rowcount(affected_rows);
 
         if let Some(ref output) = stmt.output {
             let result = crate::executor::mutation::build_output_result_merge(

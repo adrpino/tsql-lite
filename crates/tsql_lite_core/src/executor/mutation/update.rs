@@ -17,8 +17,9 @@ use super::shared::{extract_output_source_context, rowcount_limit, visit_target_
 use super::validation::{
     apply_assignments, apply_staged_child_writes, collect_incoming_foreign_keys,
     collect_outgoing_foreign_keys, enforce_checks_on_row, enforce_outgoing_foreign_keys_on_update,
-    plan_foreign_keys_on_update_with_plan, validate_row_against_table, StagedChildWrite,
-    UniqueBatchValidator, UniqueIndexBatchValidator,
+    plan_foreign_keys_on_update_with_plan, validate_row_against_table,
+    validate_rows_unique_constraints_and_indexes, StagedChildWrite, UniqueBatchValidator,
+    UniqueIndexBatchValidator,
 };
 use super::MutationExecutor;
 
@@ -313,13 +314,11 @@ impl<'a> MutationExecutor<'a> {
         let has_unique_constraints = table.columns.iter().any(|c| c.unique)
             || !table.unique_constraints.is_empty()
             || table.columns.iter().filter(|c| c.primary_key).count() >= 2;
-        let mut unique_batch_validator = if has_unique_constraints {
-            Some(UniqueBatchValidator::new(&table, self.storage, table_id)?)
-        } else {
-            None
-        };
-        let mut unique_index_validator =
-            UniqueIndexBatchValidator::new(&table, self.catalog, self.storage, table_id)?;
+        let has_unique_indexes = self
+            .catalog
+            .get_indexes()
+            .iter()
+            .any(|i| i.table_id == table_id && i.is_unique);
         let table_indexes: Vec<u32> = self
             .catalog
             .get_indexes()
@@ -461,28 +460,122 @@ impl<'a> MutationExecutor<'a> {
                     self.clock,
                 )?;
             }
-            if let Some(ref mut validator) = unique_batch_validator {
-                validator.validate_and_record_update(
-                    &table,
-                    self.storage,
-                    table_id,
-                    stored_row,
-                    new_row,
-                    *idx,
-                )?;
-            }
-            if !unique_index_validator.is_empty() {
-                unique_index_validator.validate_and_record_update(
-                    &table,
-                    self.catalog,
-                    self.storage,
-                    table_id,
-                    stored_row,
-                    new_row,
-                    *idx,
-                    ctx,
-                    self.clock,
-                )?;
+        }
+
+        // Validate PK / UNIQUE constraints and unique indexes against the complete post-UPDATE
+        // rowset for multi-row updates so swapping keys (e.g. A <-> B) succeeds (SQL Server).
+        if has_unique_constraints || has_unique_indexes {
+            if staged_rows.len() == 1 {
+                let (idx, stored_row, new_row, _) = &staged_rows[0];
+                if has_unique_constraints {
+                    let mut v = UniqueBatchValidator::new(&table, self.storage, table_id)?;
+                    v.validate_and_record_update(
+                        &table,
+                        self.storage,
+                        table_id,
+                        stored_row,
+                        new_row,
+                        *idx,
+                    )?;
+                }
+                if has_unique_indexes {
+                    let mut v = UniqueIndexBatchValidator::new(
+                        &table,
+                        self.catalog,
+                        self.storage,
+                        table_id,
+                    )?;
+                    v.validate_and_record_update(
+                        &table,
+                        self.catalog,
+                        self.storage,
+                        table_id,
+                        stored_row,
+                        new_row,
+                        *idx,
+                        ctx,
+                        self.clock,
+                    )?;
+                }
+            } else if staged_rows.len() > 1 {
+                let mut key_cols: Vec<usize> = table
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.unique || c.primary_key)
+                    .map(|(i, _)| i)
+                    .collect();
+                for uq in &table.unique_constraints {
+                    for col_name in &uq.columns {
+                        if let Some(pos) = table
+                            .columns
+                            .iter()
+                            .position(|c| c.name.eq_ignore_ascii_case(col_name))
+                        {
+                            key_cols.push(pos);
+                        }
+                    }
+                }
+                for idx_def in self
+                    .catalog
+                    .get_indexes()
+                    .iter()
+                    .filter(|i| i.table_id == table_id && i.is_unique)
+                {
+                    for &cid in &idx_def.column_ids {
+                        if let Some(pos) = table.columns.iter().position(|c| c.id == cid) {
+                            key_cols.push(pos);
+                        }
+                    }
+                }
+                let any_key_changed = staged_rows.iter().any(|(_, old_r, new_r, _)| {
+                    key_cols.iter().any(|&ci| {
+                        crate::executor::value_ops::compare_values(
+                            &old_r.values[ci],
+                            &new_r.values[ci],
+                        ) != std::cmp::Ordering::Equal
+                    })
+                });
+                if any_key_changed {
+                    let mut overrides: std::collections::HashMap<usize, &crate::storage::StoredRow> =
+                        std::collections::HashMap::with_capacity(staged_rows.len());
+                    for (idx, _, new_r, _) in &staged_rows {
+                        overrides.insert(*idx, new_r);
+                    }
+                    let owned_rows: Vec<crate::storage::StoredRow>;
+                    let final_refs: Vec<&crate::storage::StoredRow> =
+                        if let Some(slice) = self.storage.get_table_slice(table_id) {
+                            slice
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, r)| {
+                                    let chosen = overrides.get(&i).copied().unwrap_or(r);
+                                    (!chosen.deleted).then_some(chosen)
+                                })
+                                .collect()
+                        } else {
+                            owned_rows = self
+                                .storage
+                                .scan_rows(table_id)?
+                                .collect::<Result<Vec<_>, DbError>>()?;
+                            owned_rows
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, r)| {
+                                    let chosen = overrides.get(&i).copied().unwrap_or(r);
+                                    (!chosen.deleted).then_some(chosen)
+                                })
+                                .collect()
+                        };
+                    validate_rows_unique_constraints_and_indexes(
+                        &table,
+                        self.catalog,
+                        self.storage,
+                        &final_refs,
+                        ctx,
+                        self.clock,
+                    )?;
+                }
             }
         }
 

@@ -5008,3 +5008,132 @@ fn matrix_25_subquery_cache_purity() {
         assert_eq!(row[1].to_integer_i64(), Some(3));
     }
 }
+
+// ============================================================================
+// MATRIX 26: Batch 1 — UPDATE TOP, TRUNCATE FK (4712), UNIQUE/PK swaps,
+//            MERGE AFTER-trigger @@ROWCOUNT, multi-row INSERT self-FK
+//            (verified 1:1 against live SQL Server 2019)
+// ============================================================================
+#[test]
+fn matrix_26_batch1_dml_keys_top_truncate_triggers() {
+    let engine = Engine::new();
+    let exec_err_number = |sql: &str| {
+        engine
+            .execute_batch(parse_batch(sql).unwrap())
+            .unwrap_err()
+            .number()
+    };
+
+    // 1. UPDATE TOP (1) and DELETE TOP (1) must limit affected rows.
+    let top_res = exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M26_Top (Id INT PRIMARY KEY, Val INT NOT NULL);
+         INSERT INTO dbo.M26_Top VALUES (1, 10), (2, 20), (3, 30);
+         UPDATE TOP (1) dbo.M26_Top SET Val = Val + 100 WHERE Id IN (1, 2);
+         SELECT @@ROWCOUNT AS upd_rc, SUM(Val) AS sum_val FROM dbo.M26_Top;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(top_res.rows[0][0].to_integer_i64(), Some(1));
+    assert_eq!(top_res.rows[0][1].to_integer_i64(), Some(160));
+
+    let del_top = exec_batch(
+        &engine,
+        "DELETE TOP (1) FROM dbo.M26_Top WHERE Id IN (1, 2);
+         SELECT @@ROWCOUNT AS del_rc, COUNT(*) AS rem FROM dbo.M26_Top;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(del_top.rows[0][0].to_integer_i64(), Some(1));
+    assert_eq!(del_top.rows[0][1].to_integer_i64(), Some(2));
+
+    // 2. TRUNCATE TABLE referenced by a FOREIGN KEY must fail with Msg 4712.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M26_TP (Id INT PRIMARY KEY);
+         CREATE TABLE dbo.M26_TC (PId INT REFERENCES dbo.M26_TP(Id));
+         INSERT INTO dbo.M26_TP VALUES (1);",
+    )
+    .unwrap();
+    assert_eq!(exec_err_number("TRUNCATE TABLE dbo.M26_TP;"), 4712);
+    assert_eq!(
+        engine.query("SELECT COUNT(*) FROM dbo.M26_TP;").unwrap().rows[0][0].to_integer_i64(),
+        Some(1)
+    );
+
+    // 3. Multi-row UPDATE swapping UNIQUE keys and composite PK keys must succeed.
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M26_Uq (Id INT PRIMARY KEY, Code VARCHAR(10) NOT NULL UNIQUE);
+         INSERT INTO dbo.M26_Uq VALUES (1, 'A'), (2, 'B'), (3, 'C');
+         UPDATE dbo.M26_Uq
+         SET Code = CASE WHEN Id = 1 THEN 'B' WHEN Id = 2 THEN 'A' ELSE Code END
+         WHERE Id IN (1, 2);",
+    )
+    .unwrap();
+    let uq_rows = engine
+        .query("SELECT Code FROM dbo.M26_Uq ORDER BY Id;")
+        .unwrap();
+    assert_eq!(uq_rows.rows[0][0].to_string_value(), "B");
+    assert_eq!(uq_rows.rows[1][0].to_string_value(), "A");
+    assert_eq!(uq_rows.rows[2][0].to_string_value(), "C");
+
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M26_CPk (A INT NOT NULL, B INT NOT NULL, Val INT NOT NULL, PRIMARY KEY (A, B));
+         INSERT INTO dbo.M26_CPk VALUES (1, 1, 10), (1, 2, 20);
+         UPDATE dbo.M26_CPk SET B = CASE WHEN B = 1 THEN 2 ELSE 1 END;",
+    )
+    .unwrap();
+    let cpk_rows = engine
+        .query("SELECT B, Val FROM dbo.M26_CPk ORDER BY B;")
+        .unwrap();
+    assert_eq!(cpk_rows.rows[0][1].to_integer_i64(), Some(20));
+    assert_eq!(cpk_rows.rows[1][1].to_integer_i64(), Some(10));
+
+    // 4. MERGE @@ROWCOUNT must not be clobbered by AFTER triggers.
+    let m_rc = exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M26_MP (Id INT PRIMARY KEY, Val INT NOT NULL);
+         CREATE TABLE dbo.M26_Log (Evt VARCHAR(10) NOT NULL, RowId INT NOT NULL);
+         INSERT INTO dbo.M26_MP VALUES (1, 10), (2, 20), (3, 30);
+         GO
+         CREATE TRIGGER dbo.trg_M26_I ON dbo.M26_MP AFTER INSERT AS
+             INSERT INTO dbo.M26_Log SELECT 'I', Id FROM INSERTED;
+         GO
+         CREATE TRIGGER dbo.trg_M26_U ON dbo.M26_MP AFTER UPDATE AS
+             INSERT INTO dbo.M26_Log SELECT 'U', Id FROM INSERTED;
+         GO
+         CREATE TRIGGER dbo.trg_M26_D ON dbo.M26_MP AFTER DELETE AS
+             INSERT INTO dbo.M26_Log SELECT 'D', Id FROM DELETED;
+         GO
+         MERGE dbo.M26_MP t
+         USING (VALUES (1, 11), (4, 44)) s(Id, Val)
+         ON t.Id = s.Id
+         WHEN MATCHED THEN UPDATE SET t.Val = s.Val
+         WHEN NOT MATCHED THEN INSERT (Id, Val) VALUES (s.Id, s.Val)
+         WHEN NOT MATCHED BY SOURCE AND t.Id = 3 THEN DELETE;
+         SELECT @@ROWCOUNT AS rc, (SELECT COUNT(*) FROM dbo.M26_Log) AS log_cnt;",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(m_rc.rows[0][0].to_integer_i64(), Some(3));
+    assert_eq!(m_rc.rows[0][1].to_integer_i64(), Some(3));
+
+    // 5. Multi-row INSERT with child-before-parent self-referencing FK succeeds; dangling fails (547).
+    exec_batch(
+        &engine,
+        "CREATE TABLE dbo.M26_Self (Id INT PRIMARY KEY, ParentId INT NULL REFERENCES dbo.M26_Self(Id));
+         INSERT INTO dbo.M26_Self VALUES (1, NULL);
+         INSERT INTO dbo.M26_Self VALUES (3, 2), (2, 1);",
+    )
+    .unwrap();
+    assert_eq!(
+        engine.query("SELECT COUNT(*) FROM dbo.M26_Self;").unwrap().rows[0][0].to_integer_i64(),
+        Some(3)
+    );
+    assert_eq!(
+        exec_err_number("INSERT INTO dbo.M26_Self VALUES (4, 999);"),
+        547
+    );
+}

@@ -199,3 +199,126 @@ fn test_first_last_value() {
     assert_eq!(r.rows[2][2], Value::VarChar("C".to_string()));
 }
 
+#[test]
+fn test_rows_frame_preceding_and_following_bounds() {
+    let mut e = Engine::new();
+    exec(&mut e, "CREATE TABLE wf_bounds (id INT, v INT)");
+    exec(
+        &mut e,
+        "INSERT INTO wf_bounds VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+    );
+
+    // 2 PRECEDING AND 1 PRECEDING
+    let prec = query(
+        &mut e,
+        "SELECT id,
+                LAST_VALUE(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS lv,
+                FIRST_VALUE(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS fv,
+                SUM(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS sv,
+                COUNT(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS cv
+         FROM wf_bounds ORDER BY id",
+    );
+    assert_eq!(
+        prec.rows,
+        vec![
+            vec![Value::Int(1), Value::Null, Value::Null, Value::Null, Value::BigInt(0)],
+            vec![Value::Int(2), Value::Int(10), Value::Int(10), Value::Int(10), Value::BigInt(1)],
+            vec![Value::Int(3), Value::Int(20), Value::Int(10), Value::Int(30), Value::BigInt(2)],
+            vec![Value::Int(4), Value::Int(30), Value::Int(20), Value::Int(50), Value::BigInt(2)],
+        ]
+    );
+
+    // 1 FOLLOWING AND 2 FOLLOWING
+    let foll = query(
+        &mut e,
+        "SELECT id,
+                FIRST_VALUE(v) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS fv,
+                LAST_VALUE(v) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS lv,
+                SUM(v) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS sv,
+                COUNT(v) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS cv
+         FROM wf_bounds ORDER BY id",
+    );
+    assert_eq!(
+        foll.rows,
+        vec![
+            vec![Value::Int(1), Value::Int(20), Value::Int(30), Value::Int(50), Value::BigInt(2)],
+            vec![Value::Int(2), Value::Int(30), Value::Int(40), Value::Int(70), Value::BigInt(2)],
+            vec![Value::Int(3), Value::Int(40), Value::Int(40), Value::Int(40), Value::BigInt(1)],
+            vec![Value::Int(4), Value::Null, Value::Null, Value::Null, Value::BigInt(0)],
+        ]
+    );
+
+    // Single-bound ROWS 2 PRECEDING (implicit AND CURRENT ROW)
+    let single = query(
+        &mut e,
+        "SELECT id,
+                LAST_VALUE(v) OVER (ORDER BY id ROWS 2 PRECEDING) AS lv,
+                FIRST_VALUE(v) OVER (ORDER BY id ROWS 2 PRECEDING) AS fv
+         FROM wf_bounds ORDER BY id",
+    );
+    assert_eq!(
+        single.rows,
+        vec![
+            vec![Value::Int(1), Value::Int(10), Value::Int(10)],
+            vec![Value::Int(2), Value::Int(20), Value::Int(10)],
+            vec![Value::Int(3), Value::Int(30), Value::Int(10)],
+            vec![Value::Int(4), Value::Int(40), Value::Int(20)],
+        ]
+    );
+
+    // UNBOUNDED PRECEDING AND 1 PRECEDING
+    let unb_p = query(
+        &mut e,
+        "SELECT id,
+                LAST_VALUE(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS lv,
+                COUNT(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS cv
+         FROM wf_bounds ORDER BY id",
+    );
+    assert_eq!(
+        unb_p.rows,
+        vec![
+            vec![Value::Int(1), Value::Null, Value::BigInt(0)],
+            vec![Value::Int(2), Value::Int(10), Value::BigInt(1)],
+            vec![Value::Int(3), Value::Int(20), Value::BigInt(2)],
+            vec![Value::Int(4), Value::Int(30), Value::BigInt(3)],
+        ]
+    );
+
+    // 1 FOLLOWING AND UNBOUNDED FOLLOWING
+    let unb_f = query(
+        &mut e,
+        "SELECT id,
+                FIRST_VALUE(v) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS fv,
+                COUNT(v) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS cv
+         FROM wf_bounds ORDER BY id",
+    );
+    assert_eq!(
+        unb_f.rows,
+        vec![
+            vec![Value::Int(1), Value::Int(20), Value::BigInt(3)],
+            vec![Value::Int(2), Value::Int(30), Value::BigInt(2)],
+            vec![Value::Int(3), Value::Int(40), Value::BigInt(1)],
+            vec![Value::Int(4), Value::Null, Value::BigInt(0)],
+        ]
+    );
+
+    // 0 PRECEDING AND 0 FOLLOWING (exact current row)
+    let zero_win = query(
+        &mut e,
+        "SELECT id,
+                FIRST_VALUE(v) OVER (ORDER BY id ROWS BETWEEN 0 PRECEDING AND 0 FOLLOWING) AS fv,
+                LAST_VALUE(v) OVER (ORDER BY id ROWS BETWEEN 0 PRECEDING AND 0 FOLLOWING) AS lv
+         FROM wf_bounds ORDER BY id",
+    );
+    assert_eq!(
+        zero_win.rows,
+        vec![
+            vec![Value::Int(1), Value::Int(10), Value::Int(10)],
+            vec![Value::Int(2), Value::Int(20), Value::Int(20)],
+            vec![Value::Int(3), Value::Int(30), Value::Int(30)],
+            vec![Value::Int(4), Value::Int(40), Value::Int(40)],
+        ]
+    );
+}
+
+

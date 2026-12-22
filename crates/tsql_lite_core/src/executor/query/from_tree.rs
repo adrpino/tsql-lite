@@ -368,15 +368,14 @@ pub(crate) fn execute_from_clause_with_predicate(
 
             // Fallback to Nested Loop Join
             Ok(FromEval {
-                iter: Box::new(NestedLoopJoinIterator {
-                    left: left_eval.iter,
-                    right: right_eval.iter,
-                    current_left: None,
+                iter: Box::new(NestedLoopJoinIterator::new(
+                    left_eval.iter,
+                    right_eval.iter,
                     join_type,
-                    on: on.clone(),
-                    right_shape: right_eval.shape,
-                    matched_current_left: false,
-                }),
+                    on.clone(),
+                    left_eval.shape,
+                    right_eval.shape,
+                )),
                 shape,
                 enforced_predicates,
             })

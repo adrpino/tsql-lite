@@ -270,5 +270,89 @@ fn test_left_join_still_works() {
     assert_eq!(r.rows.len(), 4);
 }
 
+#[test]
+fn test_projected_order_by_decimal_float_money_expressions() {
+    let mut e = Engine::new();
+    exec(&mut e, "CREATE TABLE p_dec (price DECIMAL(10, 2))");
+    exec(
+        &mut e,
+        "INSERT INTO p_dec VALUES (2.50), (10.50), (-3.25), (-12.75)",
+    );
+
+    // GROUP BY without SELECT aggregate + ORDER BY -price
+    let r_dec = query(
+        &mut e,
+        "SELECT price FROM p_dec GROUP BY price ORDER BY -price",
+    );
+    let vals: Vec<String> = r_dec.rows.iter().map(|r| r[0].to_string_value()).collect();
+    assert_eq!(vals, vec!["10.50", "2.50", "-3.25", "-12.75"]);
+
+    // GROUP BY WITH SELECT aggregate + ORDER BY -price (hits apply_result_ordering directly)
+    let r_dec_agg = query(
+        &mut e,
+        "SELECT price, COUNT(*) AS c FROM p_dec GROUP BY price ORDER BY -price",
+    );
+    let vals_agg: Vec<String> = r_dec_agg
+        .rows
+        .iter()
+        .map(|r| r[0].to_string_value())
+        .collect();
+    assert_eq!(vals_agg, vec!["10.50", "2.50", "-3.25", "-12.75"]);
+
+    // ORDER BY ABS(price), price
+    let r_abs = query(
+        &mut e,
+        "SELECT price, COUNT(*) AS c FROM p_dec GROUP BY price ORDER BY ABS(price), price",
+    );
+    let vals_abs: Vec<String> = r_abs.rows.iter().map(|r| r[0].to_string_value()).collect();
+    assert_eq!(vals_abs, vec!["2.50", "-3.25", "10.50", "-12.75"]);
+
+    // ORDER BY price + 100.0
+    let r_add = query(
+        &mut e,
+        "SELECT price, COUNT(*) AS c FROM p_dec GROUP BY price ORDER BY price + 100.0",
+    );
+    let vals_add: Vec<String> = r_add.rows.iter().map(|r| r[0].to_string_value()).collect();
+    assert_eq!(vals_add, vec!["-12.75", "-3.25", "2.50", "10.50"]);
+
+    // FLOAT including whole numbers (must stay Float, not coerce to string or integer)
+    exec(&mut e, "CREATE TABLE p_flt (price FLOAT)");
+    exec(
+        &mut e,
+        "INSERT INTO p_flt VALUES (2.0), (10.0), (2.5), (-12.5)",
+    );
+    let r_flt = query(
+        &mut e,
+        "SELECT price, COUNT(*) AS c FROM p_flt GROUP BY price ORDER BY -price",
+    );
+    let vals_flt: Vec<String> = r_flt.rows.iter().map(|r| r[0].to_string_value()).collect();
+    assert_eq!(vals_flt, vec!["10", "2.5", "2", "-12.5"]);
+
+    // MONEY
+    exec(&mut e, "CREATE TABLE p_mny (price MONEY)");
+    exec(
+        &mut e,
+        "INSERT INTO p_mny VALUES (2.50), (10.50), (-3.25), (-12.75)",
+    );
+    let r_mny = query(
+        &mut e,
+        "SELECT price, COUNT(*) AS c FROM p_mny GROUP BY price ORDER BY -price",
+    );
+    let vals_mny: Vec<String> = r_mny.rows.iter().map(|r| r[0].to_string_value()).collect();
+    assert_eq!(vals_mny, vec!["$10.5000", "$2.5000", "-$3.2500", "-$12.7500"]);
+
+    // UNION + ORDER BY -price (exercises query/executor/mod.rs post_query ordering)
+    let r_union = query(
+        &mut e,
+        "SELECT price FROM p_dec WHERE price > 0 UNION SELECT price FROM p_dec WHERE price < 0 ORDER BY -price",
+    );
+    let vals_u: Vec<String> = r_union
+        .rows
+        .iter()
+        .map(|r| r[0].to_string_value())
+        .collect();
+    assert_eq!(vals_u, vec!["10.50", "2.50", "-3.25", "-12.75"]);
+}
+
 // ─── SET OPERATIONS ────────────────────────────────────────────────────
 

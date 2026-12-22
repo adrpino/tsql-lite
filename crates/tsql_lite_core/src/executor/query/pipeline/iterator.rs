@@ -96,8 +96,45 @@ pub struct NestedLoopJoinIterator {
     pub current_left: Option<JoinedRow>,
     pub join_type: JoinType,
     pub on: Option<Expr>,
+    pub left_shape: Vec<ContextTable>,
     pub right_shape: Vec<ContextTable>,
     pub matched_current_left: bool,
+    // Materialized right-side state (used for RIGHT / FULL OUTER JOIN so unmatched
+    // right rows are tracked and emitted even when the left input is empty).
+    right_materialized_done: bool,
+    right_materialized: Vec<JoinedRow>,
+    right_matched: Vec<bool>,
+    right_idx: usize,
+    finishing_right: bool,
+    finishing_idx: usize,
+}
+
+impl NestedLoopJoinIterator {
+    pub fn new(
+        left: Box<dyn RowIterator>,
+        right: Box<dyn RowIterator>,
+        join_type: JoinType,
+        on: Option<Expr>,
+        left_shape: Vec<ContextTable>,
+        right_shape: Vec<ContextTable>,
+    ) -> Self {
+        Self {
+            left,
+            right,
+            current_left: None,
+            join_type,
+            on,
+            left_shape,
+            right_shape,
+            matched_current_left: false,
+            right_materialized_done: false,
+            right_materialized: Vec::new(),
+            right_matched: Vec::new(),
+            right_idx: 0,
+            finishing_right: false,
+            finishing_idx: 0,
+        }
+    }
 }
 
 impl RowIterator for NestedLoopJoinIterator {
@@ -108,6 +145,90 @@ impl RowIterator for NestedLoopJoinIterator {
         storage: &dyn Storage,
         clock: &dyn Clock,
     ) -> Result<Option<JoinedRow>, DbError> {
+        let needs_unmatched_left =
+            self.join_type == JoinType::Left || self.join_type == JoinType::Full;
+        let needs_unmatched_right =
+            self.join_type == JoinType::Right || self.join_type == JoinType::Full;
+
+        if needs_unmatched_right {
+            if !self.right_materialized_done {
+                while let Some(right_row) = self.right.next_row(ctx, catalog, storage, clock)? {
+                    self.right_materialized.push(right_row);
+                    self.right_matched.push(false);
+                }
+                self.right_materialized_done = true;
+            }
+
+            if !self.finishing_right {
+                loop {
+                    if self.current_left.is_none() {
+                        self.current_left = self.left.next_row(ctx, catalog, storage, clock)?;
+                        if self.current_left.is_none() {
+                            self.finishing_right = true;
+                            break;
+                        }
+                        self.right_idx = 0;
+                        self.matched_current_left = false;
+                    }
+
+                    while self.right_idx < self.right_materialized.len() {
+                        let ri = self.right_idx;
+                        self.right_idx += 1;
+                        let right_row = &self.right_materialized[ri];
+                        let is_last_right = self.right_idx == self.right_materialized.len();
+                        let can_move_left =
+                            is_last_right && (self.matched_current_left || !needs_unmatched_left);
+                        let mut candidate = if can_move_left {
+                            let mut left_row = self.current_left.take().unwrap();
+                            left_row.reserve(right_row.len());
+                            left_row
+                        } else {
+                            let left_row = self.current_left.as_ref().unwrap();
+                            let mut buf = Vec::with_capacity(left_row.len() + right_row.len());
+                            buf.extend(left_row.iter().cloned());
+                            buf
+                        };
+                        candidate.extend(right_row.iter().cloned());
+
+                        let matches = if let Some(on_expr) = &self.on {
+                            eval_predicate(on_expr, &candidate, ctx, catalog, storage, clock)?
+                        } else {
+                            true
+                        };
+
+                        if matches {
+                            self.right_matched[ri] = true;
+                            self.matched_current_left = true;
+                            return Ok(Some(candidate));
+                        }
+                    }
+
+                    // Exhausted right side for current_left (may have been moved on last row)
+                    if let Some(left_row) = self.current_left.take() {
+                        if !self.matched_current_left && needs_unmatched_left {
+                            let mut candidate = left_row;
+                            candidate.extend(self.right_shape.iter().map(ContextTable::null_row));
+                            return Ok(Some(candidate));
+                        }
+                    }
+                }
+            }
+
+            // Finishing unmatched right-side rows (for RIGHT / FULL OUTER)
+            while self.finishing_idx < self.right_matched.len() {
+                let ri = self.finishing_idx;
+                self.finishing_idx += 1;
+                if !self.right_matched[ri] {
+                    let mut candidate: JoinedRow =
+                        self.left_shape.iter().map(ContextTable::null_row).collect();
+                    candidate.extend(self.right_materialized[ri].clone());
+                    return Ok(Some(candidate));
+                }
+            }
+
+            return Ok(None);
+        }
+
         loop {
             if self.current_left.is_none() {
                 self.current_left = self.left.next_row(ctx, catalog, storage, clock)?;
@@ -138,9 +259,7 @@ impl RowIterator for NestedLoopJoinIterator {
 
             // Exhausted right side for current_left
             let left_row = self.current_left.take().unwrap();
-            if !self.matched_current_left
-                && (self.join_type == JoinType::Left || self.join_type == JoinType::Full)
-            {
+            if !self.matched_current_left && needs_unmatched_left {
                 let mut candidate = left_row;
                 candidate.extend(self.right_shape.iter().map(ContextTable::null_row));
                 return Ok(Some(candidate));
@@ -152,6 +271,10 @@ impl RowIterator for NestedLoopJoinIterator {
         self.left.reset()?;
         self.current_left = None;
         self.matched_current_left = false;
+        self.right_idx = 0;
+        self.finishing_right = false;
+        self.finishing_idx = 0;
+        self.right_matched.fill(false);
         Ok(())
     }
 }

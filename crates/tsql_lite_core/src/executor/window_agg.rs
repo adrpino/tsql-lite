@@ -540,21 +540,38 @@ fn resolve_bound(
     units: WindowFrameUnits,
 ) -> usize {
     match units {
-        WindowFrameUnits::Rows => match bound {
-            WindowFrameBound::UnboundedPreceding => 0,
-            WindowFrameBound::Preceding(n) => current_idx.saturating_sub(n.unwrap_or(0) as usize),
-            WindowFrameBound::CurrentRow => {
-                if is_end {
-                    current_idx + 1
-                } else {
-                    current_idx
+        WindowFrameUnits::Rows => {
+            let i = current_idx as i128;
+            let len = partition_len as i128;
+            let raw = match bound {
+                WindowFrameBound::UnboundedPreceding => 0,
+                WindowFrameBound::Preceding(n) => {
+                    let delta = i128::from(n.unwrap_or(0));
+                    if is_end {
+                        i - delta + 1
+                    } else {
+                        i - delta
+                    }
                 }
-            }
-            WindowFrameBound::Following(n) => current_idx
-                .saturating_add(n.unwrap_or(0) as usize)
-                .saturating_add(1),
-            WindowFrameBound::UnboundedFollowing => partition_len,
-        },
+                WindowFrameBound::CurrentRow => {
+                    if is_end {
+                        i + 1
+                    } else {
+                        i
+                    }
+                }
+                WindowFrameBound::Following(n) => {
+                    let delta = i128::from(n.unwrap_or(0));
+                    if is_end {
+                        i + delta + 1
+                    } else {
+                        i + delta
+                    }
+                }
+                WindowFrameBound::UnboundedFollowing => len,
+            };
+            raw.clamp(0, len) as usize
+        }
         WindowFrameUnits::Range | WindowFrameUnits::Groups => match bound {
             WindowFrameBound::UnboundedPreceding => 0,
             WindowFrameBound::UnboundedFollowing => partition_len,
@@ -573,5 +590,51 @@ fn resolve_bound(
                 }
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows_between(b1: WindowFrameBound, b2: WindowFrameBound) -> Option<WindowFrame> {
+        Some(WindowFrame {
+            units: WindowFrameUnits::Rows,
+            extent: WindowFrameExtent::Between(b1, b2),
+        })
+    }
+
+    #[test]
+    fn test_resolve_frame_bounds_rows_preceding_and_following() {
+        let peers = vec![(0, 1), (1, 2), (2, 3), (3, 4)];
+        let f_prec = rows_between(
+            WindowFrameBound::Preceding(Some(2)),
+            WindowFrameBound::Preceding(Some(1)),
+        );
+        let got_prec: Vec<(usize, usize)> = (0..4)
+            .map(|i| resolve_frame_bounds(4, i, &peers, &f_prec, &[]))
+            .collect();
+        assert_eq!(got_prec, vec![(0, 0), (0, 1), (0, 2), (1, 3)]);
+
+        let f_foll = rows_between(
+            WindowFrameBound::Following(Some(1)),
+            WindowFrameBound::Following(Some(2)),
+        );
+        let got_foll: Vec<(usize, usize)> = (0..4)
+            .map(|i| resolve_frame_bounds(4, i, &peers, &f_foll, &[]))
+            .collect();
+        assert_eq!(got_foll, vec![(1, 3), (2, 4), (3, 4), (0, 0)]);
+
+        // Huge offset must clamp cleanly without overflow
+        let f_huge = rows_between(
+            WindowFrameBound::Preceding(Some(i64::MAX)),
+            WindowFrameBound::Following(Some(i64::MAX)),
+        );
+        assert_eq!(resolve_frame_bounds(4, 2, &peers, &f_huge, &[]), (0, 4));
+        let f_huge_p = rows_between(
+            WindowFrameBound::Preceding(Some(i64::MAX)),
+            WindowFrameBound::Preceding(Some(i64::MAX - 1)),
+        );
+        assert_eq!(resolve_frame_bounds(4, 2, &peers, &f_huge_p, &[]), (0, 0));
     }
 }

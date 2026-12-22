@@ -110,6 +110,8 @@ fn requires_pre_sort(
 ) -> bool {
     !query.sort.order_by.is_empty()
         && !has_aggregate
+        && query.filter.group_by.is_empty()
+        && query.filter.grouping_sets.is_empty()
         && query
             .sort
             .order_by

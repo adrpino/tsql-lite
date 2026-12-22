@@ -91,4 +91,146 @@ fn test_compare_numeric_with_string_order() {
     assert_eq!(res.rows[0][1], Value::Int(1));
 }
 
+#[test]
+fn test_non_equi_right_and_full_outer_join_preserve_unmatched_rows() {
+    let mut engine = Engine::new();
+    engine_exec(&mut engine, "CREATE TABLE ne_a (x INT NULL)");
+    engine_exec(&mut engine, "CREATE TABLE ne_b (y INT NULL)");
+    engine_exec(&mut engine, "CREATE TABLE ne_empty_x (x INT NULL)");
+    engine_exec(&mut engine, "CREATE TABLE ne_empty_y (y INT NULL)");
+    engine_exec(&mut engine, "INSERT INTO ne_a VALUES (10)");
+    engine_exec(&mut engine, "INSERT INTO ne_b VALUES (5), (20)");
+
+    // Basic non-equi RIGHT JOIN
+    let right = engine_exec(
+        &mut engine,
+        "SELECT a.x, b.y FROM ne_a a RIGHT JOIN ne_b b ON a.x < b.y ORDER BY b.y",
+    )
+    .unwrap();
+    assert_eq!(
+        right.rows,
+        vec![
+            vec![Value::Null, Value::Int(5)],
+            vec![Value::Int(10), Value::Int(20)],
+        ]
+    );
+
+    // Basic non-equi FULL OUTER JOIN
+    let full = engine_exec(
+        &mut engine,
+        "SELECT a.x, b.y FROM ne_a a FULL OUTER JOIN ne_b b ON a.x < b.y ORDER BY b.y",
+    )
+    .unwrap();
+    assert_eq!(
+        full.rows,
+        vec![
+            vec![Value::Null, Value::Int(5)],
+            vec![Value::Int(10), Value::Int(20)],
+        ]
+    );
+
+    // Both sides with unmatched rows and NULL keys (NULL < x is UNKNOWN)
+    engine_exec(&mut engine, "INSERT INTO ne_a VALUES (30), (NULL)");
+    engine_exec(&mut engine, "INSERT INTO ne_b VALUES (NULL)");
+
+    let right_nulls = engine_exec(
+        &mut engine,
+        "SELECT a.x, b.y FROM ne_a a RIGHT JOIN ne_b b ON a.x < b.y ORDER BY b.y, a.x",
+    )
+    .unwrap();
+    assert_eq!(
+        right_nulls.rows,
+        vec![
+            vec![Value::Null, Value::Null],
+            vec![Value::Null, Value::Int(5)],
+            vec![Value::Int(10), Value::Int(20)],
+        ]
+    );
+
+    let full_nulls = engine_exec(
+        &mut engine,
+        "SELECT a.x, b.y FROM ne_a a FULL OUTER JOIN ne_b b ON a.x < b.y ORDER BY b.y, a.x",
+    )
+    .unwrap();
+    assert_eq!(
+        full_nulls.rows,
+        vec![
+            vec![Value::Null, Value::Null],
+            vec![Value::Null, Value::Null],
+            vec![Value::Int(30), Value::Null],
+            vec![Value::Null, Value::Int(5)],
+            vec![Value::Int(10), Value::Int(20)],
+        ]
+    );
+
+    // Empty left side: RIGHT and FULL must still emit all right rows
+    let right_empty_l = engine_exec(
+        &mut engine,
+        "SELECT a.x, b.y FROM ne_empty_x a RIGHT JOIN ne_b b ON a.x < b.y ORDER BY b.y",
+    )
+    .unwrap();
+    assert_eq!(
+        right_empty_l.rows,
+        vec![
+            vec![Value::Null, Value::Null],
+            vec![Value::Null, Value::Int(5)],
+            vec![Value::Null, Value::Int(20)],
+        ]
+    );
+    let full_empty_l = engine_exec(
+        &mut engine,
+        "SELECT a.x, b.y FROM ne_empty_x a FULL OUTER JOIN ne_b b ON a.x < b.y ORDER BY b.y",
+    )
+    .unwrap();
+    assert_eq!(full_empty_l.rows, right_empty_l.rows);
+
+    // Empty right side: RIGHT emits 0 rows, FULL emits all left rows with NULL right
+    let right_empty_r = engine_exec(
+        &mut engine,
+        "SELECT a.x, b.y FROM ne_a a RIGHT JOIN ne_empty_y b ON a.x < b.y ORDER BY a.x",
+    )
+    .unwrap();
+    assert!(right_empty_r.rows.is_empty());
+
+    let full_empty_r = engine_exec(
+        &mut engine,
+        "SELECT a.x, b.y FROM ne_a a FULL OUTER JOIN ne_empty_y b ON a.x < b.y ORDER BY a.x",
+    )
+    .unwrap();
+    assert_eq!(
+        full_empty_r.rows,
+        vec![
+            vec![Value::Null, Value::Null],
+            vec![Value::Int(10), Value::Null],
+            vec![Value::Int(30), Value::Null],
+        ]
+    );
+
+    // Always-false non-equi predicate
+    let always_false_r = engine_exec(
+        &mut engine,
+        "SELECT a.x, b.y FROM ne_a a RIGHT JOIN ne_b b ON 1 = 0 ORDER BY b.y",
+    )
+    .unwrap();
+    assert_eq!(always_false_r.rows.len(), 3);
+    assert!(always_false_r.rows.iter().all(|r| r[0] == Value::Null));
+
+    // Re-execution inside a subquery / correlated loop exercises iterator reset()
+    engine_exec(&mut engine, "CREATE TABLE ne_outer (k INT)");
+    engine_exec(&mut engine, "INSERT INTO ne_outer VALUES (1), (2)");
+    let subq = engine_exec(
+        &mut engine,
+        "SELECT o.k, (SELECT COUNT(*) FROM ne_a a RIGHT JOIN ne_b b ON a.x < b.y AND o.k > 0) AS cnt FROM ne_outer o ORDER BY o.k",
+    )
+    .unwrap();
+    assert_eq!(
+        subq.rows,
+        vec![
+            vec![Value::Int(1), Value::BigInt(3)],
+            vec![Value::Int(2), Value::BigInt(3)],
+        ]
+    );
+}
+
+
 

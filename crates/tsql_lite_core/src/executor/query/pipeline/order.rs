@@ -5,7 +5,9 @@ use crate::types::Value;
 
 use crate::executor::context::ExecutionContext;
 use crate::executor::model::JoinedRow;
-use crate::executor::projection::resolve_projected_order_index_with_projection;
+use crate::executor::projection::{
+    resolve_projected_order_expr_index, resolve_projected_order_index_with_projection,
+};
 use crate::executor::query::plan::RelationalQuery;
 use crate::executor::value_ops;
 
@@ -107,20 +109,7 @@ fn rewrite_order_expr_against_projection(
     columns: &[String],
     projection: &[crate::ast::SelectItem],
 ) -> Option<usize> {
-    let target_label = match expr {
-        crate::ast::Expr::Identifier(name) => name.clone(),
-        crate::ast::Expr::QualifiedIdentifier(parts) => parts.last().cloned().unwrap_or_default(),
-        _ => crate::executor::projection::expr_label(expr),
-    };
-    if let Some(idx) = columns
-        .iter()
-        .position(|c| c.eq_ignore_ascii_case(&target_label))
-    {
-        return Some(idx);
-    }
-    projection.iter().position(|p| {
-        crate::executor::projection::expr_label(&p.expr).eq_ignore_ascii_case(&target_label)
-    })
+    resolve_projected_order_expr_index(columns, projection, expr)
 }
 
 fn eval_projected_order_expr(
@@ -192,8 +181,30 @@ fn value_to_literal_expr(val: &Value) -> crate::ast::Expr {
         Value::SmallInt(i) => crate::ast::Expr::Integer(*i as i64),
         Value::TinyInt(i) => crate::ast::Expr::Integer(*i as i64),
         Value::Bit(b) => crate::ast::Expr::Integer(i64::from(*b)),
+        Value::Decimal(raw, scale) => {
+            crate::ast::Expr::FloatLiteral(crate::types::format_decimal(*raw, *scale))
+        }
+        Value::Float(bits) => {
+            let f = f64::from_bits(*bits);
+            crate::ast::Expr::FloatLiteral(format!("{f:e}"))
+        }
+        Value::Money(raw) => crate::ast::Expr::Cast {
+            expr: Box::new(crate::ast::Expr::FloatLiteral(crate::types::format_decimal(
+                *raw, 4,
+            ))),
+            target: crate::ast::DataTypeSpec::Money,
+        },
+        Value::SmallMoney(raw) => crate::ast::Expr::Cast {
+            expr: Box::new(crate::ast::Expr::FloatLiteral(crate::types::format_decimal(
+                i128::from(*raw),
+                4,
+            ))),
+            target: crate::ast::DataTypeSpec::SmallMoney,
+        },
+        Value::Binary(b) | Value::VarBinary(b) => crate::ast::Expr::BinaryLiteral(b.clone()),
         Value::VarChar(s) | Value::Char(s) => crate::ast::Expr::String(s.clone()),
         Value::NVarChar(s) | Value::NChar(s) => crate::ast::Expr::UnicodeString(s.clone()),
+        Value::SqlVariant(inner) => value_to_literal_expr(inner),
         other => crate::ast::Expr::String(other.to_string_value()),
     }
 }
@@ -408,5 +419,44 @@ mod tests {
         let err = substitute_projected_order_expr(&bad, &cols, &proj, &row_null).unwrap_err();
         assert!(err.to_string().contains("invalid column in ORDER BY"));
         assert!(!err.to_string().contains("Maximum length is 128"));
+    }
+
+    #[test]
+    fn test_value_to_literal_expr_preserves_numeric_types() {
+        assert!(matches!(
+            value_to_literal_expr(&Value::Decimal(1050, 2)),
+            Expr::FloatLiteral(ref s) if s == "10.50"
+        ));
+        assert!(matches!(
+            value_to_literal_expr(&Value::Decimal(-1275, 2)),
+            Expr::FloatLiteral(ref s) if s == "-12.75"
+        ));
+        // Whole-number FLOAT must retain scientific notation so parse_numeric_literal yields Float
+        assert!(matches!(
+            value_to_literal_expr(&Value::Float(2.0f64.to_bits())),
+            Expr::FloatLiteral(ref s) if s.contains('e') || s.contains('E')
+        ));
+        assert!(matches!(
+            value_to_literal_expr(&Value::Money(105000)),
+            Expr::Cast {
+                expr: ref inner,
+                target: crate::ast::DataTypeSpec::Money,
+            } if matches!(**inner, Expr::FloatLiteral(ref s) if s == "10.5000")
+        ));
+        assert!(matches!(
+            value_to_literal_expr(&Value::SmallMoney(-32500)),
+            Expr::Cast {
+                expr: ref inner,
+                target: crate::ast::DataTypeSpec::SmallMoney,
+            } if matches!(**inner, Expr::FloatLiteral(ref s) if s == "-3.2500")
+        ));
+        assert!(matches!(
+            value_to_literal_expr(&Value::SqlVariant(Box::new(Value::Decimal(250, 2)))),
+            Expr::FloatLiteral(ref s) if s == "2.50"
+        ));
+        assert!(matches!(
+            value_to_literal_expr(&Value::VarBinary(vec![0xDE, 0xAD])),
+            Expr::BinaryLiteral(ref b) if b == &[0xDE, 0xAD]
+        ));
     }
 }

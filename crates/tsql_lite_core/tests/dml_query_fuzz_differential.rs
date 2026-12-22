@@ -148,13 +148,7 @@ fn rows_equal(ss: &[Vec<DiffValue>], tl: &[Vec<DiffValue>], ordered: bool) -> bo
             (DiffValue::Float(x), DiffValue::Float(y)) => (x - y).abs() < 1e-6,
             (DiffValue::Int(x), DiffValue::Float(y)) => ((*x as f64) - y).abs() < 1e-6,
             (DiffValue::Float(x), DiffValue::Int(y)) => (x - (*y as f64)).abs() < 1e-6,
-            (DiffValue::Decimal(x), DiffValue::Decimal(y)) => {
-                x == y
-                    || x.parse::<f64>()
-                        .ok()
-                        .zip(y.parse::<f64>().ok())
-                        .is_some_and(|(a, b)| (a - b).abs() < 1e-6)
-            }
+            (DiffValue::Decimal(x), DiffValue::Decimal(y)) => x == y,
             (DiffValue::Int(x), DiffValue::Decimal(y)) => y == &x.to_string(),
             (DiffValue::Decimal(x), DiffValue::Int(y)) => x == &y.to_string(),
             (DiffValue::Decimal(x), DiffValue::Float(y)) => {
@@ -1122,4 +1116,108 @@ async fn dml_query_combinatorial_differential_fuzz() {
             sig_counts.len()
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+async fn decimal_precision_and_scale_differential_matrix() {
+    let cfg = LiveSqlServerConfig::from_env();
+    let mut client = connect_sqlserver(&cfg).await.expect("connect to SQL Server");
+    let db_name = format!("TSQL_Lite_Dec_{}", std::process::id());
+    run_sqlserver_batch_detailed(
+        &mut client,
+        &format!(
+            "IF DB_ID('{db_name}') IS NOT NULL BEGIN ALTER DATABASE [{db_name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db_name}]; END; CREATE DATABASE [{db_name}];"
+        ),
+    )
+    .await
+    .expect("create scratch db");
+
+    let cases: Vec<(&str, &str, &str)> = vec![
+        ("div_10_2", "", "SELECT CAST(10 AS DECIMAL(10,2)) / CAST(3 AS DECIMAL(10,2)), CAST(SQL_VARIANT_PROPERTY(CAST(10 AS DECIMAL(10,2)) / CAST(3 AS DECIMAL(10,2)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(10 AS DECIMAL(10,2)) / CAST(3 AS DECIMAL(10,2)), 'Scale') AS INT);"),
+        ("div_5_2", "", "SELECT CAST(1 AS DECIMAL(5,2)) / CAST(3 AS DECIMAL(5,2)), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(5,2)) / CAST(3 AS DECIMAL(5,2)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(5,2)) / CAST(3 AS DECIMAL(5,2)), 'Scale') AS INT);"),
+        ("div_1_0", "", "SELECT CAST(1 AS DECIMAL(1,0)) / CAST(3 AS DECIMAL(1,0)), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(1,0)) / CAST(3 AS DECIMAL(1,0)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(1,0)) / CAST(3 AS DECIMAL(1,0)), 'Scale') AS INT);"),
+        ("div_10_0", "", "SELECT CAST(1 AS DECIMAL(10,0)) / CAST(3 AS DECIMAL(10,0)), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(10,0)) / CAST(3 AS DECIMAL(10,0)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(10,0)) / CAST(3 AS DECIMAL(10,0)), 'Scale') AS INT);"),
+        ("div_10_4", "", "SELECT CAST(1 AS DECIMAL(10,4)) / CAST(3 AS DECIMAL(10,4)), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(10,4)) / CAST(3 AS DECIMAL(10,4)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(10,4)) / CAST(3 AS DECIMAL(10,4)), 'Scale') AS INT);"),
+        ("div_18_0", "", "SELECT CAST(1 AS DECIMAL(18,0)) / CAST(3 AS DECIMAL(18,0)), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(18,0)) / CAST(3 AS DECIMAL(18,0)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(18,0)) / CAST(3 AS DECIMAL(18,0)), 'Scale') AS INT);"),
+        ("div_28_10", "", "SELECT CAST(1 AS DECIMAL(28,10)) / CAST(3 AS DECIMAL(28,10)), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(28,10)) / CAST(3 AS DECIMAL(28,10)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(28,10)) / CAST(3 AS DECIMAL(28,10)), 'Scale') AS INT);"),
+        ("div_38_2_10_2", "", "SELECT CAST(2 AS DECIMAL(38,2)) / CAST(3 AS DECIMAL(10,2)), CAST(SQL_VARIANT_PROPERTY(CAST(2 AS DECIMAL(38,2)) / CAST(3 AS DECIMAL(10,2)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(2 AS DECIMAL(38,2)) / CAST(3 AS DECIMAL(10,2)), 'Scale') AS INT);"),
+        ("div_38_37_38_0", "", "SELECT CAST(1 AS DECIMAL(38,37)) / CAST(3 AS DECIMAL(38,0)), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(38,37)) / CAST(3 AS DECIMAL(38,0)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(38,37)) / CAST(3 AS DECIMAL(38,0)), 'Scale') AS INT);"),
+        ("div_chain_3", "", "SELECT CAST(1 AS DECIMAL(10,2)) / CAST(3 AS DECIMAL(10,2)) / CAST(3 AS DECIMAL(10,2)), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(10,2)) / CAST(3 AS DECIMAL(10,2)) / CAST(3 AS DECIMAL(10,2)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(10,2)) / CAST(3 AS DECIMAL(10,2)) / CAST(3 AS DECIMAL(10,2)), 'Scale') AS INT);"),
+        ("div_neg_trunc", "", "SELECT CAST(-2 AS DECIMAL(10,2)) / CAST(3 AS DECIMAL(10,2)), CAST(-2 AS DECIMAL(38,2)) / CAST(3 AS DECIMAL(10,2));"),
+        ("mul_20_10", "", "SELECT CAST(1.2345678901 AS DECIMAL(20,10)) * CAST(1.2345678901 AS DECIMAL(20,10)), CAST(SQL_VARIANT_PROPERTY(CAST(1.2345678901 AS DECIMAL(20,10)) * CAST(1.2345678901 AS DECIMAL(20,10)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1.2345678901 AS DECIMAL(20,10)) * CAST(1.2345678901 AS DECIMAL(20,10)), 'Scale') AS INT);"),
+        ("mul_20_10_huge", "", "SELECT CAST(1234567890.1234567890 AS DECIMAL(20,10)) * CAST(1234567890.1234567890 AS DECIMAL(20,10));"),
+        ("mul_20_5", "", "SELECT CAST(1.25 AS DECIMAL(20,5)) * CAST(2.5 AS DECIMAL(20,5)), CAST(SQL_VARIANT_PROPERTY(CAST(1.25 AS DECIMAL(20,5)) * CAST(2.5 AS DECIMAL(20,5)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1.25 AS DECIMAL(20,5)) * CAST(2.5 AS DECIMAL(20,5)), 'Scale') AS INT);"),
+        ("mul_30_2_15_2", "", "SELECT CAST(1.25 AS DECIMAL(30,2)) * CAST(2.50 AS DECIMAL(15,2)), CAST(SQL_VARIANT_PROPERTY(CAST(1.25 AS DECIMAL(30,2)) * CAST(2.50 AS DECIMAL(15,2)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1.25 AS DECIMAL(30,2)) * CAST(2.50 AS DECIMAL(15,2)), 'Scale') AS INT);"),
+        ("mul_overflow_8115", "", "SELECT CAST(999999999999999999999999999999999999.00 AS DECIMAL(38,2)) * CAST(1000 AS DECIMAL(10,0));"),
+        ("add_38_round", "", "SELECT CAST(1.6789 AS DECIMAL(38,4)) + CAST(1.0 AS DECIMAL(38,1)), CAST(SQL_VARIANT_PROPERTY(CAST(1.6789 AS DECIMAL(38,4)) + CAST(1.0 AS DECIMAL(38,1)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1.6789 AS DECIMAL(38,4)) + CAST(1.0 AS DECIMAL(38,1)), 'Scale') AS INT);"),
+        ("add_38_30_38_0", "", "SELECT CAST(1 AS DECIMAL(38,30)) + CAST(1 AS DECIMAL(38,0)), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(38,30)) + CAST(1 AS DECIMAL(38,0)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(38,30)) + CAST(1 AS DECIMAL(38,0)), 'Scale') AS INT);"),
+        ("add_38_2_10_4", "", "SELECT CAST(1 AS DECIMAL(38,2)) + CAST(1 AS DECIMAL(10,4)), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(38,2)) + CAST(1 AS DECIMAL(10,4)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(38,2)) + CAST(1 AS DECIMAL(10,4)), 'Scale') AS INT);"),
+        ("add_38_10_30_10", "", "SELECT CAST(1 AS DECIMAL(38,10)) + CAST(1 AS DECIMAL(30,10)), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(38,10)) + CAST(1 AS DECIMAL(30,10)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(38,10)) + CAST(1 AS DECIMAL(30,10)), 'Scale') AS INT);"),
+        ("div_int_lit_small", "", "SELECT CAST(1 AS DECIMAL(10,2)) / 3, CAST(1 AS DECIMAL(10,2)) / 999, CAST(1 AS DECIMAL(10,2)) / 1000, CAST(1 AS DECIMAL(10,2)) / 32768, CAST(1 AS DECIMAL(10,2)) / 100000;"),
+        ("div_int_lit_neg", "", "SELECT CAST(1 AS DECIMAL(10,2)) / -3, CAST(1 AS DECIMAL(10,2)) / -1000, CAST(1 AS DECIMAL(10,2)) / -30000, CAST(1 AS DECIMAL(10,2)) / -32768;"),
+        ("div_int_lit_props", "", "SELECT CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(10,2)) / 1000, 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(10,2)) / 1000, 'Scale') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(10,2)) / -10000, 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(10,2)) / -10000, 'Scale') AS INT);"),
+        ("div_int_vars", "", "DECLARE @ti TINYINT = 3, @si SMALLINT = 3, @i INT = 3, @bi BIGINT = 3; SELECT CAST(1 AS DECIMAL(10,2)) / @ti, CAST(1 AS DECIMAL(10,2)) / @si, CAST(1 AS DECIMAL(10,2)) / @i, CAST(1 AS DECIMAL(10,2)) / @bi;"),
+        ("div_int_var_props", "", "DECLARE @i INT = 3, @bi BIGINT = 3; SELECT CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(10,2)) / @i, 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(10,2)) / @i, 'Scale') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(10,2)) / @bi, 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(10,2)) / @bi, 'Scale') AS INT);"),
+        ("div_dec_vars", "", "DECLARE @a DECIMAL(12,3) = 10.000, @b DECIMAL(14,4) = 3.0000; SELECT @a / @b, CAST(SQL_VARIANT_PROPERTY(@a / @b, 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(@a / @b, 'Scale') AS INT);"),
+        ("div_table_cols", "CREATE TABLE dbo.DecT (Id INT PRIMARY KEY, A DECIMAL(10,2) NOT NULL, B DECIMAL(10,2) NOT NULL, C DECIMAL(18,4) NOT NULL); INSERT INTO dbo.DecT VALUES (1, 10.00, 3.00, 7.0000);", "SELECT t.A / t.B, t.C / t.B, CAST(SQL_VARIANT_PROPERTY(t.A / t.B, 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(t.A / t.B, 'Scale') AS INT) FROM dbo.DecT t;"),
+        ("div_lit_5_2", "", "SELECT 5.0 / 2, 5.0 / 2.0, CAST(SQL_VARIANT_PROPERTY(0.1234, 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(12.3400, 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(0.0, 'Precision') AS INT);"),
+        ("div_bit_col", "", "SELECT CAST(1 AS DECIMAL(10,2)) / CAST(1 AS BIT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(10,2)) / CAST(1 AS BIT), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(10,2)) / CAST(1 AS BIT), 'Scale') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(12,4)) / CAST(1 AS BIT), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(12,4)) / CAST(1 AS BIT), 'Scale') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(18,3)) / CAST(1 AS BIT), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(18,3)) / CAST(1 AS BIT), 'Scale') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS BIT) / CAST(3 AS DECIMAL(10,2)), 'Precision') AS INT), CAST(SQL_VARIANT_PROPERTY(CAST(1 AS BIT) / CAST(3 AS DECIMAL(10,2)), 'Scale') AS INT);"),
+        ("div_case_isnull_coalesce", "", "DECLARE @x DECIMAL(10,2) = NULL; SELECT ISNULL(@x, CAST(1 AS DECIMAL(6,2))) / CAST(3 AS DECIMAL(10,2)), COALESCE(@x, CAST(1 AS DECIMAL(10,2))) / CAST(3 AS DECIMAL(10,2)), IIF(1 = 1, CAST(1 AS DECIMAL(10,2)), CAST(2 AS DECIMAL(10,2))) / CAST(3 AS DECIMAL(10,2));"),
+        ("div_having_group", "CREATE TABLE dbo.GrpD (G INT, V DECIMAL(10,2)); INSERT INTO dbo.GrpD VALUES (1, 10.00), (2, 20.00);", "SELECT G FROM dbo.GrpD GROUP BY G HAVING MIN(V) / CAST(3 AS DECIMAL(10,2)) > 0;"),
+    ];
+
+    let mut passed = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    for (name, setup, sql) in &cases {
+        let engine = Engine::new();
+        let setup_full = format!(
+            "USE [{db_name}];\nIF OBJECT_ID('dbo.DecT','U') IS NOT NULL DROP TABLE dbo.DecT;\nIF OBJECT_ID('dbo.GrpD','U') IS NOT NULL DROP TABLE dbo.GrpD;\n{setup}"
+        );
+        run_sqlserver_batch_detailed(&mut client, &setup_full)
+            .await
+            .expect("ss setup");
+        if !setup.is_empty() {
+            let _ = run_tsql_lite_batch_detailed(&engine, setup);
+        }
+        let ss = run_sqlserver_batch_detailed(&mut client, &format!("USE [{db_name}];\n{sql}")).await;
+        let tl = run_tsql_lite_batch_detailed(&engine, sql);
+        match (ss, tl) {
+            (Ok(sr), Ok(tr)) => {
+                if rows_equal(&sr, &tr, true) {
+                    passed += 1;
+                } else {
+                    failures.push(format!("FAIL {name} VALUE:\n  SQL: {sql}\n  SS:  {sr:?}\n  TL:  {tr:?}"));
+                }
+            }
+            (Err(se), Err(te)) => {
+                if se.code == te.code {
+                    passed += 1;
+                } else {
+                    failures.push(format!("FAIL {name} ERR_CODE:\n  SQL: {sql}\n  SS:  {se:?}\n  TL:  {te:?}"));
+                }
+            }
+            (ss_r, tl_r) => {
+                failures.push(format!("FAIL {name} OUTCOME:\n  SQL: {sql}\n  SS:  {ss_r:?}\n  TL:  {tl_r:?}"));
+            }
+        }
+    }
+
+    let _ = run_sqlserver_batch_detailed(
+        &mut client,
+        &format!("USE master; ALTER DATABASE [{db_name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db_name}];"),
+    )
+    .await;
+
+    println!("\n=== DECIMAL PRECISION/SCALE DIFFERENTIAL MATRIX: {passed}/{} ===", cases.len());
+    for f in &failures {
+        println!("{f}");
+    }
+    assert!(
+        failures.is_empty(),
+        "{}/{} decimal precision cases failed:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
 }

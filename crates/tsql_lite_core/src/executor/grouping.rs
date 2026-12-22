@@ -66,7 +66,23 @@ fn eval_having_expr(
         Expr::Binary { left, op, right } => {
             let lv = eval_having_expr(left, row, group, ctx, catalog, storage, clock)?;
             let rv = eval_having_expr(right, row, group, ctx, catalog, storage, clock)?;
-            super::operators::eval_binary(
+            let (l_meta, r_meta) = if matches!(
+                op,
+                crate::ast::BinaryOp::Add
+                    | crate::ast::BinaryOp::Subtract
+                    | crate::ast::BinaryOp::Multiply
+                    | crate::ast::BinaryOp::Divide
+            ) && (matches!(&lv, Value::Decimal(_, _))
+                || matches!(&rv, Value::Decimal(_, _)))
+            {
+                (
+                    super::decimal_precision::infer_decimal_precision(left, row, ctx),
+                    super::decimal_precision::infer_decimal_precision(right, row, ctx),
+                )
+            } else {
+                (None, None)
+            };
+            super::operators::eval_binary_with_decimal_meta(
                 op,
                 lv,
                 rv,
@@ -74,6 +90,8 @@ fn eval_having_expr(
                 ctx.options.concat_null_yields_null,
                 ctx.options.arithabort,
                 ctx.options.ansi_warnings,
+                l_meta,
+                r_meta,
             )
         }
         Expr::Unary { op, expr: inner } => {

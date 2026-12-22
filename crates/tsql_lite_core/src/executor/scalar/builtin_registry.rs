@@ -312,7 +312,14 @@ const SYSTEM_FUNCTIONS: &[BuiltinScalarFunction] = &[
                 crate::types::Value::BigInt(_) => Ok(crate::types::Value::Int(19)),
                 crate::types::Value::SmallInt(_) => Ok(crate::types::Value::Int(5)),
                 crate::types::Value::TinyInt(_) => Ok(crate::types::Value::Int(3)),
-                crate::types::Value::Decimal(_, _) => Ok(crate::types::Value::Int(38)),
+                crate::types::Value::Decimal(_, _) => {
+                    let p = crate::executor::decimal_precision::infer_decimal_precision(
+                        &args[0], row, ctx,
+                    )
+                    .map(|(p, _)| p)
+                    .unwrap_or(38);
+                    Ok(crate::types::Value::Int(p as i32))
+                }
                 _ => Ok(crate::types::Value::Int(0)),
             },
             "maxlength" => Ok(crate::types::Value::Int(val.to_string_value().len() as i32)),

@@ -10,6 +10,7 @@ pub mod database;
 pub(crate) mod database_catalog;
 pub(crate) mod date_time;
 pub(crate) mod deadlock;
+pub(crate) mod decimal_precision;
 pub(crate) mod dirty_buffer;
 pub mod durability;
 pub mod engine;

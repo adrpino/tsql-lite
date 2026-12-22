@@ -13,7 +13,7 @@ use crate::error::DbError;
 use crate::executor::clock::Clock;
 use crate::executor::context::ExecutionContext;
 use crate::executor::model::ContextTable;
-use crate::executor::operators::{eval_binary, eval_unary};
+use crate::executor::operators::eval_unary;
 use crate::executor::scalar::eval_function;
 use crate::executor::value_ops::coerce_value_to_type_with_dateformat;
 use crate::storage::Storage;
@@ -338,7 +338,23 @@ fn eval_expr_inner(
                     return Ok(Value::Bit(b));
                 }
             }
-            eval_binary(
+            let (l_meta, r_meta) = if matches!(
+                op,
+                crate::ast::BinaryOp::Add
+                    | crate::ast::BinaryOp::Subtract
+                    | crate::ast::BinaryOp::Multiply
+                    | crate::ast::BinaryOp::Divide
+            ) && (matches!(&lv, Value::Decimal(_, _))
+                || matches!(&rv, Value::Decimal(_, _)))
+            {
+                (
+                    crate::executor::decimal_precision::infer_decimal_precision(left, row, ctx),
+                    crate::executor::decimal_precision::infer_decimal_precision(right, row, ctx),
+                )
+            } else {
+                (None, None)
+            };
+            crate::executor::operators::eval_binary_with_decimal_meta(
                 op,
                 lv,
                 rv,
@@ -346,6 +362,8 @@ fn eval_expr_inner(
                 ctx.options.concat_null_yields_null,
                 ctx.options.arithabort,
                 ctx.options.ansi_warnings,
+                l_meta,
+                r_meta,
             )
         }
 

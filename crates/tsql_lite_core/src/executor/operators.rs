@@ -4,7 +4,10 @@ use crate::ast::{BinaryOp, UnaryOp};
 use crate::error::DbError;
 use crate::types::Value;
 
-use super::value_helpers::{is_string_type, rescale_raw, to_decimal_parts, to_i64, value_to_f64};
+use super::decimal_precision::{
+    eval_decimal_add_sub, eval_decimal_div, eval_decimal_mul, DecimalOperand,
+};
+use super::value_helpers::{is_string_type, to_i64, value_to_f64};
 use super::value_ops::{compare_values, truthy};
 
 pub(crate) fn eval_binary(
@@ -15,6 +18,31 @@ pub(crate) fn eval_binary(
     concat_null_yields_null: bool,
     arithabort: bool,
     ansi_warnings: bool,
+) -> Result<Value, DbError> {
+    eval_binary_with_decimal_meta(
+        op,
+        lv,
+        rv,
+        ansi_nulls,
+        concat_null_yields_null,
+        arithabort,
+        ansi_warnings,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_binary_with_decimal_meta(
+    op: &BinaryOp,
+    lv: Value,
+    rv: Value,
+    ansi_nulls: bool,
+    concat_null_yields_null: bool,
+    arithabort: bool,
+    ansi_warnings: bool,
+    l_meta: Option<(u8, u8)>,
+    r_meta: Option<(u8, u8)>,
 ) -> Result<Value, DbError> {
     match op {
         BinaryOp::Eq => Ok(compare_bool(lv, rv, |o| o == Ordering::Equal, ansi_nulls)),
@@ -35,10 +63,18 @@ pub(crate) fn eval_binary(
         )),
         BinaryOp::And => eval_and(lv, rv),
         BinaryOp::Or => eval_or(lv, rv),
-        BinaryOp::Add => eval_add(lv, rv, concat_null_yields_null, arithabort, ansi_warnings),
-        BinaryOp::Subtract => eval_subtract(lv, rv, arithabort, ansi_warnings),
-        BinaryOp::Multiply => eval_multiply(lv, rv, arithabort, ansi_warnings),
-        BinaryOp::Divide => eval_divide(lv, rv, arithabort, ansi_warnings),
+        BinaryOp::Add => eval_add(
+            lv,
+            rv,
+            concat_null_yields_null,
+            arithabort,
+            ansi_warnings,
+            l_meta,
+            r_meta,
+        ),
+        BinaryOp::Subtract => eval_subtract(lv, rv, arithabort, ansi_warnings, l_meta, r_meta),
+        BinaryOp::Multiply => eval_multiply(lv, rv, arithabort, ansi_warnings, l_meta, r_meta),
+        BinaryOp::Divide => eval_divide(lv, rv, arithabort, ansi_warnings, l_meta, r_meta),
         BinaryOp::Modulo => eval_modulo(lv, rv, arithabort, ansi_warnings),
         BinaryOp::BitwiseAnd => eval_bitwise_and(lv, rv),
         BinaryOp::BitwiseOr => eval_bitwise_or(lv, rv),
@@ -88,12 +124,38 @@ fn datetime_add_days(dt: &Value, days_val: &Value, sign: f64) -> Result<Option<V
     }))
 }
 
+fn decimal_operands(
+    lv: &Value,
+    rv: &Value,
+    l_meta: Option<(u8, u8)>,
+    r_meta: Option<(u8, u8)>,
+) -> (DecimalOperand, DecimalOperand) {
+    let (ar, as_) = lv.to_decimal_parts();
+    let (br, bs) = rv.to_decimal_parts();
+    let lm = l_meta.or_else(|| matches!(lv, Value::Bit(_)).then_some(r_meta).flatten());
+    let rm = r_meta.or_else(|| matches!(rv, Value::Bit(_)).then_some(l_meta).flatten());
+    (
+        DecimalOperand {
+            raw: ar,
+            scale: as_,
+            meta: lm,
+        },
+        DecimalOperand {
+            raw: br,
+            scale: bs,
+            meta: rm,
+        },
+    )
+}
+
 fn eval_add(
     lv: Value,
     rv: Value,
     concat_null_yields_null: bool,
     arithabort: bool,
     ansi_warnings: bool,
+    l_meta: Option<(u8, u8)>,
+    r_meta: Option<(u8, u8)>,
 ) -> Result<Value, DbError> {
     if is_string_type(&lv) || is_string_type(&rv) {
         if (lv.is_null() || rv.is_null()) && concat_null_yields_null {
@@ -132,12 +194,8 @@ fn eval_add(
     }
     match (&lv, &rv) {
         (Value::Decimal(_, _), _) | (_, Value::Decimal(_, _)) => {
-            let (ar, as_) = to_decimal_parts(&lv);
-            let (br, bs) = to_decimal_parts(&rv);
-            let max_scale = as_.max(bs);
-            let a = rescale_raw(ar, as_, max_scale);
-            let b = rescale_raw(br, bs, max_scale);
-            Ok(Value::Decimal(a + b, max_scale))
+            let (lhs, rhs) = decimal_operands(&lv, &rv, l_meta, r_meta);
+            eval_decimal_add_sub(lhs, rhs, false, arithabort, ansi_warnings)
         }
         _ => {
             let a = to_i64(&lv)?;
@@ -155,6 +213,8 @@ fn eval_subtract(
     rv: Value,
     arithabort: bool,
     ansi_warnings: bool,
+    l_meta: Option<(u8, u8)>,
+    r_meta: Option<(u8, u8)>,
 ) -> Result<Value, DbError> {
     if lv.is_null() || rv.is_null() {
         return Ok(Value::Null);
@@ -174,12 +234,8 @@ fn eval_subtract(
     }
     match (&lv, &rv) {
         (Value::Decimal(_, _), _) | (_, Value::Decimal(_, _)) => {
-            let (ar, as_) = to_decimal_parts(&lv);
-            let (br, bs) = to_decimal_parts(&rv);
-            let max_scale = as_.max(bs);
-            let a = rescale_raw(ar, as_, max_scale);
-            let b = rescale_raw(br, bs, max_scale);
-            Ok(Value::Decimal(a - b, max_scale))
+            let (lhs, rhs) = decimal_operands(&lv, &rv, l_meta, r_meta);
+            eval_decimal_add_sub(lhs, rhs, true, arithabort, ansi_warnings)
         }
         _ => {
             let a = to_i64(&lv)?;
@@ -197,6 +253,8 @@ fn eval_multiply(
     rv: Value,
     arithabort: bool,
     ansi_warnings: bool,
+    l_meta: Option<(u8, u8)>,
+    r_meta: Option<(u8, u8)>,
 ) -> Result<Value, DbError> {
     if lv.is_null() || rv.is_null() {
         return Ok(Value::Null);
@@ -213,10 +271,8 @@ fn eval_multiply(
     }
     match (&lv, &rv) {
         (Value::Decimal(_, _), _) | (_, Value::Decimal(_, _)) => {
-            let (ar, as_) = to_decimal_parts(&lv);
-            let (br, bs) = to_decimal_parts(&rv);
-            let result_scale = as_ + bs;
-            Ok(Value::Decimal(ar * br, result_scale))
+            let (lhs, rhs) = decimal_operands(&lv, &rv, l_meta, r_meta);
+            eval_decimal_mul(lhs, rhs, arithabort, ansi_warnings)
         }
         _ => {
             let a = to_i64(&lv)?;
@@ -234,6 +290,8 @@ fn eval_divide(
     rv: Value,
     arithabort: bool,
     ansi_warnings: bool,
+    l_meta: Option<(u8, u8)>,
+    r_meta: Option<(u8, u8)>,
 ) -> Result<Value, DbError> {
     if lv.is_null() || rv.is_null() {
         return Ok(Value::Null);
@@ -256,14 +314,8 @@ fn eval_divide(
     }
     match (&lv, &rv) {
         (Value::Decimal(_, _), _) | (_, Value::Decimal(_, _)) => {
-            let (ar, as_) = to_decimal_parts(&lv);
-            let (br, bs) = to_decimal_parts(&rv);
-            if br == 0 {
-                return divide_by_zero(arithabort, ansi_warnings);
-            }
-            let scale = 6u8.max(as_);
-            let numerator = rescale_raw(ar, as_, scale + bs);
-            Ok(Value::Decimal(numerator / br, scale))
+            let (lhs, rhs) = decimal_operands(&lv, &rv, l_meta, r_meta);
+            eval_decimal_div(lhs, rhs, arithabort, ansi_warnings)
         }
         _ => {
             let a = to_i64(&lv)?;

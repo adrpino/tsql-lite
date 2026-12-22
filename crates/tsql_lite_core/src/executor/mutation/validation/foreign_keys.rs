@@ -405,7 +405,7 @@ pub(crate) fn collect_incoming_foreign_keys(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn enforce_foreign_keys_on_update_with_plan(
+pub(crate) fn plan_foreign_keys_on_update_with_plan(
     table: &TableDef,
     incoming_fks: &[IncomingForeignKey],
     catalog: &mut dyn Catalog,
@@ -415,7 +415,8 @@ pub(crate) fn enforce_foreign_keys_on_update_with_plan(
     updated_idx: usize,
     ctx: &mut ExecutionContext<'_>,
     clock: &dyn Clock,
-) -> Result<(), DbError> {
+) -> Result<Vec<(u32, usize, StoredRow)>, DbError> {
+    let mut staged_child_writes: Vec<(u32, usize, StoredRow)> = Vec::new();
     for entry in incoming_fks {
         // Skip child table scan entirely if none of the referenced parent columns changed.
         if entry.ref_col_indices.iter().all(|&rci| {
@@ -475,7 +476,6 @@ pub(crate) fn enforce_foreign_keys_on_update_with_plan(
                 )));
             }
             crate::ast::ReferentialAction::Cascade => {
-                let mut rows_to_update = Vec::with_capacity(matching_indices.len());
                 for idx in matching_indices {
                     if let Some(mut updated_row) = storage.get_row(entry.other_table_id, idx)? {
                         for (&ci, &rci) in
@@ -483,11 +483,8 @@ pub(crate) fn enforce_foreign_keys_on_update_with_plan(
                         {
                             updated_row.values[ci] = new_row.values[rci].clone();
                         }
-                        rows_to_update.push((idx, updated_row));
+                        staged_child_writes.push((entry.other_table_id, idx, updated_row));
                     }
-                }
-                for (idx, row) in rows_to_update {
-                    storage.update_row(entry.other_table_id, idx, row)?;
                 }
             }
             crate::ast::ReferentialAction::SetNull => {
@@ -506,17 +503,13 @@ pub(crate) fn enforce_foreign_keys_on_update_with_plan(
                         )));
                     }
                 }
-                let mut rows_to_update = Vec::with_capacity(matching_indices.len());
                 for idx in matching_indices {
                     if let Some(mut updated_row) = storage.get_row(entry.other_table_id, idx)? {
                         for &ci in &entry.col_indices {
                             updated_row.values[ci] = Value::Null;
                         }
-                        rows_to_update.push((idx, updated_row));
+                        staged_child_writes.push((entry.other_table_id, idx, updated_row));
                     }
-                }
-                for (idx, row) in rows_to_update {
-                    storage.update_row(entry.other_table_id, idx, row)?;
                 }
             }
             crate::ast::ReferentialAction::SetDefault => {
@@ -556,20 +549,45 @@ pub(crate) fn enforce_foreign_keys_on_update_with_plan(
                         entry.first_col
                     )));
                 }
-                let mut rows_to_update = Vec::with_capacity(matching_indices.len());
                 for idx in matching_indices {
                     if let Some(mut updated_row) = storage.get_row(entry.other_table_id, idx)? {
                         for (&ci, val) in entry.col_indices.iter().zip(default_vals.iter()) {
                             updated_row.values[ci] = val.clone();
                         }
-                        rows_to_update.push((idx, updated_row));
+                        staged_child_writes.push((entry.other_table_id, idx, updated_row));
                     }
-                }
-                for (idx, row) in rows_to_update {
-                    storage.update_row(entry.other_table_id, idx, row)?;
                 }
             }
         }
+    }
+    Ok(staged_child_writes)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enforce_foreign_keys_on_update_with_plan(
+    table: &TableDef,
+    incoming_fks: &[IncomingForeignKey],
+    catalog: &mut dyn Catalog,
+    storage: &mut dyn Storage,
+    old_row: &StoredRow,
+    new_row: &StoredRow,
+    updated_idx: usize,
+    ctx: &mut ExecutionContext<'_>,
+    clock: &dyn Clock,
+) -> Result<(), DbError> {
+    let staged = plan_foreign_keys_on_update_with_plan(
+        table,
+        incoming_fks,
+        catalog,
+        storage,
+        old_row,
+        new_row,
+        updated_idx,
+        ctx,
+        clock,
+    )?;
+    for (child_table_id, idx, row) in staged {
+        storage.update_row(child_table_id, idx, row)?;
     }
     Ok(())
 }

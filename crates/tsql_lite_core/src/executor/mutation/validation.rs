@@ -11,8 +11,8 @@ pub(crate) use checks::{
 pub(crate) use foreign_keys::{
     collect_incoming_foreign_keys, collect_outgoing_foreign_keys,
     enforce_foreign_keys_on_delete_batch, enforce_foreign_keys_on_insert,
-    enforce_foreign_keys_on_update_with_plan, enforce_incoming_non_self_fks_on_update,
-    enforce_outgoing_foreign_keys_on_update, enforce_outgoing_non_self_fks_on_row,
+    enforce_incoming_non_self_fks_on_update, enforce_outgoing_foreign_keys_on_update,
+    enforce_outgoing_non_self_fks_on_row, plan_foreign_keys_on_update_with_plan,
     validate_fk_set_default_columns, validate_foreign_key_on_rows,
     validate_self_referencing_fks_on_rows, ForeignKeyBatchValidator,
 };

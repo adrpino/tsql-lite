@@ -15,10 +15,10 @@ use super::query_source::{
 use super::output::{build_output_result_with_context, validate_output_target_alias};
 use super::shared::{extract_output_source_context, rowcount_limit, visit_target_rows};
 use super::validation::{
-    apply_assignments, collect_incoming_foreign_keys, collect_outgoing_foreign_keys,
-    enforce_checks_on_row, enforce_outgoing_foreign_keys_on_update,
-    plan_foreign_keys_on_update_with_plan, validate_row_against_table, UniqueBatchValidator,
-    UniqueIndexBatchValidator,
+    apply_assignments, apply_staged_child_writes, collect_incoming_foreign_keys,
+    collect_outgoing_foreign_keys, enforce_checks_on_row, enforce_outgoing_foreign_keys_on_update,
+    plan_foreign_keys_on_update_with_plan, validate_row_against_table, StagedChildWrite,
+    UniqueBatchValidator, UniqueIndexBatchValidator,
 };
 use super::MutationExecutor;
 
@@ -424,7 +424,7 @@ impl<'a> MutationExecutor<'a> {
         // Validate every row (and stage any incoming FK CASCADE/SET NULL/SET DEFAULT child writes)
         // before mutating either target or child storage so a failure on row 2+ leaves both tables
         // untouched while preserving local @var assignments already evaluated (SQL Server 2019).
-        let mut staged_child_writes: Vec<(u32, usize, crate::storage::StoredRow)> = Vec::new();
+        let mut staged_child_writes: Vec<StagedChildWrite> = Vec::new();
         for (idx, stored_row, new_row, _) in &staged_rows {
             if !incoming_fks.is_empty() {
                 let child_writes = plan_foreign_keys_on_update_with_plan(
@@ -486,10 +486,7 @@ impl<'a> MutationExecutor<'a> {
             }
         }
 
-        for (child_table_id, child_idx, child_row) in staged_child_writes {
-            self.storage
-                .update_row(child_table_id, child_idx, child_row)?;
-        }
+        apply_staged_child_writes(self.storage, staged_child_writes)?;
 
         let dirty_key = format!("{}\x02{}", table.schema_name, table.name);
         for (idx, stored_row, mut new_row, out_src) in staged_rows {

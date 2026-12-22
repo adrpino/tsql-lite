@@ -15,7 +15,7 @@ use super::query_source::{
 
 use super::output::{build_output_result_with_context, validate_output_target_alias};
 use super::shared::{extract_output_source_context, rowcount_limit, visit_target_rows};
-use super::validation::enforce_foreign_keys_on_delete_batch;
+use super::validation::{apply_staged_child_writes, plan_foreign_keys_on_delete_batch};
 use super::MutationExecutor;
 
 impl<'a> MutationExecutor<'a> {
@@ -284,6 +284,11 @@ impl<'a> MutationExecutor<'a> {
         let mut deleted_rows_for_output = Vec::new();
         let mut output_source_rows = Vec::new();
         let collect_output_source = stmt.output.is_some();
+        let is_temporal = self
+            .catalog
+            .get_temporal_config(table_id)
+            .is_some_and(|c| c.system_versioning);
+        let mut rows_to_archive = Vec::new();
         let mut deleted_rows_for_fk = Vec::new();
         let mut deleted_values_by_idx: HashMap<usize, Vec<Value>> = HashMap::new();
         let rowcount_limit = rowcount_limit(ctx);
@@ -318,13 +323,9 @@ impl<'a> MutationExecutor<'a> {
                 if has_index_storage {
                     deleted_values_by_idx.insert(idx, stored_row.values.clone());
                 }
-                crate::executor::temporal::archive_old_row_on_delete(
-                    &table,
-                    stored_row,
-                    self.catalog,
-                    self.storage,
-                    self.clock,
-                )?;
+                if is_temporal {
+                    rows_to_archive.push(stored_row.clone());
+                }
                 if collect_rows {
                     deleted_rows_for_output.push(stored_row.clone());
                     if collect_output_source {
@@ -338,14 +339,29 @@ impl<'a> MutationExecutor<'a> {
                 Ok(())
             },
         )?;
-        if has_incoming_fks && !deleted_rows_for_fk.is_empty() {
-            enforce_foreign_keys_on_delete_batch(
+        // Plan all incoming FK checks and CASCADE / SET NULL / SET DEFAULT child writes BEFORE
+        // mutating any child table, temporal history table, or target row.
+        let staged_child_writes = if has_incoming_fks && !deleted_rows_for_fk.is_empty() {
+            plan_foreign_keys_on_delete_batch(
                 &table,
                 self.catalog,
                 self.storage,
                 &deleted_rows_for_fk,
                 &deleted_indices,
+                false,
                 ctx,
+                self.clock,
+            )?
+        } else {
+            Vec::new()
+        };
+        apply_staged_child_writes(self.storage, staged_child_writes)?;
+        for archived_row in &rows_to_archive {
+            crate::executor::temporal::archive_old_row_on_delete(
+                &table,
+                archived_row,
+                self.catalog,
+                self.storage,
                 self.clock,
             )?;
         }

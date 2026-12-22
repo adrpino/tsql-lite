@@ -418,6 +418,27 @@ impl<'a> ScriptExecutor<'a> {
             .find_table(schema, table_name)
             .ok_or_else(|| DbError::table_not_found(schema, table_name))?
             .clone();
+        // SQL Server Error 4712: cannot TRUNCATE a table referenced by any FOREIGN KEY constraint.
+        for other_table in self.catalog.get_tables() {
+            for fk in &other_table.foreign_keys {
+                if fk
+                    .referenced_table
+                    .schema_or_dbo()
+                    .eq_ignore_ascii_case(table.schema_or_dbo())
+                    && fk.referenced_table.name.eq_ignore_ascii_case(&table.name)
+                {
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 4712,
+                        message: format!(
+                            "Cannot truncate table '{}.{}' because it is being referenced by a FOREIGN KEY constraint.",
+                            table.schema_or_dbo(),
+                            table.name
+                        ),
+                    });
+                }
+            }
+        }
         self.storage.clear_table(table.id)?;
 
         let mut_exec = MutationExecutor {

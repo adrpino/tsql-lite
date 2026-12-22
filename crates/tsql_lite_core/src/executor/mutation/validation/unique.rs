@@ -776,6 +776,7 @@ impl UniqueIndexBatchValidator {
         Ok(Self { checks })
     }
 
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.checks.is_empty()
     }

@@ -4354,6 +4354,8 @@ fn matrix_22_update_merge_inline_index_correctness() {
     assert_eq!(upd_cnt.rows[0][0].to_integer_i64(), Some(2));
     assert_eq!(upd_cnt.rows[0][1].to_integer_i64(), Some(32));
 
+    // Matches live SQL Server 2019: fails with Msg 550 on row 1, stops before row 2,
+    // and does NOT roll back local @var mutations (@m = 101, not 100 or 102).
     let failed_upd = exec_batch(
         &engine,
         "DECLARE @m INT = 100;
@@ -4361,12 +4363,13 @@ fn matrix_22_update_merge_inline_index_correctness() {
              UPDATE dbo.v_M22_Items SET @m = @m + 1, Val = -5;
          END TRY
          BEGIN CATCH
-             SELECT @m;
+             SELECT ERROR_NUMBER(), @m;
          END CATCH",
     )
     .unwrap()
     .unwrap();
-    assert_eq!(failed_upd.rows[0][0].to_integer_i64(), Some(100));
+    assert_eq!(failed_upd.rows[0][0].to_integer_i64(), Some(550));
+    assert_eq!(failed_upd.rows[0][1].to_integer_i64(), Some(101));
 
     // 2. MERGE enforces NOT NULL, CHECK, PK, UNIQUE, and unique indexes atomically before rewriting storage.
     exec_batch(
@@ -4379,42 +4382,52 @@ fn matrix_22_update_merge_inline_index_correctness() {
          INSERT INTO dbo.M22_MT VALUES (1, 'A', 10), (2, 'B', 20);",
     )
     .unwrap();
-    // CHECK violation on UPDATE
-    assert!(exec_batch(
-        &engine,
-        "MERGE INTO dbo.M22_MT AS t
-         USING (VALUES (1, 'A', -5)) AS s(Id, Code, Val)
-         ON t.Id = s.Id
-         WHEN MATCHED THEN UPDATE SET t.Val = s.Val;"
-    )
-    .is_err());
-    // NOT NULL violation on INSERT
-    assert!(exec_batch(
-        &engine,
-        "MERGE INTO dbo.M22_MT AS t
-         USING (VALUES (3, 'C', NULL)) AS s(Id, Code, Val)
-         ON t.Id = s.Id
-         WHEN NOT MATCHED THEN INSERT (Id, Code, Val) VALUES (s.Id, s.Code, s.Val);"
-    )
-    .is_err());
-    // Duplicate UNIQUE constraint on INSERT (collides with existing row 'A')
-    assert!(exec_batch(
-        &engine,
-        "MERGE INTO dbo.M22_MT AS t
-         USING (VALUES (3, 'A', 30)) AS s(Id, Code, Val)
-         ON t.Id = s.Id
-         WHEN NOT MATCHED THEN INSERT (Id, Code, Val) VALUES (s.Id, s.Code, s.Val);"
-    )
-    .is_err());
-    // Duplicate PK within two newly inserted source rows (must fail atomically without corrupting table)
-    assert!(exec_batch(
-        &engine,
-        "MERGE INTO dbo.M22_MT AS t
-         USING (VALUES (10, 'X', 100), (10, 'Y', 200)) AS s(Id, Code, Val)
-         ON t.Id = s.Id
-         WHEN NOT MATCHED THEN INSERT (Id, Code, Val) VALUES (s.Id, s.Code, s.Val);"
-    )
-    .is_err());
+    let exec_err_number = |sql: &str| {
+        engine
+            .execute_batch(parse_batch(sql).unwrap())
+            .unwrap_err()
+            .number()
+    };
+    // CHECK violation on UPDATE (SQL Server 2019: Msg 547)
+    assert_eq!(
+        exec_err_number(
+            "MERGE INTO dbo.M22_MT AS t
+             USING (VALUES (1, 'A', -5)) AS s(Id, Code, Val)
+             ON t.Id = s.Id
+             WHEN MATCHED THEN UPDATE SET t.Val = s.Val;"
+        ),
+        547
+    );
+    // NOT NULL violation on INSERT (SQL Server 2019: Msg 515)
+    assert_eq!(
+        exec_err_number(
+            "MERGE INTO dbo.M22_MT AS t
+             USING (VALUES (3, 'C', NULL)) AS s(Id, Code, Val)
+             ON t.Id = s.Id
+             WHEN NOT MATCHED THEN INSERT (Id, Code, Val) VALUES (s.Id, s.Code, s.Val);"
+        ),
+        515
+    );
+    // Duplicate UNIQUE constraint on INSERT (collides with existing row 'A'; SQL Server 2019: Msg 2627)
+    assert_eq!(
+        exec_err_number(
+            "MERGE INTO dbo.M22_MT AS t
+             USING (VALUES (3, 'A', 30)) AS s(Id, Code, Val)
+             ON t.Id = s.Id
+             WHEN NOT MATCHED THEN INSERT (Id, Code, Val) VALUES (s.Id, s.Code, s.Val);"
+        ),
+        2627
+    );
+    // Duplicate PK within two newly inserted source rows (must fail atomically; SQL Server 2019: Msg 2627)
+    assert_eq!(
+        exec_err_number(
+            "MERGE INTO dbo.M22_MT AS t
+             USING (VALUES (10, 'X', 100), (10, 'Y', 200)) AS s(Id, Code, Val)
+             ON t.Id = s.Id
+             WHEN NOT MATCHED THEN INSERT (Id, Code, Val) VALUES (s.Id, s.Code, s.Val);"
+        ),
+        2627
+    );
     // Original rows remain completely intact after all failed MERGEs.
     let intact = engine
         .query("SELECT COUNT(*), SUM(Val) FROM dbo.M22_MT;")
@@ -4464,8 +4477,8 @@ fn matrix_22_update_merge_inline_index_correctness() {
         ]
     );
 
-    // 4. CREATE TABLE inline INDEX ... UNIQUE enforces uniqueness (single-col & composite),
-    //    while filtered inline UNIQUE INDEX does not falsely reject unfiltered duplicates.
+    // 4. CREATE TABLE inline INDEX ... UNIQUE registers a real unique index (SQL Server 2019: Msg 2601),
+    //    including composite and filtered inline UNIQUE indexes.
     exec_batch(
         &engine,
         "CREATE TABLE dbo.M22_InlineU (
@@ -4476,11 +4489,10 @@ fn matrix_22_update_merge_inline_index_correctness() {
          INSERT INTO dbo.M22_InlineU VALUES (1, 'a@example.com');",
     )
     .unwrap();
-    assert!(exec_batch(
-        &engine,
-        "INSERT INTO dbo.M22_InlineU VALUES (2, 'a@example.com');"
-    )
-    .is_err());
+    assert_eq!(
+        exec_err_number("INSERT INTO dbo.M22_InlineU VALUES (2, 'a@example.com');"),
+        2601
+    );
 
     exec_batch(
         &engine,
@@ -4492,7 +4504,10 @@ fn matrix_22_update_merge_inline_index_correctness() {
          INSERT INTO dbo.M22_InlineComp VALUES (1, 10), (1, 20);",
     )
     .unwrap();
-    assert!(exec_batch(&engine, "INSERT INTO dbo.M22_InlineComp VALUES (1, 10);").is_err());
+    assert_eq!(
+        exec_err_number("INSERT INTO dbo.M22_InlineComp VALUES (1, 10);"),
+        2601
+    );
 
     exec_batch(
         &engine,
@@ -4501,7 +4516,11 @@ fn matrix_22_update_merge_inline_index_correctness() {
              Tag VARCHAR(20) NULL,
              INDEX IX_M22_Tag UNIQUE (Tag) WHERE Tag IS NOT NULL
          );
-         INSERT INTO dbo.M22_InlineFiltered VALUES (1, NULL), (2, NULL);",
+         INSERT INTO dbo.M22_InlineFiltered VALUES (1, NULL), (2, NULL), (3, 'dup');",
     )
     .unwrap();
+    assert_eq!(
+        exec_err_number("INSERT INTO dbo.M22_InlineFiltered VALUES (4, 'dup');"),
+        2601
+    );
 }

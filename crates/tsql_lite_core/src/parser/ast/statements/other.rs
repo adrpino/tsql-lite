@@ -612,6 +612,13 @@ pub enum TableConstraint {
         start_col: String,
         end_col: String,
     },
+    InlineIndex {
+        name: String,
+        columns: Vec<IndexColumn>,
+        is_clustered: bool,
+        is_unique: bool,
+        filter_predicate: Option<Expr>,
+    },
     SystemVersioning {
         enabled: bool,
         history_table: Option<Vec<String>>,

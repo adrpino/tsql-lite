@@ -538,18 +538,12 @@ fn parse_inline_table_index(parser: &mut Parser) -> ParseResult<Option<TableCons
         }
     }
     // Key columns (...)
-    let columns = if is_unique {
-        parser.expect_lparen()?;
-        let cols =
-            crate::parser::parse::expressions::parse_comma_list(parser, parse_index_column)?;
-        parser.expect_rparen()?;
-        cols
-    } else {
-        skip_balanced_parens(parser)?;
-        Vec::new()
-    };
+    parser.expect_lparen()?;
+    let columns =
+        crate::parser::parse::expressions::parse_comma_list(parser, parse_index_column)?;
+    parser.expect_rparen()?;
     // Optional INCLUDE (...), WHERE ..., WITH (...), ON filegroup
-    let mut has_filter = false;
+    let mut filter_predicate: Option<Expr> = None;
     loop {
         match parser.peek() {
             Some(Token::Identifier(id)) if id.eq_ignore_ascii_case("INCLUDE") => {
@@ -565,9 +559,9 @@ fn parse_inline_table_index(parser: &mut Parser) -> ParseResult<Option<TableCons
                 }
             }
             Some(Token::Keyword(Keyword::Where)) => {
-                has_filter = true;
                 let _ = parser.next();
-                let _ = crate::parser::parse::expressions::parse_expr(parser)?;
+                let pred = crate::parser::parse::expressions::parse_expr(parser)?;
+                filter_predicate = Some(pred);
             }
             Some(Token::Keyword(Keyword::On)) => {
                 let _ = parser.next();
@@ -579,16 +573,16 @@ fn parse_inline_table_index(parser: &mut Parser) -> ParseResult<Option<TableCons
             _ => break,
         }
     }
-    // Filtered unique indexes allow duplicate keys outside their WHERE predicate,
-    // so only register unfiltered inline UNIQUE indexes as table unique constraints.
-    if is_unique && !has_filter && !columns.is_empty() {
-        Ok(Some(TableConstraint::Unique {
-            name: Some(idx_name),
+    if columns.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(TableConstraint::InlineIndex {
+            name: idx_name,
             columns,
             is_clustered,
+            is_unique,
+            filter_predicate,
         }))
-    } else {
-        Ok(None)
     }
 }
 

@@ -350,9 +350,6 @@ impl<'a> MutationExecutor<'a> {
         let mut updated_indices = HashSet::new();
         let mut staged_rows: Vec<(usize, crate::storage::StoredRow, crate::storage::StoredRow, Option<crate::executor::model::JoinedRow>)> =
             Vec::new();
-        let mut old_preview_rows = Vec::new();
-        let mut preview_rows = Vec::new();
-        let saved_vars = needs_atomic_validation.then(|| ctx.session.variables.clone());
 
         let updated_count = visit_target_rows(
             joined_rows,
@@ -370,7 +367,7 @@ impl<'a> MutationExecutor<'a> {
                     )?;
                 }
                 let mut new_row = stored_row.clone();
-                if let Err(err) = apply_assignments(
+                apply_assignments(
                     &table,
                     &mut new_row,
                     &assignments,
@@ -379,16 +376,43 @@ impl<'a> MutationExecutor<'a> {
                     self.catalog,
                     self.storage,
                     self.clock,
-                ) {
-                    if let Some(vars) = saved_vars.clone() {
-                        *ctx.session.variables = vars;
-                    }
-                    return Err(err);
-                }
+                )?;
 
                 if needs_atomic_validation {
-                    old_preview_rows.push(stored_row.clone());
-                    preview_rows.push(new_row.clone());
+                    // Validate immediately per row so statement abort stops on the first failing
+                    // row without rolling back local @var mutations (matching SQL Server 2019),
+                    // while still staging storage writes atomically.
+                    if has_rls_update_blocks {
+                        crate::executor::rls::enforce_rls_block_predicates(
+                            &table,
+                            std::slice::from_ref(stored_row),
+                            crate::catalog::SecurityBlockOp::BeforeUpdate,
+                            ctx,
+                            self.catalog,
+                            self.storage,
+                            self.clock,
+                        )?;
+                        crate::executor::rls::enforce_rls_block_predicates(
+                            &table,
+                            std::slice::from_ref(&new_row),
+                            crate::catalog::SecurityBlockOp::AfterUpdate,
+                            ctx,
+                            self.catalog,
+                            self.storage,
+                            self.clock,
+                        )?;
+                    }
+                    if !view_check_predicates.is_empty() {
+                        super::view_dml::validate_view_check_option(
+                            &table,
+                            std::slice::from_ref(&new_row),
+                            &view_check_predicates,
+                            ctx,
+                            self.catalog,
+                            self.storage,
+                            self.clock,
+                        )?;
+                    }
                     let out_src = collect_output_source
                         .then(|| extract_output_source_context(joined_row, table_id, &target_alias));
                     staged_rows.push((idx, stored_row.clone(), new_row, out_src));
@@ -492,47 +516,6 @@ impl<'a> MutationExecutor<'a> {
         )?;
 
         if needs_atomic_validation {
-            let validation_res: Result<(), DbError> = (|| {
-                if has_rls_update_blocks {
-                    crate::executor::rls::enforce_rls_block_predicates(
-                        &table,
-                        &old_preview_rows,
-                        crate::catalog::SecurityBlockOp::BeforeUpdate,
-                        ctx,
-                        self.catalog,
-                        self.storage,
-                        self.clock,
-                    )?;
-                    crate::executor::rls::enforce_rls_block_predicates(
-                        &table,
-                        &preview_rows,
-                        crate::catalog::SecurityBlockOp::AfterUpdate,
-                        ctx,
-                        self.catalog,
-                        self.storage,
-                        self.clock,
-                    )?;
-                }
-                if !view_check_predicates.is_empty() {
-                    super::view_dml::validate_view_check_option(
-                        &table,
-                        &preview_rows,
-                        &view_check_predicates,
-                        ctx,
-                        self.catalog,
-                        self.storage,
-                        self.clock,
-                    )?;
-                }
-                Ok(())
-            })();
-            if let Err(err) = validation_res {
-                if let Some(vars) = saved_vars {
-                    *ctx.session.variables = vars;
-                }
-                return Err(err);
-            }
-
             let dirty_key = format!("{}\x02{}", table.schema_name, table.name);
             for (idx, stored_row, mut new_row, out_src) in staged_rows {
                 if !incoming_fks.is_empty() {

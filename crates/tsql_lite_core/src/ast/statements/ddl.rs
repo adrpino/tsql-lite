@@ -443,6 +443,13 @@ pub enum TableConstraintSpec {
         start_col: String,
         end_col: String,
     },
+    InlineIndex {
+        name: String,
+        columns: Vec<IndexColumnSpec>,
+        is_clustered: bool,
+        is_unique: bool,
+        filter_predicate: Option<Box<Expr>>,
+    },
     SystemVersioning {
         enabled: bool,
         history_table: Option<ObjectName>,

@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use crate::ast::Expr;
@@ -1070,6 +1071,200 @@ pub(crate) fn validate_existing_rows_for_unique_index(
             filtered_rows.push(row);
         }
     }
+    Ok(())
+}
+
+/// Validates a complete post-statement rowset (for example `MERGE`) against all
+/// `PRIMARY KEY`, `UNIQUE` constraints, and unique indexes without mutating storage.
+pub(crate) fn validate_rows_unique_constraints_and_indexes(
+    table: &TableDef,
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    rows: &[&StoredRow],
+    ctx: &mut ExecutionContext<'_>,
+    clock: &dyn Clock,
+) -> Result<(), DbError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    // 1. Single-column UNIQUE constraints (NULL == NULL per SQL Server semantics).
+    for (col_idx, col) in table.columns.iter().enumerate().filter(|(_, c)| c.unique) {
+        if matches!(col.data_type, DataType::SqlVariant | DataType::DateTimeOffset) {
+            for (i, a) in rows.iter().enumerate() {
+                if a.deleted {
+                    continue;
+                }
+                for b in &rows[..i] {
+                    if !b.deleted && compare_values(&a.values[col_idx], &b.values[col_idx]) == Ordering::Equal {
+                        return Err(DbError::Execution(format!(
+                            "Violation of UNIQUE KEY constraint on column '{}'. Cannot insert duplicate key.",
+                            col.name
+                        )));
+                    }
+                }
+            }
+        } else {
+            let mut seen = HashSet::with_capacity(rows.len());
+            for row in rows {
+                if !row.deleted && !seen.insert(SqlHashKey::from_value(&row.values[col_idx])) {
+                    return Err(DbError::Execution(format!(
+                        "Violation of UNIQUE KEY constraint on column '{}'. Cannot insert duplicate key.",
+                        col.name
+                    )));
+                }
+            }
+        }
+    }
+
+    // 2. Composite UNIQUE constraints (NULL == NULL).
+    for (uq_name, uq_cols) in composite_unique_positions(table) {
+        if can_hash_unique_columns(table, &uq_cols) {
+            let mut seen = HashSet::with_capacity(rows.len());
+            for row in rows {
+                if row.deleted {
+                    continue;
+                }
+                let key: Vec<SqlHashKey> = uq_cols
+                    .iter()
+                    .map(|&ci| SqlHashKey::from_value(&row.values[ci]))
+                    .collect();
+                if !seen.insert(key) {
+                    return Err(composite_unique_error(uq_name));
+                }
+            }
+        } else {
+            for (i, a) in rows.iter().enumerate() {
+                if a.deleted {
+                    continue;
+                }
+                for b in &rows[..i] {
+                    if !b.deleted
+                        && uq_cols
+                            .iter()
+                            .all(|&ci| compare_values(&a.values[ci], &b.values[ci]) == Ordering::Equal)
+                    {
+                        return Err(composite_unique_error(uq_name));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Composite PRIMARY KEY (skip tuples with any NULL).
+    let pk_cols: Vec<usize> = table
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.primary_key)
+        .map(|(i, _)| i)
+        .collect();
+    if pk_cols.len() >= 2 {
+        if can_hash_unique_columns(table, &pk_cols) {
+            let mut seen = HashSet::with_capacity(rows.len());
+            for row in rows {
+                if row.deleted || pk_cols.iter().any(|&ci| row.values[ci].is_null()) {
+                    continue;
+                }
+                let key: Vec<SqlHashKey> = pk_cols
+                    .iter()
+                    .map(|&ci| SqlHashKey::from_value(&row.values[ci]))
+                    .collect();
+                if !seen.insert(key) {
+                    return Err(DbError::Execution(
+                        "Violation of PRIMARY KEY constraint. Cannot insert duplicate key."
+                            .to_string(),
+                    ));
+                }
+            }
+        } else {
+            for (i, a) in rows.iter().enumerate() {
+                if a.deleted || pk_cols.iter().any(|&ci| a.values[ci].is_null()) {
+                    continue;
+                }
+                for b in &rows[..i] {
+                    if !b.deleted
+                        && pk_cols.iter().all(|&ci| !b.values[ci].is_null())
+                        && pk_cols
+                            .iter()
+                            .all(|&ci| compare_values(&a.values[ci], &b.values[ci]) == Ordering::Equal)
+                    {
+                        return Err(DbError::Execution(
+                            "Violation of PRIMARY KEY constraint. Cannot insert duplicate key."
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Unique indexes (including filtered unique indexes).
+    for idx in catalog
+        .get_indexes()
+        .iter()
+        .filter(|i| i.table_id == table.id && i.is_unique)
+    {
+        let key_cols: Vec<usize> = idx
+            .column_ids
+            .iter()
+            .filter_map(|&cid| table.columns.iter().position(|c| c.id == cid))
+            .collect();
+        if key_cols.len() != idx.column_ids.len() || key_cols.is_empty() {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        let mut fallback: Vec<&StoredRow> = Vec::new();
+        let can_hash = can_hash_unique_columns(table, &key_cols);
+        for row in rows {
+            if row.deleted {
+                continue;
+            }
+            if idx.filter_predicate.is_some()
+                && !row_matches_filter(table, row, &idx.filter_predicate, ctx, catalog, storage, clock)?
+            {
+                continue;
+            }
+            if can_hash {
+                let key: Vec<SqlHashKey> = key_cols
+                    .iter()
+                    .map(|&ci| SqlHashKey::from_value(&row.values[ci]))
+                    .collect();
+                if !seen.insert(key) {
+                    return Err(DbError::Custom {
+                        class: 14,
+                        number: 2601,
+                        message: format!(
+                            "Cannot insert duplicate key row in object '{}.{}' with unique index '{}'.",
+                            table.schema_or_dbo(),
+                            table.name,
+                            idx.name
+                        ),
+                    });
+                }
+            } else {
+                for prev in &fallback {
+                    if key_cols
+                        .iter()
+                        .all(|&ci| compare_values(&row.values[ci], &prev.values[ci]) == Ordering::Equal)
+                    {
+                        return Err(DbError::Custom {
+                            class: 14,
+                            number: 2601,
+                            message: format!(
+                                "Cannot insert duplicate key row in object '{}.{}' with unique index '{}'.",
+                                table.schema_or_dbo(),
+                                table.name,
+                                idx.name
+                            ),
+                        });
+                    }
+                }
+                fallback.push(row);
+            }
+        }
+    }
+
     Ok(())
 }
 

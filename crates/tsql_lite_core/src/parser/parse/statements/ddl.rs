@@ -374,7 +374,9 @@ pub fn parse_table_body(
         let is_period = matches!(parser.peek(), Some(Token::Identifier(id)) if id.eq_ignore_ascii_case("PERIOD"))
             && matches!(parser.peek_at(1), Some(Token::Keyword(Keyword::For)));
         if is_inline_index {
-            skip_inline_table_index(parser)?;
+            if let Some(constraint) = parse_inline_table_index(parser)? {
+                constraints.push(constraint);
+            }
         } else if is_period {
             // PERIOD FOR SYSTEM_TIME (start_col, end_col)
             let _ = parser.next(); // PERIOD
@@ -510,27 +512,44 @@ fn skip_optional_index_storage_clauses(parser: &mut Parser) -> ParseResult<()> {
     Ok(())
 }
 
-fn skip_inline_table_index(parser: &mut Parser) -> ParseResult<()> {
+fn parse_inline_table_index(parser: &mut Parser) -> ParseResult<Option<TableConstraint>> {
     let _ = parser.next(); // INDEX
                            // Index name
-    match parser.next() {
-        Some(Token::Identifier(_)) | Some(Token::Keyword(_)) => {}
+    let idx_name = match parser.next() {
+        Some(Token::Identifier(id)) => id.clone(),
+        Some(Token::Keyword(kw)) => kw.as_ref().to_string(),
         _ => return parser.backtrack(Expected::Description("index name")),
-    }
+    };
     // Optional UNIQUE / CLUSTERED / NONCLUSTERED in any order
+    let mut is_unique = false;
+    let mut is_clustered = false;
     loop {
-        if parser.at_keyword(Keyword::Unique)
-            || parser.at_keyword(Keyword::Clustered)
-            || parser.at_keyword(Keyword::Nonclustered)
-        {
+        if parser.at_keyword(Keyword::Unique) {
+            is_unique = true;
+            let _ = parser.next();
+        } else if parser.at_keyword(Keyword::Clustered) {
+            is_clustered = true;
+            let _ = parser.next();
+        } else if parser.at_keyword(Keyword::Nonclustered) {
+            is_clustered = false;
             let _ = parser.next();
         } else {
             break;
         }
     }
     // Key columns (...)
-    skip_balanced_parens(parser)?;
+    let columns = if is_unique {
+        parser.expect_lparen()?;
+        let cols =
+            crate::parser::parse::expressions::parse_comma_list(parser, parse_index_column)?;
+        parser.expect_rparen()?;
+        cols
+    } else {
+        skip_balanced_parens(parser)?;
+        Vec::new()
+    };
     // Optional INCLUDE (...), WHERE ..., WITH (...), ON filegroup
+    let mut has_filter = false;
     loop {
         match parser.peek() {
             Some(Token::Identifier(id)) if id.eq_ignore_ascii_case("INCLUDE") => {
@@ -546,6 +565,7 @@ fn skip_inline_table_index(parser: &mut Parser) -> ParseResult<()> {
                 }
             }
             Some(Token::Keyword(Keyword::Where)) => {
+                has_filter = true;
                 let _ = parser.next();
                 let _ = crate::parser::parse::expressions::parse_expr(parser)?;
             }
@@ -559,7 +579,17 @@ fn skip_inline_table_index(parser: &mut Parser) -> ParseResult<()> {
             _ => break,
         }
     }
-    Ok(())
+    // Filtered unique indexes allow duplicate keys outside their WHERE predicate,
+    // so only register unfiltered inline UNIQUE indexes as table unique constraints.
+    if is_unique && !has_filter && !columns.is_empty() {
+        Ok(Some(TableConstraint::Unique {
+            name: Some(idx_name),
+            columns,
+            is_clustered,
+        }))
+    } else {
+        Ok(None)
+    }
 }
 
 pub fn parse_table_constraint(parser: &mut Parser) -> ParseResult<TableConstraint> {

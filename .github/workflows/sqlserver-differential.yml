@@ -1,0 +1,98 @@
+name: SQL Server 2019 Differential Parity
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/tsql_lite_core/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/sqlserver-differential.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/tsql_lite_core/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/sqlserver-differential.yml'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  SQLSERVER_HOST: 127.0.0.1
+  SQLSERVER_PORT: '1433'
+  SQLSERVER_USER: sa
+  SQLSERVER_PASSWORD: 'CiDiff!2026Password'
+  SQLSERVER_FUZZ_CASES: '960'
+
+jobs:
+  differential:
+    name: Differential Matrices vs SQL Server 2019 (2,900 cases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Start SQL Server 2019 container
+        run: |
+          docker run -d --name sqlserver-diff \
+            -e ACCEPT_EULA=Y \
+            -e MSSQL_SA_PASSWORD="${SQLSERVER_PASSWORD}" \
+            -e MSSQL_PID=Developer \
+            -p 127.0.0.1:${SQLSERVER_PORT}:1433 \
+            mcr.microsoft.com/mssql/server:2019-latest
+
+      - name: Compile differential test binaries
+        run: |
+          cargo test -p tsql-lite-core --no-run \
+            --test builtin_functions_differential_matrix \
+            --test cast_convert_differential_matrix \
+            --test negative_grammar_ddl_differential_matrix \
+            --test dml_query_fuzz_differential
+
+      - name: Wait for SQL Server readiness
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 60); do
+            if docker exec sqlserver-diff /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${SQLSERVER_PASSWORD}" -C -Q "SELECT 1" >/dev/null 2>&1 \
+              || docker exec sqlserver-diff /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P "${SQLSERVER_PASSWORD}" -Q "SELECT 1" >/dev/null 2>&1; then
+              echo "SQL Server ready on attempt ${i}"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "SQL Server failed to become ready in time"
+          docker logs sqlserver-diff || true
+          exit 1
+
+      - name: Built-in functions matrix (483 cases)
+        run: |
+          cargo test -p tsql-lite-core \
+            --test builtin_functions_differential_matrix \
+            -- --ignored --nocapture
+
+      - name: CAST/CONVERT matrix (1,235 cases)
+        run: |
+          cargo test -p tsql-lite-core \
+            --test cast_convert_differential_matrix \
+            -- --ignored --nocapture
+
+      - name: Negative grammar & DDL matrix (222 cases)
+        run: |
+          cargo test -p tsql-lite-core \
+            --test negative_grammar_ddl_differential_matrix \
+            -- --ignored --nocapture
+
+      - name: DML & query differential matrix (960 cases)
+        run: |
+          cargo test -p tsql-lite-core \
+            --test dml_query_fuzz_differential \
+            -- --ignored --nocapture
+
+      - name: Stop SQL Server container
+        if: always()
+        run: docker rm -f sqlserver-diff || true

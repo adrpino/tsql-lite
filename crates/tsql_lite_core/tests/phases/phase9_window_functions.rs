@@ -123,10 +123,10 @@ fn test_window_aggregates() {
     let r = query(&mut e, "SELECT id, amount, SUM(amount) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) AS running_total FROM sales_agg ORDER BY id");
     println!("test_window_aggregates (SUM): {:?}", r);
     assert_eq!(r.rows.len(), 4);
-    assert_eq!(r.rows[0][2], Value::BigInt(100));
-    assert_eq!(r.rows[1][2], Value::BigInt(300));
-    assert_eq!(r.rows[2][2], Value::BigInt(450));
-    assert_eq!(r.rows[3][2], Value::BigInt(700));
+    assert_eq!(r.rows[0][2], Value::Int(100));
+    assert_eq!(r.rows[1][2], Value::Int(300));
+    assert_eq!(r.rows[2][2], Value::Int(450));
+    assert_eq!(r.rows[3][2], Value::Int(700));
 
     // Partitioned average
     let r = query(&mut e, "SELECT product, amount, AVG(amount) OVER (PARTITION BY product ORDER BY product ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS avg_amount FROM sales_agg ORDER BY product, id");
@@ -151,10 +151,10 @@ fn test_window_frames() {
     let r = query(&mut e, "SELECT val, SUM(val) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS moving_sum FROM frames ORDER BY id");
     println!("test_window_frames: {:?}", r);
     assert_eq!(r.rows.len(), 4);
-    assert_eq!(r.rows[0][1], Value::BigInt(30)); // 10+20
-    assert_eq!(r.rows[1][1], Value::BigInt(60)); // 10+20+30
-    assert_eq!(r.rows[2][1], Value::BigInt(90)); // 20+30+40
-    assert_eq!(r.rows[3][1], Value::BigInt(70)); // 30+40
+    assert_eq!(r.rows[0][1], Value::Int(30)); // 10+20
+    assert_eq!(r.rows[1][1], Value::Int(60)); // 10+20+30
+    assert_eq!(r.rows[2][1], Value::Int(90)); // 20+30+40
+    assert_eq!(r.rows[3][1], Value::Int(70)); // 30+40
 }
 
 #[test]

@@ -102,9 +102,9 @@ fn test_group_by_having_and_order_by() {
     );
     assert_eq!(r.rows.len(), 2);
     assert_eq!(r.rows[0][0], Value::VarChar("A".to_string()));
-    assert_eq!(r.rows[0][1], Value::BigInt(12));
+    assert_eq!(r.rows[0][1], Value::Int(12));
     assert_eq!(r.rows[1][0], Value::VarChar("B".to_string()));
-    assert_eq!(r.rows[1][1], Value::BigInt(10));
+    assert_eq!(r.rows[1][1], Value::Int(10));
 }
 
 #[test]

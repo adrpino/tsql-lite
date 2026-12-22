@@ -58,35 +58,35 @@ fn test_window_aggregates_whole_prefix_suffix_and_ties() {
     assert_eq!(r.rows.len(), 6);
     // Partition 1: rows ordered (10,10), (10,20), (20,NULL), (30,30)
     // Row 0: (1, 10, 10)
-    assert_eq!(r.rows[0][3], Value::BigInt(60)); // sum_all
+    assert_eq!(r.rows[0][3], Value::Int(60)); // sum_all
     assert_eq!(r.rows[0][4], Value::BigInt(4)); // cnt_star
     assert_eq!(r.rows[0][5], Value::BigInt(3)); // cnt_v
-    assert_eq!(r.rows[0][6], Value::BigInt(10)); // prefix_rows
-    assert_eq!(r.rows[0][7], Value::BigInt(30)); // prefix_range (includes peer 20!)
-    assert_eq!(r.rows[0][8], Value::BigInt(60)); // suffix_rows
-    assert_eq!(r.rows[0][9], Value::BigInt(60)); // suffix_range
+    assert_eq!(r.rows[0][6], Value::Int(10)); // prefix_rows
+    assert_eq!(r.rows[0][7], Value::Int(30)); // prefix_range (includes peer 20!)
+    assert_eq!(r.rows[0][8], Value::Int(60)); // suffix_rows
+    assert_eq!(r.rows[0][9], Value::Int(60)); // suffix_range
     assert_eq!(r.rows[0][10], Value::Int(10)); // suffix_min
     assert_eq!(r.rows[0][11], Value::Int(10)); // prefix_max
 
     // Row 1: (1, 10, 20) — peer of row 0
-    assert_eq!(r.rows[1][6], Value::BigInt(30)); // prefix_rows
-    assert_eq!(r.rows[1][7], Value::BigInt(30)); // prefix_range
-    assert_eq!(r.rows[1][8], Value::BigInt(50)); // suffix_rows (20 + NULL + 30)
-    assert_eq!(r.rows[1][9], Value::BigInt(60)); // suffix_range (includes peer 10!)
+    assert_eq!(r.rows[1][6], Value::Int(30)); // prefix_rows
+    assert_eq!(r.rows[1][7], Value::Int(30)); // prefix_range
+    assert_eq!(r.rows[1][8], Value::Int(50)); // suffix_rows (20 + NULL + 30)
+    assert_eq!(r.rows[1][9], Value::Int(60)); // suffix_range (includes peer 10!)
     assert_eq!(r.rows[1][10], Value::Int(20)); // suffix_min
     assert_eq!(r.rows[1][11], Value::Int(20)); // prefix_max
 
     // Row 2: (1, 20, NULL)
-    assert_eq!(r.rows[2][6], Value::BigInt(30));
-    assert_eq!(r.rows[2][7], Value::BigInt(30));
-    assert_eq!(r.rows[2][8], Value::BigInt(30));
-    assert_eq!(r.rows[2][9], Value::BigInt(30));
+    assert_eq!(r.rows[2][6], Value::Int(30));
+    assert_eq!(r.rows[2][7], Value::Int(30));
+    assert_eq!(r.rows[2][8], Value::Int(30));
+    assert_eq!(r.rows[2][9], Value::Int(30));
     assert_eq!(r.rows[2][10], Value::Int(30));
 
     // Partition 2: (2, 10, 5), (2, 20, 15)
-    assert_eq!(r.rows[4][3], Value::BigInt(20));
-    assert_eq!(r.rows[4][8], Value::BigInt(20));
-    assert_eq!(r.rows[5][8], Value::BigInt(15));
+    assert_eq!(r.rows[4][3], Value::Int(20));
+    assert_eq!(r.rows[4][8], Value::Int(20));
+    assert_eq!(r.rows[5][8], Value::Int(15));
 }
 
 #[test]
@@ -117,27 +117,27 @@ fn test_window_aggregates_sliding_frames_and_empty_frames() {
 
     assert_eq!(r.rows.len(), 5);
     // id=1: frame [10, NULL]
-    assert_eq!(r.rows[0][1], Value::BigInt(10));
+    assert_eq!(r.rows[0][1], Value::Int(10));
     assert_eq!(r.rows[0][2], Value::Int(10));
     assert_eq!(r.rows[0][3], Value::Int(10));
     assert_eq!(r.rows[0][4], Value::Int(10));
     assert_eq!(r.rows[0][5], Value::BigInt(1));
     assert_eq!(r.rows[0][6], Value::BigInt(2));
-    assert_eq!(r.rows[0][7], Value::BigInt(70)); // id=3,4 -> 30+40
+    assert_eq!(r.rows[0][7], Value::Int(70)); // id=3,4 -> 30+40
     assert_eq!(r.rows[0][8], Value::Null);
     assert_eq!(r.rows[0][9], Value::BigInt(0));
 
     // id=2: frame [10, NULL, 30]
-    assert_eq!(r.rows[1][1], Value::BigInt(40));
+    assert_eq!(r.rows[1][1], Value::Int(40));
     assert_eq!(r.rows[1][2], Value::Int(20));
     assert_eq!(r.rows[1][3], Value::Int(10));
     assert_eq!(r.rows[1][4], Value::Int(30));
     assert_eq!(r.rows[1][5], Value::BigInt(2));
     assert_eq!(r.rows[1][6], Value::BigInt(3));
-    assert_eq!(r.rows[1][7], Value::BigInt(45)); // id=4,5 -> 40+5
+    assert_eq!(r.rows[1][7], Value::Int(45)); // id=4,5 -> 40+5
 
     // id=4: frame [30, 40, 5] -> sum=75, avg=25, min=5, max=40
-    assert_eq!(r.rows[3][1], Value::BigInt(75));
+    assert_eq!(r.rows[3][1], Value::Int(75));
     assert_eq!(r.rows[3][2], Value::Int(25));
     assert_eq!(r.rows[3][3], Value::Int(5));
     assert_eq!(r.rows[3][4], Value::Int(40));
@@ -365,11 +365,11 @@ fn test_window_linear_scale_2000_rows() {
          ORDER BY id",
     );
     assert_eq!(r.rows.len(), n);
-    assert_eq!(r.rows[0][0], Value::BigInt(n as i64));
-    assert_eq!(r.rows[0][1], Value::BigInt(1));
-    assert_eq!(r.rows[n - 1][1], Value::BigInt(n as i64));
-    assert_eq!(r.rows[0][2], Value::BigInt(n as i64));
-    assert_eq!(r.rows[n - 1][2], Value::BigInt(1));
-    assert_eq!(r.rows[500][3], Value::BigInt(201));
+    assert_eq!(r.rows[0][0], Value::Int(n as i32));
+    assert_eq!(r.rows[0][1], Value::Int(1));
+    assert_eq!(r.rows[n - 1][1], Value::Int(n as i32));
+    assert_eq!(r.rows[0][2], Value::Int(n as i32));
+    assert_eq!(r.rows[n - 1][2], Value::Int(1));
+    assert_eq!(r.rows[500][3], Value::Int(201));
     assert_eq!(r.rows[n - 1][5], Value::Int(42));
 }

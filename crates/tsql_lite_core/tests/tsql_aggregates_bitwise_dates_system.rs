@@ -59,7 +59,7 @@ fn aggregates_count_big_stats_checksum_agg_and_distinct() {
     assert_eq!(rows[0][1], Value::BigInt(9));
     assert_eq!(rows[0][2], Value::BigInt(8));
     assert_eq!(rows[0][3], Value::BigInt(5));
-    assert_eq!(rows[0][4], Value::BigInt(27)); // 2+4+5+7+9
+    assert_eq!(rows[0][4], Value::Int(27)); // 2+4+5+7+9
     assert_eq!(rows[0][5], Value::Int(5)); // 27 / 5 = 5 (integer avg)
     assert!((val_as_f64(&rows[0][6]) - (32.0_f64 / 7.0).sqrt()).abs() < 1e-9);
     assert!((val_as_f64(&rows[0][7]) - 2.0).abs() < 1e-9);

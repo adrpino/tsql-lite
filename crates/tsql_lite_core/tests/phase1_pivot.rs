@@ -271,7 +271,7 @@ fn test_pivot_nulls_in_aggregate() {
     );
 
     assert_eq!(r.rows.len(), 1);
-    assert_eq!(r.rows[0][0], Value::BigInt(300));
+    assert_eq!(r.rows[0][0], Value::Int(300));
     assert_eq!(r.rows[0][1], Value::Null);
 }
 

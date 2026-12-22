@@ -23,7 +23,7 @@ fn tvp_procedure_reads_rows() {
 
     let r = query(&mut e, "EXEC dbo.sum_ids @items = @src");
     assert_eq!(r.rows.len(), 1);
-    assert_eq!(r.rows[0][0], Value::BigInt(6));
+    assert_eq!(r.rows[0][0], Value::Int(6));
 }
 
 #[test]
@@ -38,7 +38,7 @@ fn declare_table_variable_from_user_defined_table_type() {
     exec(&mut e, "DECLARE @ids dbo.IntList");
     exec(&mut e, "INSERT INTO @ids VALUES (10), (20), (30)");
     let r = query(&mut e, "EXEC dbo.sum_ids @items = @ids");
-    assert_eq!(r.rows[0][0], Value::BigInt(60));
+    assert_eq!(r.rows[0][0], Value::Int(60));
 
     exec(&mut e, "DECLARE @ids_as AS dbo.IntList");
     exec(&mut e, "INSERT INTO @ids_as VALUES (5)");

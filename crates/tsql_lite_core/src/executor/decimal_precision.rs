@@ -15,7 +15,7 @@ use super::model::ContextTable;
 pub(crate) const MAX_DECIMAL_PRECISION: u8 = 38;
 
 /// `10^38 - 1`, the largest unscaled magnitude representable in SQL Server `DECIMAL(38, s)`.
-const MAX_DECIMAL_MAGNITUDE: u128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
+pub(crate) const MAX_DECIMAL_MAGNITUDE: u128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
 
 /// Computes exact `(precision, scale)` for `e1 + e2` and `e1 - e2` per SQL Server rules.
 pub(crate) fn decimal_add_sub_type(p1: u8, s1: u8, p2: u8, s2: u8) -> (u8, u8) {
@@ -103,7 +103,13 @@ pub(crate) fn decimal_literal_precision(raw: &str) -> Option<(u8, u8)> {
     }
     let (int_part, frac_part) = match s.split_once('.') {
         Some((i, f)) => (i, f),
-        None => return None,
+        None => {
+            if !s.is_empty() && s.len() <= 38 && s.bytes().all(|b| b.is_ascii_digit()) {
+                let trimmed = s.trim_start_matches('0');
+                return Some((trimmed.len().max(1) as u8, 0));
+            }
+            return None;
+        }
     };
     if !int_part.bytes().all(|b| b.is_ascii_digit())
         || !frac_part.bytes().all(|b| b.is_ascii_digit())
@@ -127,6 +133,8 @@ pub(crate) fn decimal_meta_from_data_type(dt: &DataType) -> Option<(u8, u8)> {
         DataType::SmallInt => Some((5, 0)),
         DataType::Int => Some((10, 0)),
         DataType::BigInt => Some((19, 0)),
+        DataType::Money => Some((19, 4)),
+        DataType::SmallMoney => Some((10, 4)),
         _ => None,
     }
 }
@@ -140,6 +148,8 @@ pub(crate) fn decimal_meta_from_spec(spec: &DataTypeSpec) -> Option<(u8, u8)> {
         DataTypeSpec::SmallInt => Some((5, 0)),
         DataTypeSpec::Int => Some((10, 0)),
         DataTypeSpec::BigInt => Some((19, 0)),
+        DataTypeSpec::Money => Some((19, 4)),
+        DataTypeSpec::SmallMoney => Some((10, 4)),
         _ => None,
     }
 }
@@ -334,6 +344,52 @@ pub(crate) fn eval_decimal_mul(
     u256_to_decimal_value(scaled, neg, target_scale, arithabort, ansi_warnings)
 }
 
+/// Exact overflow-free comparison of two signed scaled decimals (`ar * 10^-as_` vs `br * 10^-bs`).
+pub(crate) fn compare_decimals_exact(ar: i128, as_: u8, br: i128, bs: u8) -> std::cmp::Ordering {
+    if ar == 0 && br == 0 {
+        return std::cmp::Ordering::Equal;
+    }
+    let neg_a = ar < 0;
+    let neg_b = br < 0;
+    match (neg_a, neg_b) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => {
+            let max_s = as_.max(bs);
+            let a = U256::from_u128(ar.unsigned_abs()).mul_pow10((max_s - as_) as u32);
+            let b = U256::from_u128(br.unsigned_abs()).mul_pow10((max_s - bs) as u32);
+            let ord = a.cmp(&b);
+            if neg_a {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }
+    }
+}
+
+/// Evaluates `lhs % rhs` using exact SQL Server decimal arithmetic.
+pub(crate) fn eval_decimal_mod(
+    lhs: DecimalOperand,
+    rhs: DecimalOperand,
+    arithabort: bool,
+    ansi_warnings: bool,
+) -> Result<Value, DbError> {
+    if rhs.raw == 0 {
+        return if arithabort || ansi_warnings {
+            Err(DbError::divide_by_zero())
+        } else {
+            Ok(Value::Null)
+        };
+    }
+    let target_scale = lhs.scale.max(rhs.scale);
+    let a = U256::from_u128(lhs.raw.unsigned_abs()).mul_pow10((target_scale - lhs.scale) as u32);
+    let b = U256::from_u128(rhs.raw.unsigned_abs()).mul_pow10((target_scale - rhs.scale) as u32);
+    let (_, rem) = a.div_rem_u256(b);
+    let neg = lhs.raw < 0;
+    u256_to_decimal_value(rem, neg, target_scale, arithabort, ansi_warnings)
+}
+
 /// Evaluates `lhs / rhs` using exact SQL Server decimal precision/scale rules (truncation toward zero).
 pub(crate) fn eval_decimal_div(
     lhs: DecimalOperand,
@@ -398,7 +454,7 @@ fn u256_to_decimal_value(
     Ok(Value::Decimal(raw, scale))
 }
 
-fn count_digits_u128(mut v: u128) -> u8 {
+pub(crate) fn count_digits_u128(mut v: u128) -> u8 {
     if v == 0 {
         return 1;
     }
@@ -410,7 +466,7 @@ fn count_digits_u128(mut v: u128) -> u8 {
     d
 }
 
-fn signed_add_u256(neg_a: bool, a: U256, neg_b: bool, b: U256) -> (bool, U256) {
+pub(crate) fn signed_add_u256(neg_a: bool, a: U256, neg_b: bool, b: U256) -> (bool, U256) {
     if neg_a == neg_b {
         (neg_a, a.add(b))
     } else if a >= b {
@@ -424,7 +480,7 @@ fn signed_add_u256(neg_a: bool, a: U256, neg_b: bool, b: U256) -> (bool, U256) {
 /// Covers all intermediate values for SQL Server `DECIMAL(38, s)` arithmetic
 /// (products up to `10^76`, division numerators up to `10^76`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct U256([u64; 4]);
+pub(crate) struct U256([u64; 4]);
 
 impl PartialOrd for U256 {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
@@ -445,13 +501,13 @@ impl Ord for U256 {
 }
 
 impl U256 {
-    const ZERO: Self = Self([0; 4]);
+    pub(crate) const ZERO: Self = Self([0; 4]);
 
-    fn from_u128(v: u128) -> Self {
+    pub(crate) fn from_u128(v: u128) -> Self {
         Self([v as u64, (v >> 64) as u64, 0, 0])
     }
 
-    fn to_u128(self) -> Option<u128> {
+    pub(crate) fn to_u128(self) -> Option<u128> {
         if self.0[2] != 0 || self.0[3] != 0 {
             None
         } else {
@@ -459,11 +515,11 @@ impl U256 {
         }
     }
 
-    fn is_zero(self) -> bool {
+    pub(crate) fn is_zero(self) -> bool {
         self.0[0] == 0 && self.0[1] == 0 && self.0[2] == 0 && self.0[3] == 0
     }
 
-    fn add(self, rhs: Self) -> Self {
+    pub(crate) fn add(self, rhs: Self) -> Self {
         let mut out = [0u64; 4];
         let mut carry = 0u128;
         for i in 0..4 {
@@ -501,7 +557,7 @@ impl U256 {
         Self(out)
     }
 
-    fn mul_u128(a: u128, b: u128) -> Self {
+    pub(crate) fn mul_u128(a: u128, b: u128) -> Self {
         let a_limbs = [a as u64, (a >> 64) as u64];
         let b_limbs = [b as u64, (b >> 64) as u64];
         let mut out = [0u64; 4];
@@ -517,7 +573,7 @@ impl U256 {
         Self(out)
     }
 
-    fn mul_pow10(mut self, mut exp: u32) -> Self {
+    pub(crate) fn mul_pow10(mut self, mut exp: u32) -> Self {
         const P19: u64 = 10_000_000_000_000_000_000;
         while exp >= 19 {
             self = self.mul_u64(P19);
@@ -540,7 +596,7 @@ impl U256 {
         (Self(q), rem as u64)
     }
 
-    fn div_pow10_round_half_away(self, exp: u32) -> Self {
+    pub(crate) fn div_pow10_round_half_away(self, exp: u32) -> Self {
         let divisor = Self([1, 0, 0, 0]).mul_pow10(exp);
         let (q, r) = self.div_rem_u256(divisor);
         let two_r = r.add(r);
@@ -594,7 +650,7 @@ impl U256 {
         Self(out)
     }
 
-    fn div_rem_u256(self, d: Self) -> (Self, Self) {
+    pub(crate) fn div_rem_u256(self, d: Self) -> (Self, Self) {
         debug_assert!(!d.is_zero());
         if d.0[1] == 0 && d.0[2] == 0 && d.0[3] == 0 {
             let (q, r) = self.div_rem_u64(d.0[0]);

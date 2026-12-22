@@ -76,7 +76,7 @@ fn test_group_by_case_insensitive_and_trimmed_strings() {
     .unwrap();
     assert_eq!(res.rows.len(), 1);
     assert_eq!(res.rows[0][0], Value::BigInt(3));
-    assert_eq!(res.rows[0][1], Value::BigInt(10));
+    assert_eq!(res.rows[0][1], Value::Int(10));
 }
 
 #[test]

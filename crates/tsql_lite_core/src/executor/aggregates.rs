@@ -9,7 +9,6 @@ use super::context::ExecutionContext;
 use super::evaluator::eval_expr;
 pub use super::model::Group;
 use super::string_norm::normalize_identifier;
-use super::value_helpers::rescale_raw;
 use super::value_ops::{compare_values, SqlHashKey};
 use crate::catalog::Catalog;
 use crate::storage::Storage;
@@ -396,8 +395,12 @@ fn dedup_aggregate_values(values: Vec<Value>) -> Vec<Value> {
 #[derive(Clone, Default)]
 pub(crate) struct SumAcc {
     sum_i64: i64,
+    sum_i128_checked: i128,
     sum_f64: f64,
     sum_i128: i128,
+    dec_neg: bool,
+    dec_mag: super::decimal_precision::U256,
+    dec_max_integral: u8,
     current_scale: u8,
     count: usize,
     is_decimal: bool,
@@ -432,18 +435,32 @@ impl SumAcc {
                 self.sum_f64 += f64::from_bits(*v);
             }
             Value::Decimal(raw, scale) => {
+                use super::decimal_precision::{
+                    count_digits_u128, signed_add_u256, MAX_DECIMAL_PRECISION, U256,
+                };
                 self.is_decimal = true;
-                if *scale == self.current_scale {
-                    self.sum_i128 += *raw;
+                let item_int_digits =
+                    count_digits_u128(raw.unsigned_abs()).saturating_sub(*scale);
+                self.dec_max_integral = self.dec_max_integral.max(item_int_digits);
+                let max_scale = self.current_scale.max(*scale);
+                let target_scale = max_scale
+                    .min(MAX_DECIMAL_PRECISION.saturating_sub(self.dec_max_integral));
+                let work_scale = max_scale;
+                let acc = self
+                    .dec_mag
+                    .mul_pow10((work_scale - self.current_scale) as u32);
+                let item = U256::from_u128(raw.unsigned_abs())
+                    .mul_pow10((work_scale - *scale) as u32);
+                let (n, m) = signed_add_u256(self.dec_neg, acc, *raw < 0, item);
+                let final_m = if work_scale > target_scale {
+                    m.div_pow10_round_half_away((work_scale - target_scale) as u32)
                 } else {
-                    let max_scale = self.current_scale.max(*scale);
-                    self.sum_i128 = super::value_helpers::rescale_raw(
-                        self.sum_i128,
-                        self.current_scale,
-                        max_scale,
-                    ) + super::value_helpers::rescale_raw(*raw, *scale, max_scale);
-                    self.current_scale = max_scale;
-                }
+                    m
+                };
+                self.dec_neg = n;
+                self.dec_mag = final_m;
+                self.current_scale = target_scale;
+                self.sum_i128 = self.sum_i128.saturating_add(*raw);
             }
             Value::Money(v) => {
                 self.is_money = true;
@@ -453,10 +470,29 @@ impl SumAcc {
                 self.is_money = true;
                 self.sum_i128 += *v as i128;
             }
-            Value::TinyInt(v) => self.sum_i64 += *v as i64,
-            Value::SmallInt(v) => self.sum_i64 += *v as i64,
-            Value::Int(v) => self.sum_i64 += *v as i64,
-            Value::BigInt(v) => self.sum_i64 += *v,
+            Value::TinyInt(v) => {
+                self.sum_i64 = self.sum_i64.saturating_add(*v as i64);
+                self.sum_i128_checked += *v as i128;
+            }
+            Value::SmallInt(v) => {
+                self.sum_i64 = self.sum_i64.saturating_add(*v as i64);
+                self.sum_i128_checked += *v as i128;
+            }
+            Value::Int(v) => {
+                self.sum_i64 = self.sum_i64.saturating_add(*v as i64);
+                self.sum_i128_checked += *v as i128;
+            }
+            Value::BigInt(v) => {
+                self.sum_i64 = self.sum_i64.saturating_add(*v);
+                self.sum_i128_checked += *v as i128;
+            }
+            Value::Bit(_) => {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 8117,
+                    message: "Operand data type bit is invalid for sum operator.".into(),
+                });
+            }
             _ => return Err(DbError::Execution("SUM requires numeric argument".into())),
         }
         Ok(())
@@ -471,13 +507,29 @@ impl SumAcc {
             return;
         }
         self.count += other.count;
-        self.sum_i64 += other.sum_i64;
+        self.sum_i64 = self.sum_i64.saturating_add(other.sum_i64);
+        self.sum_i128_checked += other.sum_i128_checked;
         self.sum_f64 += other.sum_f64;
         if self.is_decimal || other.is_decimal {
+            use super::decimal_precision::{signed_add_u256, MAX_DECIMAL_PRECISION};
+            self.dec_max_integral = self.dec_max_integral.max(other.dec_max_integral);
             let max_scale = self.current_scale.max(other.current_scale);
-            self.sum_i128 = rescale_raw(self.sum_i128, self.current_scale, max_scale)
-                + rescale_raw(other.sum_i128, other.current_scale, max_scale);
-            self.current_scale = max_scale;
+            let target_scale = max_scale
+                .min(MAX_DECIMAL_PRECISION.saturating_sub(self.dec_max_integral));
+            let a = self
+                .dec_mag
+                .mul_pow10((max_scale - self.current_scale) as u32);
+            let b = other
+                .dec_mag
+                .mul_pow10((max_scale - other.current_scale) as u32);
+            let (n, m) = signed_add_u256(self.dec_neg, a, other.dec_neg, b);
+            self.dec_neg = n;
+            self.dec_mag = if max_scale > target_scale {
+                m.div_pow10_round_half_away((max_scale - target_scale) as u32)
+            } else {
+                m
+            };
+            self.current_scale = target_scale;
         } else {
             self.sum_i128 += other.sum_i128;
         }
@@ -486,19 +538,68 @@ impl SumAcc {
         self.is_money |= other.is_money;
     }
 
-    pub(crate) fn finish_sum(&self) -> Value {
+    pub(crate) fn finish_sum_checked(&self) -> Result<Value, DbError> {
         if self.count == 0 {
-            return Value::Null;
+            return Ok(Value::Null);
         }
         if self.is_float {
-            Value::Float(self.sum_f64.to_bits())
+            Ok(Value::Float(self.sum_f64.to_bits()))
         } else if self.is_money {
-            Value::Money(self.sum_i128)
+            if (i64::MIN as i128..=i64::MAX as i128).contains(&self.sum_i128) {
+                Ok(Value::Money(self.sum_i128))
+            } else {
+                Err(DbError::Custom {
+                    class: 16,
+                    number: 8115,
+                    message: "Arithmetic overflow error converting expression to data type money."
+                        .into(),
+                })
+            }
         } else if self.is_decimal {
-            Value::Decimal(self.sum_i128, self.current_scale)
+            use super::decimal_precision::MAX_DECIMAL_MAGNITUDE;
+            match self.dec_mag.to_u128() {
+                Some(v) if v <= MAX_DECIMAL_MAGNITUDE => {
+                    let raw = if v == 0 {
+                        0
+                    } else if self.dec_neg {
+                        -(v as i128)
+                    } else {
+                        v as i128
+                    };
+                    Ok(Value::Decimal(raw, self.current_scale))
+                }
+                _ => Err(DbError::Custom {
+                    class: 16,
+                    number: 8115,
+                    message:
+                        "Arithmetic overflow error converting expression to data type numeric."
+                            .into(),
+                }),
+            }
+        } else if matches!(self.first_kind, 1..=3) {
+            if (i32::MIN as i128..=i32::MAX as i128).contains(&self.sum_i128_checked) {
+                Ok(Value::Int(self.sum_i128_checked as i32))
+            } else {
+                Err(DbError::Custom {
+                    class: 16,
+                    number: 8115,
+                    message: "Arithmetic overflow error converting expression to data type int."
+                        .into(),
+                })
+            }
+        } else if (i64::MIN as i128..=i64::MAX as i128).contains(&self.sum_i128_checked) {
+            Ok(Value::BigInt(self.sum_i128_checked as i64))
         } else {
-            Value::BigInt(self.sum_i64)
+            Err(DbError::Custom {
+                class: 16,
+                number: 8115,
+                message: "Arithmetic overflow error converting expression to data type bigint.".into(),
+            })
         }
+    }
+
+    pub(crate) fn finish_sum(&self) -> Value {
+        self.finish_sum_checked().unwrap_or(Value::Null)
     }
 
     pub(crate) fn finish_avg(&self) -> Value {
@@ -511,16 +612,26 @@ impl SumAcc {
         } else if self.is_money {
             Value::Money(self.sum_i128 / n)
         } else if self.is_decimal {
+            use super::decimal_precision::U256;
             let result_scale = self.current_scale.max(6);
-            let dividend = rescale_raw(self.sum_i128, self.current_scale, result_scale);
-            Value::Decimal(dividend / n, result_scale)
+            let dividend = self
+                .dec_mag
+                .mul_pow10((result_scale - self.current_scale) as u32);
+            let (q, _) = dividend.div_rem_u256(U256::from_u128(n as u128));
+            let mag = q.to_u128().unwrap_or(0);
+            let raw = if mag == 0 {
+                0
+            } else if self.dec_neg {
+                -(mag as i128)
+            } else {
+                mag as i128
+            };
+            Value::Decimal(raw, result_scale)
         } else {
-            let res = self.sum_i64 / self.count as i64;
+            let res = self.sum_i128_checked / n;
             match self.first_kind {
-                1 => Value::TinyInt(res as u8),
-                2 => Value::SmallInt(res as i16),
-                3 => Value::Int(res as i32),
-                _ => Value::BigInt(res),
+                1..=3 => Value::Int(res as i32),
+                _ => Value::BigInt(res as i64),
             }
         }
     }
@@ -541,7 +652,7 @@ fn eval_aggregate_sum_inner(
     if !distinct {
         let mut acc = SumAcc::default();
         visit_group_values(expr, group, ctx, catalog, storage, clock, |v| acc.push(v))?;
-        return Ok(acc.finish_sum());
+        return acc.finish_sum_checked();
     }
     let values = dedup_aggregate_values(collect_group_values(
         expr, group, ctx, catalog, storage, clock,
@@ -550,7 +661,7 @@ fn eval_aggregate_sum_inner(
     for v in &values {
         acc.push(v)?;
     }
-    Ok(acc.finish_sum())
+    acc.finish_sum_checked()
 }
 
 fn eval_aggregate_avg_inner(

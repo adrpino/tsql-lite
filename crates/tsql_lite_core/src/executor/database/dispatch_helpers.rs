@@ -598,7 +598,7 @@ mod tests {
             .execute_session_batch_sql(sess_a, "SELECT SUM(Val) FROM dbo.vTabB;")
             .unwrap()
             .unwrap();
-        assert_eq!(v_res.rows[0][0], Value::BigInt(220));
+        assert_eq!(v_res.rows[0][0], Value::Int(220));
 
         let c_res = exec
             .execute_session_batch_sql(sess_a, "SELECT Tag FROM dbo.TabC WHERE Id = 1;")

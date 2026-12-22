@@ -112,7 +112,7 @@ fn procedural_declare_multiple_variables() {
         "DECLARE @a INT = 1, @b INT = 2, @c NVARCHAR(10) = N'hello'",
     );
     let r = query(&mut e, "SELECT @a + @b, @c");
-    assert_eq!(r.rows[0][0], Value::BigInt(3));
+    assert_eq!(r.rows[0][0], Value::Int(3));
     assert_eq!(r.rows[0][1].to_string_value(), "hello");
 }
 
@@ -140,7 +140,7 @@ fn procedural_while_with_insert_accumulation() {
     );
 
     let r = query(&mut e, "SELECT SUM(n) FROM dbo.accumulator");
-    assert_eq!(r.rows[0][0], Value::BigInt(15));
+    assert_eq!(r.rows[0][0], Value::Int(15));
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn procedural_proc_parenthesized_params_with_defaults_and_output() {
         "CREATE PROC dbo.double_val (@x INT) AS SELECT @x * 2 AS doubled",
     );
     let r2 = query(&mut e, "EXEC dbo.double_val @x = 7");
-    assert_eq!(r2.rows[0][0], Value::BigInt(14));
+    assert_eq!(r2.rows[0][0], Value::Int(14));
 }
 
 #[test]
@@ -238,7 +238,7 @@ fn procedural_schema_qualified_sp_executesql_and_refresh_procs() {
         &mut e,
         "EXEC sys.sp_executesql N'SELECT @v * 3 AS tripled', N'@v INT', @v = 7",
     );
-    assert_eq!(r.rows[0][0], Value::BigInt(21));
+    assert_eq!(r.rows[0][0], Value::Int(21));
 
     exec(&mut e, "CREATE PROCEDURE dbo.p_ref AS SELECT 1");
     e.execute_batch(

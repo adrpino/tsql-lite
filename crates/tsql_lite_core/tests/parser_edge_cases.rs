@@ -50,14 +50,14 @@ fn parser_empty_statements_ignored() {
 fn parser_line_comment_mid_statement() {
     let mut e = Engine::new();
     let r = query(&mut e, "SELECT 1 -- this is a comment\n + 2");
-    assert_eq!(r.rows[0][0], Value::BigInt(3));
+    assert_eq!(r.rows[0][0], Value::Int(3));
 }
 
 #[test]
 fn parser_block_comment() {
     let mut e = Engine::new();
     let r = query(&mut e, "SELECT /* block comment */ 1 + /* another */ 2");
-    assert_eq!(r.rows[0][0], Value::BigInt(3));
+    assert_eq!(r.rows[0][0], Value::Int(3));
 }
 
 #[test]
@@ -77,14 +77,14 @@ fn parser_unicode_string_literal() {
 fn parser_nested_parentheses() {
     let mut e = Engine::new();
     let r = query(&mut e, "SELECT ((1 + 2) * (3 + 4))");
-    assert_eq!(r.rows[0][0], Value::BigInt(21));
+    assert_eq!(r.rows[0][0], Value::Int(21));
 }
 
 #[test]
 fn parser_case_insensitive_keywords() {
     let mut e = Engine::new();
     let r = query(&mut e, "sElEcT 1 + 2 aS result");
-    assert_eq!(r.rows[0][0], Value::BigInt(3));
+    assert_eq!(r.rows[0][0], Value::Int(3));
     assert_eq!(r.columns[0], "result");
 }
 

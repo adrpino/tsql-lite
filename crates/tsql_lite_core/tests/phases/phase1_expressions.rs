@@ -46,7 +46,7 @@ fn test_arithmetic_add() {
         &mut e,
         "SELECT val + 5 AS result FROM t WHERE name = 'Alice'",
     );
-    assert_eq!(r.rows[0][0], Value::BigInt(15));
+    assert_eq!(r.rows[0][0], Value::Int(15));
 }
 
 #[test]
@@ -54,7 +54,7 @@ fn test_arithmetic_subtract() {
     let mut e = Engine::new();
     setup(&mut e);
     let r = query(&mut e, "SELECT val - 3 AS result FROM t WHERE name = 'Bob'");
-    assert_eq!(r.rows[0][0], Value::BigInt(17));
+    assert_eq!(r.rows[0][0], Value::Int(17));
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn test_arithmetic_multiply() {
         &mut e,
         "SELECT val * 2 AS result FROM t WHERE name = 'Alice'",
     );
-    assert_eq!(r.rows[0][0], Value::BigInt(20));
+    assert_eq!(r.rows[0][0], Value::Int(20));
 }
 
 #[test]
@@ -73,7 +73,7 @@ fn test_arithmetic_divide() {
     let mut e = Engine::new();
     setup(&mut e);
     let r = query(&mut e, "SELECT val / 2 AS result FROM t WHERE name = 'Bob'");
-    assert_eq!(r.rows[0][0], Value::BigInt(10));
+    assert_eq!(r.rows[0][0], Value::Int(10));
 }
 
 #[test]
@@ -94,7 +94,7 @@ fn test_arithmetic_modulo() {
     let mut e = Engine::new();
     setup(&mut e);
     let r = query(&mut e, "SELECT val % 3 AS result FROM t WHERE name = 'Bob'");
-    assert_eq!(r.rows[0][0], Value::BigInt(2));
+    assert_eq!(r.rows[0][0], Value::Int(2));
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn test_arithmetic_precedence_paren() {
     let mut e = Engine::new();
     setup(&mut e);
     let r = query(&mut e, "SELECT (2 + 3) * 4 AS result");
-    assert_eq!(r.rows[0][0], Value::BigInt(20));
+    assert_eq!(r.rows[0][0], Value::Int(20));
 }
 
 #[test]
@@ -148,7 +148,7 @@ fn test_arithmetic_column_expression() {
         &mut e,
         "SELECT val * val AS result FROM t WHERE name = 'Alice'",
     );
-    assert_eq!(r.rows[0][0], Value::BigInt(100));
+    assert_eq!(r.rows[0][0], Value::Int(100));
 }
 
 // ─── CASE expression ───────────────────────────────────────────────────

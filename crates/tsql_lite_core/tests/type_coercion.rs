@@ -245,7 +245,7 @@ fn coercion_table_column_coercion() {
 fn coercion_numeric_plus_numeric() {
     let mut e = Engine::new();
     let r = query(&mut e, "SELECT 10 + 5");
-    assert_eq!(r.rows[0][0], Value::BigInt(15));
+    assert_eq!(r.rows[0][0], Value::Int(15));
 }
 
 #[test]

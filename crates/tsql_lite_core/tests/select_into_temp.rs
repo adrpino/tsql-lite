@@ -33,5 +33,5 @@ fn select_into_temp_table_inside_stored_procedure() {
     let r = e.query("EXEC dbo.summarize_orders").unwrap();
     assert_eq!(r.rows.len(), 1);
     assert_eq!(r.rows[0][0], Value::BigInt(1));
-    assert_eq!(r.rows[0][1], Value::BigInt(250));
+    assert_eq!(r.rows[0][1], Value::Int(250));
 }

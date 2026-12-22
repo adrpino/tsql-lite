@@ -13,10 +13,6 @@ pub(crate) fn to_i64(v: &Value) -> Result<i64, DbError> {
         .ok_or_else(|| DbError::Execution(format!("cannot convert {:?} to integer", v.data_type())))
 }
 
-pub(crate) fn to_decimal_parts(v: &Value) -> (i128, u8) {
-    v.to_decimal_parts()
-}
-
 pub(crate) fn value_to_f64(v: &Value) -> Result<f64, DbError> {
     if let Some(f) = v.to_f64() {
         return Ok(f);

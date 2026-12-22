@@ -27,7 +27,7 @@ env:
 
 jobs:
   differential:
-    name: Differential Matrices vs SQL Server 2019 (2,900 cases)
+    name: Differential Matrices vs SQL Server 2019 (2,931 cases)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -87,7 +87,7 @@ jobs:
             --test negative_grammar_ddl_differential_matrix \
             -- --ignored --nocapture
 
-      - name: DML & query differential matrix (960 cases)
+      - name: DML, query & decimal precision differential matrices (991 cases)
         run: |
           cargo test -p tsql-lite-core \
             --test dml_query_fuzz_differential \

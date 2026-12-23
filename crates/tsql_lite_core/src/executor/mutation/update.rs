@@ -591,6 +591,8 @@ impl<'a> MutationExecutor<'a> {
 
         apply_staged_child_writes(self.storage, staged_child_writes)?;
 
+        let (pre_trigger_snap, pre_trigger_rows) =
+            self.snapshot_for_after_triggers(has_after_triggers, table_id)?;
         let dirty_key = format!("{}\x02{}", table.schema_name, table.name);
         for (idx, stored_row, mut new_row, out_src) in staged_rows {
             crate::executor::temporal::archive_old_row_on_update(
@@ -631,7 +633,7 @@ impl<'a> MutationExecutor<'a> {
             .filter(|a| !a.column.starts_with('@'))
             .map(|a| a.column.clone())
             .collect();
-        self.execute_triggers_with_updated_cols(
+        if let Err(e) = self.execute_triggers_with_updated_cols(
             &table,
             crate::ast::TriggerEvent::Update,
             false,
@@ -639,7 +641,15 @@ impl<'a> MutationExecutor<'a> {
             &deleted_rows_for_output,
             Some(&updated_cols),
             ctx,
-        )?;
+        ) {
+            self.restore_after_trigger_error(
+                pre_trigger_snap.as_ref(),
+                pre_trigger_rows,
+                table_id,
+                ctx,
+            );
+            return Err(e);
+        }
 
         if let Some(ref output) = stmt.output {
             let inserted: Vec<&crate::storage::StoredRow> =

@@ -735,6 +735,7 @@ mod tests {
                     let flags = CollationFlags {
                         case_sensitive: cs,
                         accent_sensitive: as_flag,
+                        binary: false,
                     };
                     assert_eq!(
                         like_match(s, p, None, flags),
@@ -770,6 +771,7 @@ mod tests {
                 let flags = CollationFlags {
                     case_sensitive: cs,
                     accent_sensitive: true,
+                    binary: false,
                 };
                 assert_eq!(
                     like_match(&s_buf, &p_buf, None, flags),

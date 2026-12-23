@@ -249,7 +249,8 @@ pub fn format_date(d: &NaiveDate, style: i32) -> String {
 
 pub fn format_time(t: &NaiveTime, style: i32) -> String {
     match style {
-        108 | 114 => t.format("%H:%M:%S").to_string(),
+        108 => t.format("%H:%M:%S").to_string(),
+        114 => t.format("%H:%M:%S:%3f").to_string(),
         _ => t.format("%H:%M:%S%.f").to_string(),
     }
 }
@@ -264,13 +265,13 @@ pub fn format_datetime(dt: &NaiveDateTime, style: i32) -> String {
         5 => dt.format("%d-%m-%y").to_string(),
         6 => dt.format("%d %b %y").to_string(),
         7 => dt.format("%b %d, %y").to_string(),
-        8 | 108 => dt.format("%H:%M:%S").to_string(),
-        9 => dt.format("%b %e %Y %l:%M:%S:%f%p").to_string(),
+        8 | 24 | 108 => dt.format("%H:%M:%S").to_string(),
+        9 | 109 => dt.format("%b %e %Y %l:%M:%S:%3f%p").to_string(),
         10 => dt.format("%m-%d-%y").to_string(),
         11 => dt.format("%y/%m/%d").to_string(),
         12 => dt.format("%y%m%d").to_string(),
-        13 => dt.format("%d %b %Y %H:%M:%S:%f").to_string(),
-        14 => dt.format("%H:%M:%S:%f").to_string(),
+        13 | 113 => dt.format("%d %b %Y %H:%M:%S:%3f").to_string(),
+        14 | 114 => dt.format("%H:%M:%S:%3f").to_string(),
         20 | 120 => dt.format("%Y-%m-%d %H:%M:%S").to_string(),
         21 | 25 | 121 => {
             if dt
@@ -283,6 +284,7 @@ pub fn format_datetime(dt: &NaiveDateTime, style: i32) -> String {
                 dt.format("%Y-%m-%d %H:%M:%S%.f").to_string()
             }
         }
+        22 => dt.format("%m/%d/%y %l:%M:%S %p").to_string(),
         23 => dt.format("%Y-%m-%d").to_string(),
         101 => dt.format("%m/%d/%Y").to_string(),
         102 => dt.format("%Y.%m.%d").to_string(),
@@ -291,15 +293,13 @@ pub fn format_datetime(dt: &NaiveDateTime, style: i32) -> String {
         105 => dt.format("%d-%m-%Y").to_string(),
         106 => dt.format("%d %b %Y").to_string(),
         107 => dt.format("%b %d, %Y").to_string(),
-        109 => dt.format("%b %d %Y %I:%M:%S:%f%p").to_string(),
         110 => dt.format("%m-%d-%Y").to_string(),
         111 => dt.format("%Y/%m/%d").to_string(),
         112 => dt.format("%Y%m%d").to_string(),
-        113 => dt.format("%d %b %Y %H:%M:%S:%f").to_string(),
         126 => dt.format("%Y-%m-%dT%H:%M:%S%.f").to_string(),
         127 => dt.format("%Y-%m-%dT%H:%M:%S%.f").to_string(),
-        130 => dt.format("%d %b %Y %H:%M:%S:%f").to_string(),
-        131 => dt.format("%d/%m/%Y %H:%M:%S:%f").to_string(),
+        130 => dt.format("%d %b %Y %H:%M:%S:%3f").to_string(),
+        131 => dt.format("%d/%m/%Y %H:%M:%S:%3f").to_string(),
         _ => dt.format("%Y-%m-%d %H:%M:%S%.f").to_string(),
     }
 }

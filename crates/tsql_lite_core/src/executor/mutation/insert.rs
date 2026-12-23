@@ -176,16 +176,8 @@ impl<'a> MutationExecutor<'a> {
             .into_iter()
             .any(|t| !t.is_instead_of);
 
-        let pre_trigger_snap = if has_after_triggers {
-            self.storage.take_fast_snapshot()
-        } else {
-            None
-        };
-        let pre_trigger_rows = if has_after_triggers && pre_trigger_snap.is_none() {
-            Some(self.storage.get_rows(table_id)?)
-        } else {
-            None
-        };
+        let (pre_trigger_snap, pre_trigger_rows) =
+            self.snapshot_for_after_triggers(has_after_triggers, table_id)?;
 
         let collect_rows = stmt.output.is_some() || has_after_triggers;
         let inserted_rows_for_output =
@@ -200,19 +192,12 @@ impl<'a> MutationExecutor<'a> {
             &[],
             ctx,
         ) {
-            // An error inside an AFTER INSERT trigger rolls back the triggering statement
-            // (and any partial table mutations performed by the trigger).
-            if let Some(ref snap) = pre_trigger_snap {
-                let preserve_ids: std::collections::HashSet<u32> = ctx
-                    .session
-                    .var_map
-                    .values()
-                    .filter_map(|phys| self.catalog.find_table("dbo", phys).map(|t| t.id))
-                    .collect();
-                let _ = self.storage.restore_fast_snapshot(snap, &preserve_ids);
-            } else if let Some(prev_rows) = pre_trigger_rows {
-                let _ = self.storage.replace_table(table_id, prev_rows);
-            }
+            self.restore_after_trigger_error(
+                pre_trigger_snap.as_ref(),
+                pre_trigger_rows,
+                table_id,
+                ctx,
+            );
             return Err(e);
         }
 

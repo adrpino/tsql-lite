@@ -14,6 +14,23 @@ use super::super::super::value_ops::{compare_values, truthy, SqlHashKey};
 
 type CompositeUniqueEntry<'a> = (Option<&'a str>, Vec<usize>, HashSet<Vec<SqlHashKey>>);
 
+fn col_hash_key(table: &TableDef, col_idx: usize, val: &Value) -> SqlHashKey {
+    if let Some(ref coll) = table.columns[col_idx].collation {
+        let flags = crate::executor::collation::CollationFlags::parse_collation_name(coll);
+        return SqlHashKey::from_value_with_collation(val, flags);
+    }
+    SqlHashKey::from_value(val)
+}
+
+fn col_values_equal(table: &TableDef, col_idx: usize, a: &Value, b: &Value) -> bool {
+    if let Some(ref coll) = table.columns[col_idx].collation {
+        let flags = crate::executor::collation::CollationFlags::parse_collation_name(coll);
+        return crate::executor::collation::compare_values_with_collation(a, b, flags)
+            == Ordering::Equal;
+    }
+    compare_values(a, b) == Ordering::Equal
+}
+
 pub(crate) struct UniqueBatchValidator<'a> {
     single_uniques: Vec<(usize, &'a str, HashSet<SqlHashKey>)>,
     composite_uniques: Vec<CompositeUniqueEntry<'a>>,
@@ -69,12 +86,12 @@ impl<'a> UniqueBatchValidator<'a> {
                 return;
             }
             for (col_idx, _, set) in &mut single_uniques {
-                set.insert(SqlHashKey::from_value(&row.values[*col_idx]));
+                set.insert(col_hash_key(table, *col_idx, &row.values[*col_idx]));
             }
             for (_, cols, set) in &mut composite_uniques {
                 let tuple = cols
                     .iter()
-                    .map(|&ci| SqlHashKey::from_value(&row.values[ci]))
+                    .map(|&ci| col_hash_key(table, ci, &row.values[ci]))
                     .collect();
                 set.insert(tuple);
             }
@@ -82,7 +99,7 @@ impl<'a> UniqueBatchValidator<'a> {
                 if cols.iter().all(|&ci| !row.values[ci].is_null()) {
                     let tuple = cols
                         .iter()
-                        .map(|&ci| SqlHashKey::from_value(&row.values[ci]))
+                        .map(|&ci| col_hash_key(table, ci, &row.values[ci]))
                         .collect();
                     set.insert(tuple);
                 }
@@ -120,17 +137,21 @@ impl<'a> UniqueBatchValidator<'a> {
         }
         // Check all constraints before mutating sets so a failed row never poisons the validator.
         for (col_idx, col_name, set) in &self.single_uniques {
-            if set.contains(&SqlHashKey::from_value(&new_row.values[*col_idx])) {
-                return Err(DbError::Execution(format!(
-                    "Violation of UNIQUE KEY constraint on column '{}'. Cannot insert duplicate key.",
-                    col_name
-                )));
+            if set.contains(&col_hash_key(table, *col_idx, &new_row.values[*col_idx])) {
+                return Err(DbError::Custom {
+                    class: 14,
+                    number: 2627,
+                    message: format!(
+                        "Violation of UNIQUE KEY constraint on column '{}'. Cannot insert duplicate key.",
+                        col_name
+                    ),
+                });
             }
         }
         for (uq_name, cols, set) in &self.composite_uniques {
             let tuple: Vec<SqlHashKey> = cols
                 .iter()
-                .map(|&ci| SqlHashKey::from_value(&new_row.values[ci]))
+                .map(|&ci| col_hash_key(table, ci, &new_row.values[ci]))
                 .collect();
             if set.contains(&tuple) {
                 return Err(composite_unique_error(*uq_name));
@@ -140,24 +161,26 @@ impl<'a> UniqueBatchValidator<'a> {
             if cols.iter().all(|&ci| !new_row.values[ci].is_null()) {
                 let tuple: Vec<SqlHashKey> = cols
                     .iter()
-                    .map(|&ci| SqlHashKey::from_value(&new_row.values[ci]))
+                    .map(|&ci| col_hash_key(table, ci, &new_row.values[ci]))
                     .collect();
                 if set.contains(&tuple) {
-                    return Err(DbError::Execution(
-                        "Violation of PRIMARY KEY constraint. Cannot insert duplicate key."
+                    return Err(DbError::Custom {
+                        class: 14,
+                        number: 2627,
+                        message: "Violation of PRIMARY KEY constraint. Cannot insert duplicate key."
                             .to_string(),
-                    ));
+                    });
                 }
             }
         }
 
         for (col_idx, _, set) in &mut self.single_uniques {
-            set.insert(SqlHashKey::from_value(&new_row.values[*col_idx]));
+            set.insert(col_hash_key(table, *col_idx, &new_row.values[*col_idx]));
         }
         for (_, cols, set) in &mut self.composite_uniques {
             let tuple = cols
                 .iter()
-                .map(|&ci| SqlHashKey::from_value(&new_row.values[ci]))
+                .map(|&ci| col_hash_key(table, ci, &new_row.values[ci]))
                 .collect();
             set.insert(tuple);
         }
@@ -165,7 +188,7 @@ impl<'a> UniqueBatchValidator<'a> {
             if cols.iter().all(|&ci| !new_row.values[ci].is_null()) {
                 let tuple = cols
                     .iter()
-                    .map(|&ci| SqlHashKey::from_value(&new_row.values[ci]))
+                    .map(|&ci| col_hash_key(table, ci, &new_row.values[ci]))
                     .collect();
                 set.insert(tuple);
             }
@@ -628,6 +651,23 @@ fn index_key_positions(table: &TableDef, idx: &IndexDef) -> Option<Vec<usize>> {
     Some(positions)
 }
 
+fn key_tuples_equal_with_table(
+    table: &TableDef,
+    a: &StoredRow,
+    b: &StoredRow,
+    positions: &[usize],
+) -> bool {
+    positions.iter().all(|&pos| {
+        let va = &a.values[pos];
+        let vb = &b.values[pos];
+        match (va.is_null(), vb.is_null()) {
+            (true, true) => true,
+            (true, false) | (false, true) => false,
+            (false, false) => col_values_equal(table, pos, va, vb),
+        }
+    })
+}
+
 fn key_tuples_equal(a: &StoredRow, b: &StoredRow, positions: &[usize]) -> bool {
     positions.iter().all(|&pos| {
         let va = &a.values[pos];
@@ -660,41 +700,45 @@ impl UniqueKeySet {
         }
     }
 
-    fn contains_row(&self, row: &StoredRow, positions: &[usize]) -> bool {
+    fn contains_row(&self, table: &TableDef, row: &StoredRow, positions: &[usize]) -> bool {
         match self {
-            Self::Single(set) => set.contains(&SqlHashKey::from_value(&row.values[positions[0]])),
+            Self::Single(set) => {
+                set.contains(&col_hash_key(table, positions[0], &row.values[positions[0]]))
+            }
             Self::Multi(set) => {
                 let tuple: Vec<SqlHashKey> = positions
                     .iter()
-                    .map(|&ci| SqlHashKey::from_value(&row.values[ci]))
+                    .map(|&ci| col_hash_key(table, ci, &row.values[ci]))
                     .collect();
                 set.contains(&tuple)
             }
         }
     }
 
-    fn insert_row(&mut self, row: &StoredRow, positions: &[usize]) -> bool {
+    fn insert_row(&mut self, table: &TableDef, row: &StoredRow, positions: &[usize]) -> bool {
         match self {
-            Self::Single(set) => set.insert(SqlHashKey::from_value(&row.values[positions[0]])),
+            Self::Single(set) => {
+                set.insert(col_hash_key(table, positions[0], &row.values[positions[0]]))
+            }
             Self::Multi(set) => {
                 let tuple: Vec<SqlHashKey> = positions
                     .iter()
-                    .map(|&ci| SqlHashKey::from_value(&row.values[ci]))
+                    .map(|&ci| col_hash_key(table, ci, &row.values[ci]))
                     .collect();
                 set.insert(tuple)
             }
         }
     }
 
-    fn remove_row(&mut self, row: &StoredRow, positions: &[usize]) {
+    fn remove_row(&mut self, table: &TableDef, row: &StoredRow, positions: &[usize]) {
         match self {
             Self::Single(set) => {
-                set.remove(&SqlHashKey::from_value(&row.values[positions[0]]));
+                set.remove(&col_hash_key(table, positions[0], &row.values[positions[0]]));
             }
             Self::Multi(set) => {
                 let tuple: Vec<SqlHashKey> = positions
                     .iter()
-                    .map(|&ci| SqlHashKey::from_value(&row.values[ci]))
+                    .map(|&ci| col_hash_key(table, ci, &row.values[ci]))
                     .collect();
                 set.remove(&tuple);
             }
@@ -707,6 +751,7 @@ struct CompiledUniqueIndexCheck {
     positions: Vec<usize>,
     filter_predicate: Option<Box<Expr>>,
     seen_keys: Option<UniqueKeySet>,
+    pending_filtered: Vec<StoredRow>,
 }
 
 /// Statement-scoped validator for unique indexes on a target table.
@@ -747,6 +792,7 @@ impl UniqueIndexBatchValidator {
                 positions,
                 filter_predicate: idx.filter_predicate.clone(),
                 seen_keys,
+                pending_filtered: Vec::new(),
             });
         }
 
@@ -757,7 +803,7 @@ impl UniqueIndexBatchValidator {
                 }
                 for check in &mut checks {
                     if let Some(ref mut set) = check.seen_keys {
-                        set.insert_row(row, &check.positions);
+                        set.insert_row(table, row, &check.positions);
                     }
                 }
             };
@@ -804,7 +850,12 @@ pub(crate) fn enforce_unique_indexes_on_single_insert(
         let Some(positions) = index_key_positions(table, idx) else {
             continue;
         };
-        if idx.filter_predicate.is_none() && can_hash_unique_columns(table, &positions) {
+        if idx.filter_predicate.is_none()
+            && can_hash_unique_columns(table, &positions)
+            && positions
+                .iter()
+                .all(|&ci| table.columns[ci].collation.is_none())
+        {
             if let Some(exists) =
                 storage.check_unique_key_cached(table_id, &positions, false, candidate_row)
             {
@@ -819,6 +870,7 @@ pub(crate) fn enforce_unique_indexes_on_single_insert(
             positions,
             filter_predicate: idx.filter_predicate.clone(),
             seen_keys: None,
+            pending_filtered: Vec::new(),
         });
     }
     for check in &fallback_checks {
@@ -857,7 +909,7 @@ impl UniqueIndexBatchValidator {
         // never poisons statement-scoped state.
         for check in &self.checks {
             if let Some(ref set) = check.seen_keys {
-                if set.contains_row(candidate_row, &check.positions) {
+                if set.contains_row(table, candidate_row, &check.positions) {
                     return Err(duplicate_unique_index_error(table, &check.index_name));
                 }
             } else {
@@ -872,11 +924,41 @@ impl UniqueIndexBatchValidator {
                     ctx,
                     clock,
                 )?;
+                if check.filter_predicate.is_some()
+                    && row_matches_filter(
+                        table,
+                        candidate_row,
+                        &check.filter_predicate,
+                        ctx,
+                        catalog,
+                        storage,
+                        clock,
+                    )?
+                {
+                    for prev in &check.pending_filtered {
+                        if key_tuples_equal_with_table(table, candidate_row, prev, &check.positions)
+                        {
+                            return Err(duplicate_unique_index_error(table, &check.index_name));
+                        }
+                    }
+                }
             }
         }
         for check in &mut self.checks {
             if let Some(ref mut set) = check.seen_keys {
-                set.insert_row(candidate_row, &check.positions);
+                set.insert_row(table, candidate_row, &check.positions);
+            } else if check.filter_predicate.is_some()
+                && row_matches_filter(
+                    table,
+                    candidate_row,
+                    &check.filter_predicate,
+                    ctx,
+                    catalog,
+                    storage,
+                    clock,
+                )?
+            {
+                check.pending_filtered.push(candidate_row.clone());
             }
         }
         Ok(())
@@ -905,7 +987,7 @@ impl UniqueIndexBatchValidator {
                     continue;
                 }
                 changed[i] = true;
-                if set.contains_row(new_row, &check.positions) {
+                if set.contains_row(table, new_row, &check.positions) {
                     return Err(duplicate_unique_index_error(table, &check.index_name));
                 }
             } else {
@@ -925,8 +1007,8 @@ impl UniqueIndexBatchValidator {
         for (i, check) in self.checks.iter_mut().enumerate() {
             if changed[i] {
                 if let Some(ref mut set) = check.seen_keys {
-                    set.remove_row(old_row, &check.positions);
-                    set.insert_row(new_row, &check.positions);
+                    set.remove_row(table, old_row, &check.positions);
+                    set.insert_row(table, new_row, &check.positions);
                 }
             }
         }
@@ -935,12 +1017,16 @@ impl UniqueIndexBatchValidator {
 }
 
 fn duplicate_unique_index_error(table: &TableDef, index_name: &str) -> DbError {
-    DbError::Execution(format!(
-        "Cannot insert duplicate key row in object '{}.{}' with unique index '{}'.",
-        table.schema_or_dbo(),
-        table.name,
-        index_name
-    ))
+    DbError::Custom {
+        class: 14,
+        number: 2601,
+        message: format!(
+            "Cannot insert duplicate key row in object '{}.{}' with unique index '{}'.",
+            table.schema_or_dbo(),
+            table.name,
+            index_name
+        ),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -971,7 +1057,7 @@ fn enforce_single_unique_index_fallback(
             if existing.deleted || skip_row_idx == Some(i) {
                 continue;
             }
-            if !key_tuples_equal(candidate_row, existing, &check.positions) {
+            if !key_tuples_equal_with_table(table, candidate_row, existing, &check.positions) {
                 continue;
             }
             if row_matches_filter(
@@ -1053,7 +1139,7 @@ pub(crate) fn validate_existing_rows_for_unique_index(
         let mut seen = UniqueKeySet::new(positions.len());
         for row in &rows {
             if row_matches_filter(table, row, filter_predicate, ctx, catalog, storage, clock)?
-                && !seen.insert_row(row, &positions)
+                && !seen.insert_row(table, row, &positions)
             {
                 return Err(dup_err());
             }
@@ -1223,11 +1309,15 @@ pub(crate) fn validate_rows_unique_constraints_and_indexes(
         } else {
             let mut seen = HashSet::with_capacity(rows.len());
             for row in rows {
-                if !row.deleted && !seen.insert(SqlHashKey::from_value(&row.values[col_idx])) {
-                    return Err(DbError::Execution(format!(
-                        "Violation of UNIQUE KEY constraint on column '{}'. Cannot insert duplicate key.",
-                        col.name
-                    )));
+                if !row.deleted && !seen.insert(col_hash_key(table, col_idx, &row.values[col_idx])) {
+                    return Err(DbError::Custom {
+                        class: 14,
+                        number: 2627,
+                        message: format!(
+                            "Violation of UNIQUE KEY constraint on column '{}'. Cannot insert duplicate key.",
+                            col.name
+                        ),
+                    });
                 }
             }
         }

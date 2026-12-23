@@ -29,7 +29,7 @@ use harness::{
 use tsql_lite_core::storage::btree_index::IndexKey;
 use tsql_lite_core::storage::BTreeIndex;
 use tsql_lite_core::types::Value;
-use tsql_lite_core::{Engine, PersistentDatabase};
+use tsql_lite_core::{Database, Engine, PersistentDatabase, SessionManager};
 
 struct Rng(u64);
 
@@ -2448,4 +2448,765 @@ fn adversarial_error_atomicity_differential() {
             panic!("{} error atomicity case(s) failed", fails.len());
         }
     });
+}
+
+// ── Shared runner for single-session live SQL Server 2019 case matrices ──
+
+struct MegaCase {
+    name: &'static str,
+    sql: &'static str,
+    ordered: bool,
+}
+
+async fn run_mega_matrix(title: &str, cases: &[MegaCase], db_prefix: &str) {
+    let cfg = LiveSqlServerConfig::from_env();
+    let report_only = std::env::var("SQLSERVER_FUZZ_REPORT_ONLY").is_ok();
+    let mut client = connect_sqlserver(&cfg).await.expect("connect sqlserver");
+    let mut pass = 0usize;
+    let mut fails = Vec::new();
+
+    for (i, c) in cases.iter().enumerate() {
+        let db_name = format!("{db_prefix}_{}_{}", std::process::id(), i);
+        let drop_sql = format!(
+            "IF DB_ID('{db_name}') IS NOT NULL BEGIN ALTER DATABASE [{db_name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db_name}]; END;"
+        );
+        let _ = run_sqlserver_batch_detailed(&mut client, "USE master;").await;
+        let _ = run_sqlserver_batch_detailed(&mut client, &drop_sql).await;
+        run_sqlserver_batch_detailed(&mut client, &format!("CREATE DATABASE [{db_name}];"))
+            .await
+            .unwrap();
+        run_sqlserver_batch_detailed(&mut client, &format!("USE [{db_name}];"))
+            .await
+            .unwrap();
+
+        let batches = split_go_batches(c.sql);
+        let mut ss_res: Result<Vec<Vec<DiffValue>>, BatchError> = Ok(Vec::new());
+        for b in &batches {
+            ss_res = run_sqlserver_batch_detailed(&mut client, b).await;
+            if ss_res.is_err() {
+                break;
+            }
+        }
+
+        let engine = Engine::new();
+        let mut tl_res: Result<Vec<Vec<DiffValue>>, BatchError> = Ok(Vec::new());
+        for b in &batches {
+            tl_res = run_tsql_lite_batch_detailed(&engine, b);
+            if tl_res.is_err() {
+                break;
+            }
+        }
+
+        let _ = run_sqlserver_batch_detailed(&mut client, "USE master;").await;
+        let _ = run_sqlserver_batch_detailed(&mut client, &drop_sql).await;
+
+        match (ss_res, tl_res) {
+            (Ok(mut s), Ok(mut t)) => {
+                if !c.ordered {
+                    s.sort_by_key(|r| format!("{r:?}"));
+                    t.sort_by_key(|r| format!("{r:?}"));
+                }
+                if s == t {
+                    pass += 1;
+                } else {
+                    fails.push(format!(
+                        "[{}] MISMATCH\n  sqlserver: {s:?}\n  tsql-lite: {t:?}",
+                        c.name
+                    ));
+                }
+            }
+            (Err(se), Err(te)) if se.code == te.code => pass += 1,
+            (sr, tr) => fails.push(format!(
+                "[{}] DIVERGENCE\n  sqlserver: {sr:?}\n  tsql-lite: {tr:?}",
+                c.name
+            )),
+        }
+    }
+
+    println!("\n=== {title}: {pass}/{} ===", cases.len());
+    for f in &fails {
+        println!("\nFAIL: {f}");
+    }
+    if !report_only && !fails.is_empty() {
+        panic!("{} case(s) failed in {title}", fails.len());
+    }
+}
+
+// ── Family 1: ALTER TABLE schema evolution & cascading FKs ───────────────
+
+const ALTER_FK_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "alter_add_not_null_default_populates_existing_rows",
+        sql: "CREATE TABLE ev1 (id INT PRIMARY KEY, name VARCHAR(20));
+              INSERT INTO ev1 VALUES (1, 'a'), (2, 'b');
+              ALTER TABLE ev1 ADD status INT NOT NULL DEFAULT 7;
+              SELECT id, name, status FROM ev1 ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alter_add_nullable_column_fills_null",
+        sql: "CREATE TABLE ev2 (id INT PRIMARY KEY);
+              INSERT INTO ev2 VALUES (1), (2);
+              ALTER TABLE ev2 ADD note VARCHAR(20) NULL;
+              INSERT INTO ev2 (id, note) VALUES (3, 'hi');
+              SELECT id, note FROM ev2 ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alter_drop_column_preserves_other_data",
+        sql: "CREATE TABLE ev3 (id INT PRIMARY KEY, mid VARCHAR(10), tail INT);
+              INSERT INTO ev3 VALUES (1, 'x', 10), (2, 'y', 20);
+              ALTER TABLE ev3 DROP COLUMN mid;
+              SELECT id, tail FROM ev3 ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alter_column_widen_varchar",
+        sql: "CREATE TABLE ev4 (id INT PRIMARY KEY, code VARCHAR(3));
+              INSERT INTO ev4 VALUES (1, 'abc');
+              ALTER TABLE ev4 ALTER COLUMN code VARCHAR(20) NOT NULL;
+              INSERT INTO ev4 VALUES (2, 'abcdefghij');
+              SELECT id, code FROM ev4 ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alter_column_nullability_rejects_null",
+        sql: "CREATE TABLE ev5 (id INT PRIMARY KEY, v INT NULL);
+              INSERT INTO ev5 VALUES (1, 10);
+              ALTER TABLE ev5 ALTER COLUMN v INT NOT NULL;
+              INSERT INTO ev5 VALUES (2, NULL);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alter_add_check_constraint_rejects_bad_row",
+        sql: "CREATE TABLE ev6 (id INT PRIMARY KEY, v INT);
+              INSERT INTO ev6 VALUES (1, 10);
+              ALTER TABLE ev6 ADD CONSTRAINT CK_ev6_pos CHECK (v > 0);
+              INSERT INTO ev6 VALUES (2, -5);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "fk_on_delete_cascade",
+        sql: "CREATE TABLE fk_p1 (id INT PRIMARY KEY);
+              CREATE TABLE fk_c1 (id INT PRIMARY KEY, pid INT NOT NULL REFERENCES fk_p1(id) ON DELETE CASCADE);
+              INSERT INTO fk_p1 VALUES (1), (2);
+              INSERT INTO fk_c1 VALUES (10, 1), (11, 1), (20, 2);
+              DELETE FROM fk_p1 WHERE id = 1;
+              SELECT id, pid FROM fk_c1 ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "fk_on_delete_set_null",
+        sql: "CREATE TABLE fk_p2 (id INT PRIMARY KEY);
+              CREATE TABLE fk_c2 (id INT PRIMARY KEY, pid INT NULL REFERENCES fk_p2(id) ON DELETE SET NULL);
+              INSERT INTO fk_p2 VALUES (1), (2);
+              INSERT INTO fk_c2 VALUES (10, 1), (20, 2);
+              DELETE FROM fk_p2 WHERE id = 1;
+              SELECT id, pid FROM fk_c2 ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "fk_on_delete_set_default",
+        sql: "CREATE TABLE fk_p3 (id INT PRIMARY KEY);
+              CREATE TABLE fk_c3 (id INT PRIMARY KEY, pid INT NOT NULL DEFAULT 2 REFERENCES fk_p3(id) ON DELETE SET DEFAULT);
+              INSERT INTO fk_p3 VALUES (1), (2);
+              INSERT INTO fk_c3 VALUES (10, 1), (20, 2);
+              DELETE FROM fk_p3 WHERE id = 1;
+              SELECT id, pid FROM fk_c3 ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "fk_on_update_cascade",
+        sql: "CREATE TABLE fk_p4 (id INT PRIMARY KEY);
+              CREATE TABLE fk_c4 (id INT PRIMARY KEY, pid INT NOT NULL REFERENCES fk_p4(id) ON UPDATE CASCADE);
+              INSERT INTO fk_p4 VALUES (1), (2);
+              INSERT INTO fk_c4 VALUES (10, 1), (20, 2);
+              UPDATE fk_p4 SET id = 99 WHERE id = 1;
+              SELECT id, pid FROM fk_c4 ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "fk_self_referencing_blocks_delete_parent",
+        sql: "CREATE TABLE fk_self (id INT PRIMARY KEY, mgr_id INT NULL REFERENCES fk_self(id));
+              INSERT INTO fk_self VALUES (1, NULL), (2, 1);
+              DELETE FROM fk_self WHERE id = 1;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "fk_composite_key_enforcement",
+        sql: "CREATE TABLE fk_cp (a INT NOT NULL, b INT NOT NULL, PRIMARY KEY (a, b));
+              CREATE TABLE fk_cc (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, FOREIGN KEY (a, b) REFERENCES fk_cp(a, b));
+              INSERT INTO fk_cp VALUES (1, 10), (2, 20);
+              INSERT INTO fk_cc VALUES (1, 1, 10);
+              INSERT INTO fk_cc VALUES (2, 1, 20);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "computed_column_updates_on_update",
+        sql: "CREATE TABLE comp_t (id INT PRIMARY KEY, qty INT, price INT, total AS (qty * price));
+              INSERT INTO comp_t (id, qty, price) VALUES (1, 3, 10), (2, 5, 4);
+              UPDATE comp_t SET qty = 7 WHERE id = 1;
+              SELECT id, total FROM comp_t ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "filtered_unique_index_allows_multiple_nulls",
+        sql: "CREATE TABLE fux (id INT PRIMARY KEY, code VARCHAR(20) NULL);
+              CREATE UNIQUE INDEX ux_fux_code ON fux (code) WHERE code IS NOT NULL;
+              INSERT INTO fux VALUES (1, NULL), (2, NULL), (3, 'A');
+              SELECT COUNT(*) FROM fux;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "filtered_unique_index_rejects_non_null_dup",
+        sql: "CREATE TABLE fux2 (id INT PRIMARY KEY, code VARCHAR(20) NULL);
+              CREATE UNIQUE INDEX ux_fux2_code ON fux2 (code) WHERE code IS NOT NULL;
+              INSERT INTO fux2 VALUES (1, 'A'), (2, 'A');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "sp_rename_column_and_table",
+        sql: "CREATE TABLE rn_old (id INT PRIMARY KEY, old_col INT);
+              INSERT INTO rn_old VALUES (1, 42);
+              EXEC sp_rename 'dbo.rn_old.old_col', 'new_col', 'COLUMN';
+              EXEC sp_rename 'dbo.rn_old', 'rn_new';
+              SELECT id, new_col FROM dbo.rn_new;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_alter_fk_cascade_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "ALTER TABLE / FK CASCADE MATRIX",
+        ALTER_FK_CASES,
+        "tsql_lite_alter",
+    ));
+}
+
+// ── Family 2: Collation (CS_AS / CI_AS / CI_AI) & Unicode ────────────────
+
+const COLLATION_UNICODE_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "collate_cs_as_equality",
+        sql: "SELECT
+                  CASE WHEN 'Alpha' COLLATE Latin1_General_CS_AS = 'alpha' COLLATE Latin1_General_CS_AS THEN 1 ELSE 0 END,
+                  CASE WHEN 'Alpha' COLLATE Latin1_General_CS_AS = 'Alpha' COLLATE Latin1_General_CS_AS THEN 1 ELSE 0 END;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "collate_ci_as_accents_distinct",
+        sql: "SELECT
+                  CASE WHEN N'café' COLLATE Latin1_General_CI_AS = N'CAFE' COLLATE Latin1_General_CI_AS THEN 1 ELSE 0 END,
+                  CASE WHEN N'Café' COLLATE Latin1_General_CI_AS = N'café' COLLATE Latin1_General_CI_AS THEN 1 ELSE 0 END;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "collate_ci_ai_accents_equal",
+        sql: "SELECT
+                  CASE WHEN N'café' COLLATE Latin1_General_CI_AI = N'CAFE' COLLATE Latin1_General_CI_AI THEN 1 ELSE 0 END,
+                  CASE WHEN N'naïve' COLLATE Latin1_General_CI_AI = N'naive' COLLATE Latin1_General_CI_AI THEN 1 ELSE 0 END;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "collate_cs_as_group_by_splits_case",
+        sql: "CREATE TABLE col_g (s VARCHAR(20));
+              INSERT INTO col_g VALUES ('A'), ('a'), ('A');
+              SELECT COUNT(*) FROM (
+                  SELECT s COLLATE Latin1_General_CS_AS AS k FROM col_g GROUP BY s COLLATE Latin1_General_CS_AS
+              ) t;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "collate_cs_as_order_by",
+        sql: "CREATE TABLE col_o (s VARCHAR(20));
+              INSERT INTO col_o VALUES ('b'), ('A'), ('a'), ('B');
+              SELECT s FROM col_o ORDER BY s COLLATE Latin1_General_CS_AS;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "collate_cs_as_like",
+        sql: "SELECT
+                  CASE WHEN 'Alpha' COLLATE Latin1_General_CS_AS LIKE 'a%' THEN 1 ELSE 0 END,
+                  CASE WHEN 'Alpha' COLLATE Latin1_General_CS_AS LIKE 'A%' THEN 1 ELSE 0 END;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "char_vs_varchar_trailing_spaces_join",
+        sql: "CREATE TABLE ch_l (k CHAR(10));
+              CREATE TABLE ch_r (k VARCHAR(10));
+              INSERT INTO ch_l VALUES ('abc');
+              INSERT INTO ch_r VALUES ('abc'), ('abc  ');
+              SELECT COUNT(*) FROM ch_l l JOIN ch_r r ON l.k = r.k;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "len_and_datalength_unicode_bmp",
+        sql: "SELECT LEN(N'café'), DATALENGTH(N'café'), LEN(N'café  '), DATALENGTH(N'café  ');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "upper_lower_accented_unicode",
+        sql: "SELECT UPPER(N'café'), LOWER(N'CAFÉ');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "charindex_replace_unicode",
+        sql: "SELECT CHARINDEX(N'É', N'café'), REPLACE(N'café', N'É', N'e');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "distinct_trailing_spaces_and_case_default_ci",
+        sql: "CREATE TABLE col_d (c CHAR(6), v VARCHAR(6));
+              INSERT INTO col_d VALUES ('ab', 'ab'), ('AB', 'ab  ');
+              SELECT COUNT(*) FROM (SELECT DISTINCT c, v FROM col_d) t;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "collate_column_definition_cs_as",
+        sql: "CREATE TABLE col_def (k VARCHAR(20) COLLATE Latin1_General_CS_AS PRIMARY KEY);
+              INSERT INTO col_def VALUES ('abc'), ('ABC');
+              SELECT COUNT(*) FROM col_def;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_collation_unicode_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "COLLATION & UNICODE MATRIX",
+        COLLATION_UNICODE_CASES,
+        "tsql_lite_coll",
+    ));
+}
+
+// ── Family 3: Procedural #temp shadowing, GOTO, EXEC, RAISERROR, @@ROWCOUNT, UPDATE/DELETE trigger rollback ──
+
+const PROCEDURAL_SCOPING_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "temp_table_shadowed_inside_child_proc",
+        sql: "CREATE PROCEDURE p_shadow AS
+              BEGIN
+                  CREATE TABLE #tmp (v INT);
+                  INSERT INTO #tmp VALUES (99);
+              END;
+              GO
+              CREATE TABLE #tmp (v INT);
+              INSERT INTO #tmp VALUES (1);
+              EXEC p_shadow;
+              SELECT v FROM #tmp;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "temp_table_outer_visible_in_child_proc",
+        sql: "CREATE PROCEDURE p_see_outer AS
+              BEGIN
+                  INSERT INTO #ot VALUES (2);
+              END;
+              GO
+              CREATE TABLE #ot (v INT);
+              INSERT INTO #ot VALUES (1);
+              EXEC p_see_outer;
+              SELECT v FROM #ot ORDER BY v;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "nested_exec_three_levels",
+        sql: "CREATE PROCEDURE p_l3 @x INT, @o INT OUTPUT AS BEGIN SET @o = @x + 1; END;
+              GO
+              CREATE PROCEDURE p_l2 @x INT, @o INT OUTPUT AS
+              BEGIN
+                  DECLARE @t INT;
+                  EXEC p_l3 @x, @t OUTPUT;
+                  SET @o = @t * 2;
+              END;
+              GO
+              CREATE PROCEDURE p_l1 @x INT, @o INT OUTPUT AS
+              BEGIN
+                  DECLARE @t INT;
+                  EXEC p_l2 @x, @t OUTPUT;
+                  SET @o = @t + 10;
+              END;
+              GO
+              DECLARE @res INT;
+              EXEC p_l1 4, @res OUTPUT;
+              SELECT @res;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "insert_exec_basic",
+        sql: "CREATE PROCEDURE p_rows AS
+              BEGIN
+                  SELECT 1 AS a, 'x' AS b
+                  UNION ALL
+                  SELECT 2, 'y';
+              END;
+              GO
+              CREATE TABLE ie_dst (a INT, b VARCHAR(5));
+              INSERT INTO ie_dst EXEC p_rows;
+              SELECT a, b FROM ie_dst ORDER BY a;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "goto_forward_and_skip_block",
+        sql: "DECLARE @x INT = 1;
+              GOTO lbl_end;
+              SET @x = 99;
+              lbl_end:
+              SET @x = @x + 4;
+              SELECT @x;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "goto_backward_loop",
+        sql: "DECLARE @i INT = 0, @s INT = 0;
+              lbl_top:
+              SET @i = @i + 1;
+              SET @s = @s + @i;
+              IF @i < 5 GOTO lbl_top;
+              SELECT @i, @s;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "return_inside_try_catch_proc",
+        sql: "CREATE PROCEDURE p_ret_tc @fail BIT AS
+              BEGIN
+                  BEGIN TRY
+                      IF @fail = 1 THROW 51000, 'boom', 1;
+                      RETURN 10;
+                  END TRY
+                  BEGIN CATCH
+                      RETURN 20;
+                  END CATCH
+              END;
+              GO
+              DECLARE @a INT, @b INT;
+              EXEC @a = p_ret_tc 0;
+              EXEC @b = p_ret_tc 1;
+              SELECT @a, @b;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "raiserror_severity_10_does_not_enter_catch",
+        sql: "DECLARE @caught INT = 0;
+              BEGIN TRY
+                  RAISERROR('just info', 10, 1);
+              END TRY
+              BEGIN CATCH
+                  SET @caught = 1;
+              END CATCH;
+              SELECT @caught;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "raiserror_severity_16_enters_catch",
+        sql: "DECLARE @caught INT = 0, @err INT = 0;
+              BEGIN TRY
+                  RAISERROR('real error', 16, 1);
+              END TRY
+              BEGIN CATCH
+                  SET @caught = 1;
+                  SET @err = ERROR_NUMBER();
+              END CATCH;
+              SELECT @caught, @err;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "throw_rethrow_preserves_error_number",
+        sql: "DECLARE @en INT = 0;
+              BEGIN TRY
+                  BEGIN TRY
+                      SELECT 1 / 0;
+                  END TRY
+                  BEGIN CATCH
+                      THROW;
+                  END CATCH
+              END TRY
+              BEGIN CATCH
+                  SET @en = ERROR_NUMBER();
+              END CATCH;
+              SELECT @en;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "rowcount_captured_before_if_resets_it",
+        sql: "CREATE TABLE rc_t (id INT);
+              INSERT INTO rc_t VALUES (1), (2), (3);
+              DECLARE @after_ins INT = @@ROWCOUNT;
+              UPDATE rc_t SET id = id + 10 WHERE id <= 2;
+              DECLARE @after_upd INT = @@ROWCOUNT;
+              SELECT 1 WHERE 1 = 0;
+              DECLARE @after_empty_sel INT = @@ROWCOUNT;
+              SELECT @after_ins, @after_upd, @after_empty_sel;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "after_update_trigger_throw_rolls_back_update",
+        sql: "CREATE TABLE tu_t (id INT PRIMARY KEY, v INT);
+              INSERT INTO tu_t VALUES (1, 10), (2, 20);
+              GO
+              CREATE TRIGGER tr_tu_fail ON tu_t AFTER UPDATE AS
+              BEGIN
+                  IF EXISTS (SELECT 1 FROM inserted WHERE v < 0)
+                      THROW 51002, 'negative v', 1;
+              END;
+              GO
+              BEGIN TRY
+                  UPDATE tu_t SET v = -5 WHERE id = 1;
+              END TRY
+              BEGIN CATCH
+              END CATCH;
+              SELECT id, v FROM tu_t ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "after_delete_trigger_throw_rolls_back_delete",
+        sql: "CREATE TABLE td_t (id INT PRIMARY KEY, v INT);
+              INSERT INTO td_t VALUES (1, 10), (2, 20);
+              GO
+              CREATE TRIGGER tr_td_fail ON td_t AFTER DELETE AS
+              BEGIN
+                  IF EXISTS (SELECT 1 FROM deleted WHERE id = 1)
+                      THROW 51003, 'cannot delete 1', 1;
+              END;
+              GO
+              BEGIN TRY
+                  DELETE FROM td_t WHERE id IN (1, 2);
+              END TRY
+              BEGIN CATCH
+              END CATCH;
+              SELECT id, v FROM td_t ORDER BY id;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_procedural_scoping_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "PROCEDURAL SCOPING / GOTO / TRIGGER MATRIX",
+        PROCEDURAL_SCOPING_CASES,
+        "tsql_lite_proc",
+    ));
+}
+
+// ── Family 4: CONVERT date/time style codes, DATEFORMAT, EOMONTH ─────────
+
+fn build_convert_style_cases() -> Vec<MegaCase> {
+    // Styles verified directly against SQL Server 2019:
+    // 0-14, 20-25, 100-114, 120-127, 130-131
+    let mut cases = Vec::new();
+    let styles: &[i32] = &[
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+        20, 21, 22, 23, 24, 25,
+        100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114,
+        120, 121, 126, 127,
+    ];
+    for &st in styles {
+        let sql: &'static str = Box::leak(
+            format!(
+                "SELECT CONVERT(VARCHAR(50), CAST('2026-03-09 14:05:06.787' AS DATETIME), {st});"
+            )
+            .into_boxed_str(),
+        );
+        let name: &'static str = Box::leak(format!("convert_datetime_style_{st}").into_boxed_str());
+        cases.push(MegaCase {
+            name,
+            sql,
+            ordered: true,
+        });
+    }
+    cases.push(MegaCase {
+        name: "dateformat_dmy_ydm_mdy",
+        sql: "SET DATEFORMAT dmy; DECLARE @d1 DATE = '09/03/2026';
+              SET DATEFORMAT ydm; DECLARE @d2 DATE = '2026/09/03';
+              SET DATEFORMAT mdy; DECLARE @d3 DATE = '03/09/2026';
+              SELECT CONVERT(VARCHAR(10), @d1, 23), CONVERT(VARCHAR(10), @d2, 23), CONVERT(VARCHAR(10), @d3, 23);",
+        ordered: true,
+    });
+    cases.push(MegaCase {
+        name: "eomonth_leap_and_offset",
+        sql: "SELECT EOMONTH('2024-02-10'), EOMONTH('2026-02-10'), EOMONTH('2026-01-31', 1);",
+        ordered: true,
+    });
+    cases.push(MegaCase {
+        name: "try_convert_invalid_dates_and_styles",
+        sql: "SELECT TRY_CONVERT(DATE, '2026-02-29'), TRY_CONVERT(DATE, '2024-02-29'), TRY_CONVERT(TIME, '25:00:00');",
+        ordered: true,
+    });
+    cases
+}
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_convert_styles_datetime_differential() {
+    let cases = build_convert_style_cases();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "CONVERT STYLES & DATE/TIME MATRIX",
+        &cases,
+        "tsql_lite_conv",
+    ));
+}
+
+// ── Family 5: Multi-session concurrency & isolation (2 live sessions) ────
+
+#[tokio::test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+async fn adversarial_multi_session_isolation_differential() {
+    let cfg = LiveSqlServerConfig::from_env();
+    let report_only = std::env::var("SQLSERVER_FUZZ_REPORT_ONLY").is_ok();
+    let db_name = format!("tsql_lite_ms_{}", std::process::id());
+    let drop_sql = format!(
+        "IF DB_ID('{db_name}') IS NOT NULL BEGIN ALTER DATABASE [{db_name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db_name}]; END;"
+    );
+
+    let mut sa = connect_sqlserver(&cfg).await.expect("connect A");
+    let mut sb = connect_sqlserver(&cfg).await.expect("connect B");
+    let _ = run_sqlserver_batch_detailed(&mut sa, "USE master;").await;
+    let _ = run_sqlserver_batch_detailed(&mut sa, &drop_sql).await;
+    run_sqlserver_batch_detailed(&mut sa, &format!("CREATE DATABASE [{db_name}];"))
+        .await
+        .unwrap();
+    run_sqlserver_batch_detailed(&mut sa, &format!("ALTER DATABASE [{db_name}] SET ALLOW_SNAPSHOT_ISOLATION ON;"))
+        .await
+        .unwrap();
+    run_sqlserver_batch_detailed(&mut sa, &format!("USE [{db_name}];"))
+        .await
+        .unwrap();
+    run_sqlserver_batch_detailed(&mut sb, &format!("USE [{db_name}];"))
+        .await
+        .unwrap();
+
+    let db = Database::new();
+    let sid_a = db.create_session();
+    let sid_b = db.create_session();
+
+    let exec_tl = |sid: tsql_lite_core::SessionId, sql: &str| -> Result<Vec<Vec<DiffValue>>, BatchError> {
+        match db.execute_session_batch_sql(sid, sql) {
+            Ok(Some(qr)) => Ok(qr
+                .rows
+                .iter()
+                .map(|r| r.iter().map(DiffValue::from_tsql_lite).collect())
+                .collect()),
+            Ok(None) => Ok(Vec::new()),
+            Err(e) => Err(BatchError {
+                code: Some(e.number()),
+                message: e.to_string(),
+            }),
+        }
+    };
+
+    exec_tl(sid_a, &format!("CREATE DATABASE [{db_name}];")).unwrap();
+    exec_tl(sid_a, &format!("ALTER DATABASE [{db_name}] SET ALLOW_SNAPSHOT_ISOLATION ON;")).unwrap();
+    exec_tl(sid_a, &format!("USE [{db_name}];")).unwrap();
+    exec_tl(sid_b, &format!("USE [{db_name}];")).unwrap();
+
+    let mut pass = 0usize;
+    let mut fails = Vec::new();
+    let mut check = |name: &str, ss: Result<Vec<Vec<DiffValue>>, BatchError>, tl: Result<Vec<Vec<DiffValue>>, BatchError>| {
+        match (ss, tl) {
+            (Ok(s), Ok(t)) if s == t => pass += 1,
+            (Err(se), Err(te)) if se.code == te.code => pass += 1,
+            (sr, tr) => fails.push(format!("[{name}] DIVERGENCE\n  sqlserver: {sr:?}\n  tsql-lite: {tr:?}")),
+        }
+    };
+
+    // 1. Dirty read via READ UNCOMMITTED / NOLOCK
+    let setup = "CREATE TABLE ms_t (id INT PRIMARY KEY, v INT); INSERT INTO ms_t VALUES (1, 10);";
+    run_sqlserver_batch_detailed(&mut sa, setup).await.unwrap();
+    exec_tl(sid_a, setup).unwrap();
+    run_sqlserver_batch_detailed(&mut sa, "BEGIN TRANSACTION; UPDATE ms_t SET v = 99 WHERE id = 1;").await.unwrap();
+    exec_tl(sid_a, "BEGIN TRANSACTION; UPDATE ms_t SET v = 99 WHERE id = 1;").unwrap();
+    let ss_dirty = run_sqlserver_batch_detailed(&mut sb, "SELECT v FROM ms_t WITH (NOLOCK) WHERE id = 1;").await;
+    let tl_dirty = exec_tl(sid_b, "SELECT v FROM ms_t WITH (NOLOCK) WHERE id = 1;");
+    check("nolock_dirty_read", ss_dirty, tl_dirty);
+
+    // 2. Rollback restores committed state for session B
+    run_sqlserver_batch_detailed(&mut sa, "ROLLBACK TRANSACTION;").await.unwrap();
+    exec_tl(sid_a, "ROLLBACK TRANSACTION;").unwrap();
+    let ss_after_rb = run_sqlserver_batch_detailed(&mut sb, "SELECT v FROM ms_t WHERE id = 1;").await;
+    let tl_after_rb = exec_tl(sid_b, "SELECT v FROM ms_t WHERE id = 1;");
+    check("rollback_visible_to_other_session", ss_after_rb, tl_after_rb);
+
+    // 3. Session-local #temp isolation
+    run_sqlserver_batch_detailed(&mut sa, "CREATE TABLE #ms_priv (v INT); INSERT INTO #ms_priv VALUES (1);").await.unwrap();
+    exec_tl(sid_a, "CREATE TABLE #ms_priv (v INT); INSERT INTO #ms_priv VALUES (1);").unwrap();
+    let ss_priv = run_sqlserver_batch_detailed(&mut sb, "SELECT v FROM #ms_priv;").await;
+    let tl_priv = exec_tl(sid_b, "SELECT v FROM #ms_priv;");
+    check("temp_table_isolated_between_sessions", ss_priv, tl_priv);
+
+    // 4. Separate @@TRANCOUNT across sessions
+    run_sqlserver_batch_detailed(&mut sa, "BEGIN TRANSACTION;").await.unwrap();
+    exec_tl(sid_a, "BEGIN TRANSACTION;").unwrap();
+    let ss_tc = run_sqlserver_batch_detailed(&mut sb, "SELECT @@TRANCOUNT;").await;
+    let tl_tc = exec_tl(sid_b, "SELECT @@TRANCOUNT;");
+    check("trancount_isolated_between_sessions", ss_tc, tl_tc);
+    run_sqlserver_batch_detailed(&mut sa, "ROLLBACK TRANSACTION;").await.unwrap();
+    exec_tl(sid_a, "ROLLBACK TRANSACTION;").unwrap();
+
+    // 5. Non-overlapping inserts from two sessions both commit
+    let ss_ins_a = run_sqlserver_batch_detailed(&mut sa, "INSERT INTO ms_t VALUES (2, 20);").await;
+    let tl_ins_a = exec_tl(sid_a, "INSERT INTO ms_t VALUES (2, 20);");
+    assert!(ss_ins_a.is_ok() && tl_ins_a.is_ok());
+    let ss_ins_b = run_sqlserver_batch_detailed(&mut sb, "INSERT INTO ms_t VALUES (3, 30);").await;
+    let tl_ins_b = exec_tl(sid_b, "INSERT INTO ms_t VALUES (3, 30);");
+    assert!(ss_ins_b.is_ok() && tl_ins_b.is_ok());
+    let ss_both = run_sqlserver_batch_detailed(&mut sa, "SELECT id, v FROM ms_t ORDER BY id;").await;
+    let tl_both = exec_tl(sid_a, "SELECT id, v FROM ms_t ORDER BY id;");
+    check("disjoint_inserts_both_visible", ss_both, tl_both);
+
+    // 6. Conflicting PK insert from session B fails with Msg 2627
+    let ss_dup = run_sqlserver_batch_detailed(&mut sb, "INSERT INTO ms_t VALUES (2, 999);").await;
+    let tl_dup = exec_tl(sid_b, "INSERT INTO ms_t VALUES (2, 999);");
+    check("cross_session_pk_conflict_2627", ss_dup, tl_dup);
+
+    // 7. SNAPSHOT isolation reads pre-commit snapshot while session A updates and commits
+    run_sqlserver_batch_detailed(&mut sb, "SET TRANSACTION ISOLATION LEVEL SNAPSHOT; BEGIN TRANSACTION;").await.unwrap();
+    exec_tl(sid_b, "SET TRANSACTION ISOLATION LEVEL SNAPSHOT; BEGIN TRANSACTION;").unwrap();
+    let _ = run_sqlserver_batch_detailed(&mut sb, "SELECT v FROM ms_t WHERE id = 1;").await.unwrap();
+    let _ = exec_tl(sid_b, "SELECT v FROM ms_t WHERE id = 1;").unwrap();
+    run_sqlserver_batch_detailed(&mut sa, "UPDATE ms_t SET v = 777 WHERE id = 1;").await.unwrap();
+    exec_tl(sid_a, "UPDATE ms_t SET v = 777 WHERE id = 1;").unwrap();
+    let ss_snap = run_sqlserver_batch_detailed(&mut sb, "SELECT v FROM ms_t WHERE id = 1;").await;
+    let tl_snap = exec_tl(sid_b, "SELECT v FROM ms_t WHERE id = 1;");
+    check("snapshot_reads_consistent_value", ss_snap, tl_snap);
+    run_sqlserver_batch_detailed(&mut sb, "COMMIT TRANSACTION;").await.unwrap();
+    exec_tl(sid_b, "COMMIT TRANSACTION;").unwrap();
+    let ss_after_snap = run_sqlserver_batch_detailed(&mut sb, "SELECT v FROM ms_t WHERE id = 1;").await;
+    let tl_after_snap = exec_tl(sid_b, "SELECT v FROM ms_t WHERE id = 1;");
+    check("after_snapshot_commit_sees_new_value", ss_after_snap, tl_after_snap);
+
+    // 8. Independent @@IDENTITY / SCOPE_IDENTITY across sessions
+    let id_setup = "CREATE TABLE ms_id (id INT IDENTITY(1,1) PRIMARY KEY, v INT);";
+    run_sqlserver_batch_detailed(&mut sa, id_setup).await.unwrap();
+    exec_tl(sid_a, id_setup).unwrap();
+    run_sqlserver_batch_detailed(&mut sa, "INSERT INTO ms_id (v) VALUES (100);").await.unwrap();
+    exec_tl(sid_a, "INSERT INTO ms_id (v) VALUES (100);").unwrap();
+    run_sqlserver_batch_detailed(&mut sb, "INSERT INTO ms_id (v) VALUES (200);").await.unwrap();
+    exec_tl(sid_b, "INSERT INTO ms_id (v) VALUES (200);").unwrap();
+    let ss_id_a = run_sqlserver_batch_detailed(&mut sa, "SELECT CAST(SCOPE_IDENTITY() AS INT);").await;
+    let tl_id_a = exec_tl(sid_a, "SELECT CAST(SCOPE_IDENTITY() AS INT);");
+    check("scope_identity_isolated_session_a", ss_id_a, tl_id_a);
+    let ss_id_b = run_sqlserver_batch_detailed(&mut sb, "SELECT CAST(SCOPE_IDENTITY() AS INT);").await;
+    let tl_id_b = exec_tl(sid_b, "SELECT CAST(SCOPE_IDENTITY() AS INT);");
+    check("scope_identity_isolated_session_b", ss_id_b, tl_id_b);
+
+    let _ = run_sqlserver_batch_detailed(&mut sb, "USE master;").await;
+    let _ = run_sqlserver_batch_detailed(&mut sa, "USE master;").await;
+    let _ = run_sqlserver_batch_detailed(&mut sa, &drop_sql).await;
+
+    let total = 10usize;
+    println!("\n=== MULTI-SESSION ISOLATION MATRIX: {pass}/{total} ===");
+    for f in &fails {
+        println!("\nFAIL: {f}");
+    }
+    if !report_only && !fails.is_empty() {
+        panic!("{} multi-session isolation case(s) failed", fails.len());
+    }
 }

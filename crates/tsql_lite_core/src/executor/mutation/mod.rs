@@ -38,6 +38,49 @@ impl<'a> MutationExecutor<'a> {
             .collect()
     }
 
+    pub(crate) fn snapshot_for_after_triggers(
+        &self,
+        has_after_triggers: bool,
+        table_id: u32,
+    ) -> Result<
+        (
+            Option<crate::storage::StorageSnapshot>,
+            Option<Vec<crate::storage::StoredRow>>,
+        ),
+        crate::error::DbError,
+    > {
+        if !has_after_triggers {
+            return Ok((None, None));
+        }
+        let fast = self.storage.take_fast_snapshot();
+        let fallback = if fast.is_none() {
+            Some(self.storage.get_rows(table_id)?)
+        } else {
+            None
+        };
+        Ok((fast, fallback))
+    }
+
+    pub(crate) fn restore_after_trigger_error(
+        &mut self,
+        snap: Option<&crate::storage::StorageSnapshot>,
+        prev_rows: Option<Vec<crate::storage::StoredRow>>,
+        table_id: u32,
+        ctx: &super::context::ExecutionContext<'_>,
+    ) {
+        if let Some(snap) = snap {
+            let preserve_ids: std::collections::HashSet<u32> = ctx
+                .session
+                .var_map
+                .values()
+                .filter_map(|phys| self.catalog.find_table("dbo", phys).map(|t| t.id))
+                .collect();
+            let _ = self.storage.restore_fast_snapshot(snap, &preserve_ids);
+        } else if let Some(prev_rows) = prev_rows {
+            let _ = self.storage.replace_table(table_id, prev_rows);
+        }
+    }
+
     pub(crate) fn execute_triggers(
         &mut self,
         table: &crate::catalog::TableDef,

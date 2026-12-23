@@ -355,6 +355,8 @@ impl<'a> MutationExecutor<'a> {
         } else {
             Vec::new()
         };
+        let (pre_trigger_snap, pre_trigger_rows) =
+            self.snapshot_for_after_triggers(has_after_triggers, table_id)?;
         apply_staged_child_writes(self.storage, staged_child_writes)?;
         for archived_row in &rows_to_archive {
             crate::executor::temporal::archive_old_row_on_delete(
@@ -390,14 +392,22 @@ impl<'a> MutationExecutor<'a> {
             }
         }
 
-        self.execute_triggers(
+        if let Err(e) = self.execute_triggers(
             &table,
             crate::ast::TriggerEvent::Delete,
             false,
             &[],
             &deleted_rows_for_output,
             ctx,
-        )?;
+        ) {
+            self.restore_after_trigger_error(
+                pre_trigger_snap.as_ref(),
+                pre_trigger_rows,
+                table_id,
+                ctx,
+            );
+            return Err(e);
+        }
 
         if let Some(ref output) = stmt.output {
             let output_rows: Vec<&crate::storage::StoredRow> =

@@ -382,6 +382,11 @@ where
         build_execution_context(session_id, session, state);
 
     ctx.enter_scope();
+    // Top-level batches on the same session share the session's root SCOPE_IDENTITY()
+    // (child procedures, triggers, and UDFs push a fresh scope starting at NULL).
+    if ctx.session.identity_stack.len() == 2 && ctx.session.identity_stack[0].is_some() {
+        ctx.session.identity_stack[1] = ctx.session.identity_stack[0];
+    }
 
     let exec_res = body(
         &mut ctx,

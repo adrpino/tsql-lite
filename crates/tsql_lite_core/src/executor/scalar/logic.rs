@@ -34,18 +34,31 @@ pub(crate) fn eval_coalesce(
         return Ok(Value::Null);
     }
     // SQL Server COALESCE returns the highest-precedence data type among all arguments;
-    // when an earlier NULL argument is numeric and the fallback is a string (e.g. '' or '10'),
-    // coerce the fallback to the highest numeric type (propagating conversion errors like Msg 245).
+    // promote both string fallbacks (e.g. '' or '10') and lower-precedence numeric values
+    // (e.g. INT when another arg is DECIMAL/FLOAT/MONEY) to that highest numeric type.
     if matches!(
         chosen,
-        Value::Char(_) | Value::VarChar(_) | Value::NChar(_) | Value::NVarChar(_)
+        Value::Char(_)
+            | Value::VarChar(_)
+            | Value::NChar(_)
+            | Value::NVarChar(_)
+            | Value::Bit(_)
+            | Value::TinyInt(_)
+            | Value::SmallInt(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::Decimal(_, _)
+            | Value::Money(_)
+            | Value::SmallMoney(_)
     ) {
         if let Some(target_ty) = highest_numeric_arg_type(args, row, ctx) {
-            return crate::executor::value_ops::coerce_value_to_type_with_dateformat(
-                chosen,
-                &target_ty,
-                &ctx.options.dateformat,
-            );
+            if chosen.data_type().as_ref() != Some(&target_ty) {
+                return crate::executor::value_ops::coerce_value_to_type_with_dateformat(
+                    chosen,
+                    &target_ty,
+                    &ctx.options.dateformat,
+                );
+            }
         }
     }
     Ok(chosen)
@@ -60,7 +73,16 @@ fn highest_numeric_arg_type(
     for arg in args {
         let arg_ty = match arg {
             Expr::Integer(_) => Some(crate::types::DataType::Int),
-            Expr::FloatLiteral(_) => Some(crate::types::DataType::Float),
+            Expr::FloatLiteral(s) if s.contains('e') || s.contains('E') => {
+                Some(crate::types::DataType::Float)
+            }
+            Expr::FloatLiteral(s) => {
+                let (p, sc) = crate::executor::decimal_precision::decimal_literal_precision(s)?;
+                Some(crate::types::DataType::Decimal {
+                    precision: p,
+                    scale: sc,
+                })
+            }
             other => declared_first_arg_type(other, row, ctx),
         };
         if let Some(ty) = arg_ty {

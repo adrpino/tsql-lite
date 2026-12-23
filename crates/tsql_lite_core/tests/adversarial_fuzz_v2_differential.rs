@@ -26,7 +26,10 @@ use harness::{
     connect_sqlserver, run_sqlserver_batch_detailed, run_tsql_lite_batch_detailed, BatchError,
     DiffValue, LiveSqlServerConfig,
 };
-use tsql_lite_core::Engine;
+use tsql_lite_core::storage::btree_index::IndexKey;
+use tsql_lite_core::storage::BTreeIndex;
+use tsql_lite_core::types::Value;
+use tsql_lite_core::{Engine, PersistentDatabase};
 
 struct Rng(u64);
 
@@ -508,4 +511,1272 @@ async fn adversarial_fuzz_v2_differential() {
     if !report_only {
         assert_eq!(total_fail, 0, "{total_fail}/{} adversarial v2 cases failed", cases.len());
     }
+}
+
+// ── BTreeIndex / PersistentDatabase regression & live differential suite ──
+
+struct IndexDiffCase {
+    label: &'static str,
+    sql: &'static str,
+    ordered: bool,
+    expect_err: bool,
+}
+
+const INDEX_SETUP_SQL: &str = "
+CREATE TABLE dbo.bt_str (id INT NOT NULL, name VARCHAR(50) NULL);
+CREATE INDEX ix_bt_str_name ON dbo.bt_str (name);
+INSERT INTO dbo.bt_str VALUES (1, 'Alice'), (2, 'bob'), (3, 'Charlie '), (4, NULL), (5, 'alpha');
+
+CREATE TABLE dbo.bt_nstr (id INT NOT NULL, name NVARCHAR(50) NULL);
+CREATE INDEX ix_bt_nstr_name ON dbo.bt_nstr (name);
+INSERT INTO dbo.bt_nstr VALUES (1, N'Delta'), (2, N'echo'), (3, N'Foxtrot  '), (4, NULL);
+
+CREATE TABLE dbo.bt_flt (id INT NOT NULL, score FLOAT NULL);
+CREATE INDEX ix_bt_flt_score ON dbo.bt_flt (score);
+INSERT INTO dbo.bt_flt VALUES (1, -10.5), (2, -2.5), (3, 0.0), (4, 1.25), (5, 10.5), (6, NULL);
+
+CREATE TABLE dbo.bt_dec (id INT NOT NULL, price DECIMAL(12, 4) NULL);
+CREATE INDEX ix_bt_dec_price ON dbo.bt_dec (price);
+INSERT INTO dbo.bt_dec VALUES (1, -3.25), (2, 1.0), (3, 2.50), (4, 10.5000), (5, 100.0), (6, NULL);
+
+CREATE TABLE dbo.bt_int (id INT NOT NULL, k INT NULL);
+CREATE INDEX ix_bt_int_k ON dbo.bt_int (k);
+INSERT INTO dbo.bt_int VALUES (1, 1), (2, 2), (3, 2), (4, 3), (5, NULL);
+
+CREATE TABLE dbo.bt_mny (id INT NOT NULL, amt MONEY NULL);
+CREATE INDEX ix_bt_mny_amt ON dbo.bt_mny (amt);
+INSERT INTO dbo.bt_mny VALUES (1, -5.00), (2, 2.50), (3, 12.75), (4, NULL);
+
+CREATE TABLE dbo.bt_uniq_str (id INT NOT NULL, code VARCHAR(32) NOT NULL);
+CREATE UNIQUE INDEX ux_bt_uniq_str ON dbo.bt_uniq_str (code);
+INSERT INTO dbo.bt_uniq_str VALUES (1, 'Alice');
+
+CREATE TABLE dbo.bt_uniq_dec (id INT NOT NULL, val DECIMAL(10, 2) NOT NULL);
+CREATE UNIQUE INDEX ux_bt_uniq_dec ON dbo.bt_uniq_dec (val);
+INSERT INTO dbo.bt_uniq_dec VALUES (1, 1.50);
+";
+
+const INDEX_DIFF_CASES: &[IndexDiffCase] = &[
+    IndexDiffCase {
+        label: "varchar_eq_lowercase",
+        sql: "SELECT id FROM dbo.bt_str WHERE name = 'alice' ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "varchar_eq_trailing_spaces",
+        sql: "SELECT id FROM dbo.bt_str WHERE name = 'Alice   ' ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "varchar_eq_stored_trailing_space",
+        sql: "SELECT id FROM dbo.bt_str WHERE name = 'charlie' ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "varchar_lte_range_excludes_null",
+        sql: "SELECT id FROM dbo.bt_str WHERE name <= 'bob' ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "varchar_gt_range",
+        sql: "SELECT id FROM dbo.bt_str WHERE name > 'bob' ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "nvarchar_eq_case_and_spaces",
+        sql: "SELECT id FROM dbo.bt_nstr WHERE name = N'foxtrot' ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "nvarchar_eq_uppercase_spaces",
+        sql: "SELECT id FROM dbo.bt_nstr WHERE name = N'ECHO  ' ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "float_eq_zero",
+        sql: "SELECT id FROM dbo.bt_flt WHERE score = -0.0 ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "float_lte_zero_excludes_null",
+        sql: "SELECT id FROM dbo.bt_flt WHERE score <= 0.0 ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "float_lt_positive",
+        sql: "SELECT id FROM dbo.bt_flt WHERE score < 1.25 ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "float_gt_negative",
+        sql: "SELECT id FROM dbo.bt_flt WHERE score > -5.0 ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "float_gte_negative",
+        sql: "SELECT id FROM dbo.bt_flt WHERE score >= -2.5 ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "decimal_eq_different_scale",
+        sql: "SELECT id FROM dbo.bt_dec WHERE price = 1.00 ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "decimal_lte_boundary",
+        sql: "SELECT id FROM dbo.bt_dec WHERE price <= 10.5 ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "decimal_gt_boundary",
+        sql: "SELECT id FROM dbo.bt_dec WHERE price > 2.5 ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "int_lte_boundary_duplicates",
+        sql: "SELECT id FROM dbo.bt_int WHERE k <= 2 ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "int_lt_boundary_excludes_null",
+        sql: "SELECT id FROM dbo.bt_int WHERE k < 2 ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "money_eq_and_lte",
+        sql: "SELECT id FROM dbo.bt_mny WHERE amt <= 2.50 ORDER BY id;",
+        ordered: true,
+        expect_err: false,
+    },
+    IndexDiffCase {
+        label: "unique_varchar_rejects_case_dup",
+        sql: "INSERT INTO dbo.bt_uniq_str VALUES (2, 'alice');",
+        ordered: true,
+        expect_err: true,
+    },
+    IndexDiffCase {
+        label: "unique_varchar_rejects_trailing_space_dup",
+        sql: "INSERT INTO dbo.bt_uniq_str VALUES (3, 'Alice   ');",
+        ordered: true,
+        expect_err: true,
+    },
+    IndexDiffCase {
+        label: "unique_decimal_rejects_equal_numeric",
+        sql: "INSERT INTO dbo.bt_uniq_dec VALUES (2, 1.5);",
+        ordered: true,
+        expect_err: true,
+    },
+];
+
+fn run_persistent_batch(
+    db: &PersistentDatabase,
+    sid: tsql_lite_core::SessionId,
+    sql: &str,
+) -> Result<Vec<Vec<DiffValue>>, BatchError> {
+    match db.execute_session_batch_sql(sid, sql) {
+        Ok(Some(res)) => Ok(res
+            .rows
+            .into_iter()
+            .map(|r| r.iter().map(DiffValue::from_tsql_lite).collect())
+            .collect()),
+        Ok(None) => Ok(Vec::new()),
+        Err(e) => Err(BatchError {
+            code: None,
+            message: e.to_string(),
+        }),
+    }
+}
+
+#[test]
+fn btree_index_persistent_db_collation_float_decimal_range_and_unique() {
+    let mut int_idx = BTreeIndex::new(vec![0], false, false);
+    for (row_i, v) in [1, 2, 3].into_iter().enumerate() {
+        int_idx
+            .insert_key(row_i, IndexKey::new(vec![Value::Int(v)]))
+            .unwrap();
+    }
+    let got_lte: Vec<i32> = int_idx
+        .seek_range(None, Some(&Value::Int(2)))
+        .into_iter()
+        .filter_map(|(k, _)| match k.as_values().first() {
+            Some(Value::Int(v)) => Some(*v),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got_lte, vec![1, 2], "seek_range upper bound must be inclusive");
+
+    let got_eq: Vec<i32> = int_idx
+        .seek_range(Some(&Value::Int(2)), Some(&Value::Int(2)))
+        .into_iter()
+        .filter_map(|(k, _)| match k.as_values().first() {
+            Some(Value::Int(v)) => Some(*v),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got_eq, vec![2], "seek_range(lo == hi) must include matching key");
+
+    let mut comp = BTreeIndex::new(vec![0, 1], true, true);
+    for a in 0..5i32 {
+        for b in 0..3i32 {
+            comp.insert_key(
+                (a * 3 + b) as usize,
+                IndexKey::new(vec![Value::Int(a), Value::Int(b)]),
+            )
+            .unwrap();
+        }
+    }
+    let got_comp: Vec<(i32, i32)> = comp
+        .seek_range(Some(&Value::Int(1)), Some(&Value::Int(2)))
+        .into_iter()
+        .map(|(k, _)| match k.as_values() {
+            [Value::Int(a), Value::Int(b)] => (*a, *b),
+            other => panic!("unexpected key {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        got_comp,
+        vec![(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)]
+    );
+
+    let mut flt = BTreeIndex::new(vec![0], true, false);
+    for (i, v) in [10.5f64, -10.5, 0.0, -2.5, 1.25].into_iter().enumerate() {
+        flt.insert_key(i, IndexKey::new(vec![Value::Float(v.to_bits())]))
+            .unwrap();
+    }
+    assert!(flt.seek(&Value::Float((-0.0f64).to_bits())).is_some());
+    let got_flt: Vec<f64> = flt
+        .seek_range(
+            Some(&Value::Float((-10.5f64).to_bits())),
+            Some(&Value::Float(0.0f64.to_bits())),
+        )
+        .into_iter()
+        .filter_map(|(k, _)| match k.as_values().first() {
+            Some(Value::Float(bits)) => Some(f64::from_bits(*bits)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got_flt, vec![-10.5, -2.5, 0.0]);
+
+    let mut dec = BTreeIndex::new(vec![0], true, false);
+    dec.insert_key(0, IndexKey::new(vec![Value::Decimal(250, 2)]))
+        .unwrap();
+    dec.insert_key(1, IndexKey::new(vec![Value::Decimal(105, 1)]))
+        .unwrap();
+    assert!(dec
+        .insert_key(2, IndexKey::new(vec![Value::Decimal(25, 1)]))
+        .is_err());
+    assert_eq!(dec.seek(&Value::Decimal(25000, 4)).cloned(), Some(vec![0]));
+    let got_dec: Vec<String> = dec
+        .seek_range(None, Some(&Value::Decimal(250, 2)))
+        .into_iter()
+        .map(|(k, _)| k.as_values()[0].to_string_value())
+        .collect();
+    assert_eq!(got_dec, vec!["2.50"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = PersistentDatabase::new_persistent(dir.path()).unwrap();
+    let sid = db.create_session();
+    run_persistent_batch(&db, sid, INDEX_SETUP_SQL).unwrap();
+
+    for case in INDEX_DIFF_CASES {
+        let res = run_persistent_batch(&db, sid, case.sql);
+        if case.expect_err {
+            assert!(
+                res.is_err(),
+                "[{}] expected error, got {res:?}",
+                case.label
+            );
+        } else {
+            let rows = res.unwrap_or_else(|e| panic!("[{}] unexpected error: {e}", case.label));
+            match case.label {
+                "varchar_eq_lowercase"
+                | "varchar_eq_trailing_spaces"
+                | "nvarchar_eq_case_and_spaces" => assert_eq!(rows.len(), 1, "[{}]", case.label),
+                "varchar_eq_stored_trailing_space" => {
+                    assert_eq!(rows, vec![vec![DiffValue::Int(3)]], "[{}]", case.label)
+                }
+                "varchar_lte_range_excludes_null" => assert_eq!(
+                    rows,
+                    vec![
+                        vec![DiffValue::Int(1)],
+                        vec![DiffValue::Int(2)],
+                        vec![DiffValue::Int(5)],
+                    ],
+                    "[{}]",
+                    case.label
+                ),
+                "float_eq_zero" => {
+                    assert_eq!(rows, vec![vec![DiffValue::Int(3)]], "[{}]", case.label)
+                }
+                "float_lte_zero_excludes_null" => assert_eq!(
+                    rows,
+                    vec![
+                        vec![DiffValue::Int(1)],
+                        vec![DiffValue::Int(2)],
+                        vec![DiffValue::Int(3)],
+                    ],
+                    "[{}]",
+                    case.label
+                ),
+                "decimal_eq_different_scale" => {
+                    assert_eq!(rows, vec![vec![DiffValue::Int(2)]], "[{}]", case.label)
+                }
+                "decimal_lte_boundary" => assert_eq!(
+                    rows,
+                    vec![
+                        vec![DiffValue::Int(1)],
+                        vec![DiffValue::Int(2)],
+                        vec![DiffValue::Int(3)],
+                        vec![DiffValue::Int(4)],
+                    ],
+                    "[{}]",
+                    case.label
+                ),
+                "int_lte_boundary_duplicates" => assert_eq!(
+                    rows,
+                    vec![
+                        vec![DiffValue::Int(1)],
+                        vec![DiffValue::Int(2)],
+                        vec![DiffValue::Int(3)],
+                    ],
+                    "[{}]",
+                    case.label
+                ),
+                "int_lt_boundary_excludes_null" => {
+                    assert_eq!(rows, vec![vec![DiffValue::Int(1)]], "[{}]", case.label)
+                }
+                _ => assert!(!rows.is_empty(), "[{}]", case.label),
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn btree_index_vs_live_sqlserver_2019() {
+    let cfg = LiveSqlServerConfig::from_env();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async move {
+        let mut client = connect_sqlserver(&cfg).await.expect("connect sqlserver");
+        let db_name = format!("tsql_lite_btree_diff_{}", std::process::id());
+        let drop_sql = format!(
+            "IF DB_ID('{db_name}') IS NOT NULL BEGIN ALTER DATABASE [{db_name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db_name}]; END;"
+        );
+        let _ = run_sqlserver_batch_detailed(&mut client, &drop_sql).await;
+        run_sqlserver_batch_detailed(&mut client, &format!("CREATE DATABASE [{db_name}];"))
+            .await
+            .expect("create db");
+        run_sqlserver_batch_detailed(&mut client, &format!("USE [{db_name}];"))
+            .await
+            .expect("use db");
+        run_sqlserver_batch_detailed(&mut client, INDEX_SETUP_SQL)
+            .await
+            .expect("setup sqlserver");
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = PersistentDatabase::new_persistent(dir.path()).unwrap();
+        let sid = db.create_session();
+        run_persistent_batch(&db, sid, INDEX_SETUP_SQL).expect("setup persistent db");
+
+        let mut passed = 0usize;
+        let mut failed = Vec::new();
+        for case in INDEX_DIFF_CASES {
+            let ss = run_sqlserver_batch_detailed(&mut client, case.sql).await;
+            let tl = run_persistent_batch(&db, sid, case.sql);
+            match (ss, tl) {
+                (Ok(mut ss_rows), Ok(mut tl_rows)) => {
+                    if !case.ordered {
+                        ss_rows.sort_by_key(|r| format!("{r:?}"));
+                        tl_rows.sort_by_key(|r| format!("{r:?}"));
+                    }
+                    if ss_rows == tl_rows {
+                        passed += 1;
+                    } else {
+                        failed.push(format!(
+                            "[{}] row mismatch\n  sql: {}\n  sqlserver: {ss_rows:?}\n  tsql-lite: {tl_rows:?}",
+                            case.label, case.sql
+                        ));
+                    }
+                }
+                (Err(_), Err(_)) => passed += 1,
+                (ss_r, tl_r) => failed.push(format!(
+                    "[{}] status mismatch\n  sql: {}\n  sqlserver: {ss_r:?}\n  tsql-lite: {tl_r:?}",
+                    case.label, case.sql
+                )),
+            }
+        }
+
+        let _ = run_sqlserver_batch_detailed(&mut client, "USE master;").await;
+        let _ = run_sqlserver_batch_detailed(&mut client, &drop_sql).await;
+
+        println!(
+            "\n=== BTREE INDEX DIFFERENTIAL MATRIX: {}/{} ===",
+            passed,
+            INDEX_DIFF_CASES.len()
+        );
+        if !failed.is_empty() {
+            for f in &failed {
+                println!("FAIL: {f}");
+            }
+            panic!("{} btree index differential case(s) failed", failed.len());
+        }
+    });
+}
+
+// ── Feature probe matrix (75 cases: MERGE, DML, CTE, TX, OLAP, JSON/XML, APPLY, CURSOR, SCALAR, WINDOW, TRIGGER, PROC, QUERY) ──
+
+struct FeatureProbe {
+    family: &'static str,
+    name: &'static str,
+    sql: &'static str,
+    ordered: bool,
+}
+
+const FEATURE_PROBES: &[FeatureProbe] = &[
+    FeatureProbe {
+        family: "MERGE",
+        name: "merge_basic_output_actions",
+        sql: "CREATE TABLE mt (id INT PRIMARY KEY, v INT);
+              CREATE TABLE ms (id INT, v INT);
+              INSERT INTO mt VALUES (1, 10), (2, 20), (3, 30);
+              INSERT INTO ms VALUES (2, 200), (4, 400);
+              DECLARE @log TABLE (act VARCHAR(10), id INT, old_v INT, new_v INT);
+              MERGE mt AS t USING ms AS s ON t.id = s.id
+              WHEN MATCHED THEN UPDATE SET t.v = s.v
+              WHEN NOT MATCHED BY TARGET THEN INSERT (id, v) VALUES (s.id, s.v)
+              WHEN NOT MATCHED BY SOURCE THEN DELETE
+              OUTPUT $action, COALESCE(inserted.id, deleted.id), deleted.v, inserted.v INTO @log;
+              SELECT act, id, old_v, new_v FROM @log ORDER BY id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "MERGE",
+        name: "merge_null_keys_do_not_match",
+        sql: "CREATE TABLE mt (id INT NULL, v INT);
+              CREATE TABLE ms (id INT NULL, v INT);
+              INSERT INTO mt VALUES (NULL, 10), (1, 20);
+              INSERT INTO ms VALUES (NULL, 99), (1, 200);
+              MERGE mt AS t USING ms AS s ON t.id = s.id
+              WHEN MATCHED THEN UPDATE SET t.v = s.v
+              WHEN NOT MATCHED BY TARGET THEN INSERT (id, v) VALUES (s.id, s.v);
+              SELECT id, v FROM mt ORDER BY COALESCE(id, -1), v;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "MERGE",
+        name: "merge_two_when_matched_clauses",
+        sql: "CREATE TABLE mt (id INT, v INT);
+              CREATE TABLE ms (id INT, v INT);
+              INSERT INTO mt VALUES (1, 10), (2, 20);
+              INSERT INTO ms VALUES (1, 0), (2, 50);
+              MERGE mt AS t USING ms AS s ON t.id = s.id
+              WHEN MATCHED AND s.v = 0 THEN DELETE
+              WHEN MATCHED THEN UPDATE SET t.v = s.v;
+              SELECT id, v FROM mt ORDER BY id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "MERGE",
+        name: "merge_duplicate_source_row_error_8672",
+        sql: "CREATE TABLE mt (id INT, v INT);
+              CREATE TABLE ms (id INT, v INT);
+              INSERT INTO mt VALUES (1, 10);
+              INSERT INTO ms VALUES (1, 20), (1, 30);
+              MERGE mt AS t USING ms AS s ON t.id = s.id
+              WHEN MATCHED THEN UPDATE SET t.v = s.v;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "DML",
+        name: "update_swap_columns_simultaneous",
+        sql: "CREATE TABLE sw (id INT, a INT, b INT);
+              INSERT INTO sw VALUES (1, 10, 20);
+              UPDATE sw SET a = b, b = a WHERE id = 1;
+              SELECT a, b FROM sw;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "DML",
+        name: "update_self_ref_multiple_assignments",
+        sql: "CREATE TABLE su (id INT, a INT, b INT);
+              INSERT INTO su VALUES (1, 5, 100);
+              UPDATE su SET a = a + 1, b = a * 10 WHERE id = 1;
+              SELECT a, b FROM su;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "DML",
+        name: "update_top_with_variable",
+        sql: "CREATE TABLE ut (id INT);
+              INSERT INTO ut VALUES (1), (2), (3), (4);
+              UPDATE TOP (2) ut SET id = id + 100;
+              SELECT COUNT(*) FROM ut WHERE id > 100;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "DML",
+        name: "delete_top_n",
+        sql: "CREATE TABLE dt (id INT);
+              INSERT INTO dt VALUES (1), (2), (3), (4), (5);
+              DELETE TOP (2) FROM dt;
+              SELECT COUNT(*) FROM dt;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "DML",
+        name: "truncate_resets_identity",
+        sql: "CREATE TABLE tr (id INT IDENTITY(10, 5), v VARCHAR(10));
+              INSERT INTO tr (v) VALUES ('a'), ('b');
+              TRUNCATE TABLE tr;
+              INSERT INTO tr (v) VALUES ('c');
+              SELECT id, v FROM tr;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "DML",
+        name: "update_from_join_multiple_matches",
+        sql: "CREATE TABLE t1 (id INT, v INT);
+              CREATE TABLE t2 (id INT, v INT);
+              INSERT INTO t1 VALUES (1, 0), (2, 0);
+              INSERT INTO t2 VALUES (1, 10), (2, 20);
+              UPDATE a SET a.v = a.v + b.v FROM t1 a JOIN t2 b ON a.id = b.id;
+              SELECT id, v FROM t1 ORDER BY id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "DML",
+        name: "delete_using_alias_from_join",
+        sql: "CREATE TABLE d1 (id INT, k INT);
+              CREATE TABLE d2 (k INT);
+              INSERT INTO d1 VALUES (1, 10), (2, 20), (3, 30);
+              INSERT INTO d2 VALUES (20);
+              DELETE a FROM d1 a JOIN d2 b ON a.k = b.k;
+              SELECT id FROM d1 ORDER BY id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "DML",
+        name: "output_deleted_and_inserted_update",
+        sql: "CREATE TABLE ou (id INT, v INT);
+              INSERT INTO ou VALUES (1, 10), (2, 20);
+              UPDATE ou SET v = v * 2 OUTPUT deleted.id, deleted.v, inserted.v WHERE id >= 1;",
+        ordered: false,
+    },
+    FeatureProbe {
+        family: "DML",
+        name: "insert_select_identity_explicit_off_error",
+        sql: "CREATE TABLE idt (id INT IDENTITY(1,1), v INT);
+              INSERT INTO idt (id, v) VALUES (1, 10);",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "CTE",
+        name: "recursive_cte_sum_1_to_10",
+        sql: "WITH nums AS (
+                  SELECT 1 AS n
+                  UNION ALL
+                  SELECT n + 1 FROM nums WHERE n < 10
+              )
+              SELECT SUM(n) FROM nums;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "CTE",
+        name: "recursive_cte_maxrecursion_exceeded_530",
+        sql: "WITH nums AS (
+                  SELECT 1 AS n
+                  UNION ALL
+                  SELECT n + 1 FROM nums WHERE n < 200
+              )
+              SELECT COUNT(*) FROM nums OPTION (MAXRECURSION 5);",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "CTE",
+        name: "cte_referenced_twice_self_join",
+        sql: "WITH base AS (SELECT 1 AS k, 10 AS v UNION ALL SELECT 2, 20)
+              SELECT a.k, a.v + b.v FROM base a JOIN base b ON a.k = b.k ORDER BY a.k;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "CTE",
+        name: "cte_with_update_target",
+        sql: "CREATE TABLE ctu (id INT, v INT);
+              INSERT INTO ctu VALUES (1, 10), (2, 20), (3, 30);
+              WITH hi AS (SELECT id, v FROM ctu WHERE v >= 20)
+              UPDATE hi SET v = v + 5;
+              SELECT id, v FROM ctu ORDER BY id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "CTE",
+        name: "cte_with_delete_target",
+        sql: "CREATE TABLE ctd (id INT, v INT);
+              INSERT INTO ctd VALUES (1, 10), (2, 20), (3, 30);
+              WITH lo AS (SELECT id FROM ctd WHERE v < 25)
+              DELETE FROM lo;
+              SELECT id FROM ctd ORDER BY id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "TX",
+        name: "savepoint_rollback_partial",
+        sql: "CREATE TABLE tx1 (id INT);
+              BEGIN TRANSACTION;
+              INSERT INTO tx1 VALUES (1);
+              SAVE TRANSACTION sp1;
+              INSERT INTO tx1 VALUES (2);
+              ROLLBACK TRANSACTION sp1;
+              INSERT INTO tx1 VALUES (3);
+              COMMIT TRANSACTION;
+              SELECT id FROM tx1 ORDER BY id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "TX",
+        name: "nested_tran_commit_then_rollback",
+        sql: "CREATE TABLE tx2 (id INT);
+              BEGIN TRANSACTION;
+              INSERT INTO tx2 VALUES (1);
+              BEGIN TRANSACTION;
+              INSERT INTO tx2 VALUES (2);
+              COMMIT TRANSACTION;
+              ROLLBACK TRANSACTION;
+              SELECT COUNT(*) FROM tx2;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "TX",
+        name: "trancount_after_nested_begin_commit_rollback",
+        sql: "BEGIN TRANSACTION;
+              BEGIN TRANSACTION;
+              DECLARE @a INT = @@TRANCOUNT;
+              COMMIT TRANSACTION;
+              DECLARE @b INT = @@TRANCOUNT;
+              ROLLBACK TRANSACTION;
+              SELECT @a, @b, @@TRANCOUNT;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "TX",
+        name: "xact_state_inside_catch_with_xact_abort_on",
+        sql: "SET XACT_ABORT ON;
+              CREATE TABLE tx3 (id INT PRIMARY KEY);
+              BEGIN TRY
+                  BEGIN TRANSACTION;
+                  INSERT INTO tx3 VALUES (1);
+                  INSERT INTO tx3 VALUES (1);
+                  COMMIT TRANSACTION;
+              END TRY
+              BEGIN CATCH
+                  DECLARE @xs INT = XACT_STATE();
+                  IF @xs <> 0 ROLLBACK TRANSACTION;
+                  SELECT @xs, @@TRANCOUNT;
+              END CATCH;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "OLAP",
+        name: "pivot_sum_basic",
+        sql: "CREATE TABLE pv (dept VARCHAR(10), q INT, amt INT);
+              INSERT INTO pv VALUES ('A', 1, 10), ('A', 1, 5), ('A', 2, 20), ('B', 2, 30);
+              SELECT dept, COALESCE([1], 0) AS Q1, COALESCE([2], 0) AS Q2
+              FROM (SELECT dept, q, amt FROM pv) src
+              PIVOT (SUM(amt) FOR q IN ([1], [2])) p
+              ORDER BY dept;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "OLAP",
+        name: "unpivot_basic",
+        sql: "CREATE TABLE upv (id INT, c1 INT NULL, c2 INT NULL);
+              INSERT INTO upv VALUES (1, 10, NULL), (2, 20, 30);
+              SELECT id, col, val
+              FROM upv
+              UNPIVOT (val FOR col IN (c1, c2)) u
+              ORDER BY id, col;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "OLAP",
+        name: "rollup_with_grouping_fn",
+        sql: "CREATE TABLE rl (a VARCHAR(10), b VARCHAR(10), v INT);
+              INSERT INTO rl VALUES ('x', 'm', 10), ('x', 'n', 20), ('y', 'm', 30);
+              SELECT a, b, GROUPING(a) AS ga, GROUPING(b) AS gb, SUM(v) AS s
+              FROM rl
+              GROUP BY ROLLUP (a, b)
+              ORDER BY GROUPING(a), a, GROUPING(b), b;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "OLAP",
+        name: "cube_counts",
+        sql: "CREATE TABLE cb (a VARCHAR(10), b VARCHAR(10), v INT);
+              INSERT INTO cb VALUES ('x', 'm', 10), ('x', 'n', 20), ('y', 'm', 30);
+              SELECT COUNT(*) FROM (
+                  SELECT a, b, SUM(v) AS s FROM cb GROUP BY CUBE (a, b)
+              ) t;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "JSONXML",
+        name: "for_xml_path_escaping",
+        sql: "SELECT (SELECT 'a<b>c&d\"e' AS x FOR XML PATH('r'), TYPE).value('/r[1]/x[1]', 'NVARCHAR(50)');",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "JSONXML",
+        name: "for_xml_path_empty_concat",
+        sql: "CREATE TABLE fx (id INT, s VARCHAR(10));
+              INSERT INTO fx VALUES (1, 'a'), (2, 'b'), (3, NULL), (4, 'c');
+              SELECT STUFF((SELECT ',' + s FROM fx ORDER BY id FOR XML PATH('')), 1, 1, '');",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "JSONXML",
+        name: "for_json_path_null_handling",
+        sql: "CREATE TABLE fj (id INT, name VARCHAR(20) NULL);
+              INSERT INTO fj VALUES (1, 'a'), (2, NULL);
+              SELECT id, name FROM fj ORDER BY id FOR JSON PATH;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "JSONXML",
+        name: "for_json_path_include_null_values",
+        sql: "CREATE TABLE fj (id INT, name VARCHAR(20) NULL);
+              INSERT INTO fj VALUES (1, 'a'), (2, NULL);
+              SELECT id, name FROM fj ORDER BY id FOR JSON PATH, INCLUDE_NULL_VALUES;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "JSONXML",
+        name: "openjson_with_schema",
+        sql: "SELECT id, name FROM OPENJSON(N'[{\"id\":1,\"name\":\"a\"},{\"id\":2,\"name\":null}]')
+              WITH (id INT '$.id', name NVARCHAR(20) '$.name')
+              ORDER BY id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "JSONXML",
+        name: "json_value_missing_and_type",
+        sql: "SELECT JSON_VALUE(N'{\"a\":{\"b\":42}}', '$.a.b'), JSON_VALUE(N'{\"a\":1}', '$.missing');",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "JSONXML",
+        name: "json_modify_set_and_delete",
+        sql: "SELECT JSON_VALUE(JSON_MODIFY(N'{\"a\":1}', '$.a', 2), '$.a'),
+                     JSON_VALUE(JSON_MODIFY(N'{\"a\":1}', '$.a', NULL), '$.a');",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "APPLY",
+        name: "cross_apply_top_1_order_by",
+        sql: "CREATE TABLE pa (id INT);
+              CREATE TABLE pb (pid INT, v INT);
+              INSERT INTO pa VALUES (1), (2), (3);
+              INSERT INTO pb VALUES (1, 10), (1, 30), (2, 5);
+              SELECT a.id, x.v FROM pa a
+              CROSS APPLY (SELECT TOP (1) b.v FROM pb b WHERE b.pid = a.id ORDER BY b.v DESC) x
+              ORDER BY a.id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "APPLY",
+        name: "outer_apply_top_1_order_by",
+        sql: "CREATE TABLE pa (id INT);
+              CREATE TABLE pb (pid INT, v INT);
+              INSERT INTO pa VALUES (1), (2), (3);
+              INSERT INTO pb VALUES (1, 10), (1, 30), (2, 5);
+              SELECT a.id, x.v FROM pa a
+              OUTER APPLY (SELECT TOP (1) b.v FROM pb b WHERE b.pid = a.id ORDER BY b.v DESC) x
+              ORDER BY a.id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "APPLY",
+        name: "nested_cross_apply",
+        sql: "CREATE TABLE na (id INT);
+              INSERT INTO na VALUES (2), (3);
+              SELECT a.id, x.sq, y.cu FROM na a
+              CROSS APPLY (SELECT a.id * a.id AS sq) x
+              CROSS APPLY (SELECT x.sq * a.id AS cu) y
+              ORDER BY a.id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "APPLY",
+        name: "cross_apply_string_split",
+        sql: "CREATE TABLE ss (id INT, tags VARCHAR(30));
+              INSERT INTO ss VALUES (1, 'x,y'), (2, 'z');
+              SELECT s.id, p.value FROM ss s CROSS APPLY STRING_SPLIT(s.tags, ',') p ORDER BY s.id, p.value;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "CURSOR",
+        name: "cursor_forward_sum",
+        sql: "CREATE TABLE cur_t (id INT, v INT);
+              INSERT INTO cur_t VALUES (1, 10), (2, 20), (3, 30);
+              DECLARE @v INT, @sum INT = 0;
+              DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT v FROM cur_t ORDER BY id;
+              OPEN c;
+              FETCH NEXT FROM c INTO @v;
+              WHILE @@FETCH_STATUS = 0
+              BEGIN
+                  SET @sum = @sum + @v;
+                  FETCH NEXT FROM c INTO @v;
+              END
+              CLOSE c;
+              DEALLOCATE c;
+              SELECT @sum;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "CURSOR",
+        name: "cursor_scroll_first_last_prior",
+        sql: "CREATE TABLE cs (id INT);
+              INSERT INTO cs VALUES (10), (20), (30);
+              DECLARE @a INT, @b INT, @c INT;
+              DECLARE sc CURSOR LOCAL SCROLL FOR SELECT id FROM cs ORDER BY id;
+              OPEN sc;
+              FETCH LAST FROM sc INTO @a;
+              FETCH PRIOR FROM sc INTO @b;
+              FETCH FIRST FROM sc INTO @c;
+              CLOSE sc;
+              DEALLOCATE sc;
+              SELECT @a, @b, @c;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "iif_short_circuits_divide_by_zero",
+        sql: "SELECT IIF(1 = 1, 10, 1 / 0), IIF(1 = 0, 1 / 0, 20);",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "case_short_circuits_divide_by_zero",
+        sql: "SELECT CASE WHEN 1 = 1 THEN 10 ELSE 1 / 0 END;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "choose_boundaries",
+        sql: "SELECT CHOOSE(0, 'a', 'b'), CHOOSE(2, 'a', 'b'), CHOOSE(5, 'a', 'b'), CHOOSE(NULL, 'a', 'b');",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "string_agg_within_group_and_all_null",
+        sql: "CREATE TABLE sa (g INT, s VARCHAR(10) NULL, ord INT);
+              INSERT INTO sa VALUES (1, 'c', 3), (1, NULL, 2), (1, 'a', 1), (2, NULL, 1);
+              SELECT g, STRING_AGG(s, ',') WITHIN GROUP (ORDER BY ord) AS res
+              FROM sa GROUP BY g ORDER BY g;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "string_split_empty_string",
+        sql: "SELECT COUNT(*), MAX(value) FROM STRING_SPLIT('', ',');",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "coalesce_mixed_decimal_int",
+        sql: "SELECT COALESCE(CAST(NULL AS INT), CAST(1.50 AS DECIMAL(5,2))), COALESCE(CAST(2 AS INT), CAST(1.50 AS DECIMAL(5,2)));",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "datalength_char_nchar_varchar_nvarchar",
+        sql: "SELECT DATALENGTH(CAST('ab' AS CHAR(10))), DATALENGTH(CAST(N'ab' AS NCHAR(10))),
+                     DATALENGTH(CAST('ab' AS VARCHAR(10))), DATALENGTH(CAST(N'ab' AS NVARCHAR(10)));",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "len_ignores_trailing_spaces_keeps_leading",
+        sql: "SELECT LEN('  ab  '), DATALENGTH('  ab  ');",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "offset_fetch_zero_rows",
+        sql: "CREATE TABLE pg (id INT);
+              INSERT INTO pg VALUES (1), (2), (3);
+              SELECT id FROM pg ORDER BY id OFFSET 1 ROWS FETCH NEXT 0 ROWS ONLY;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "top_percent_rounds_up",
+        sql: "CREATE TABLE tp (id INT);
+              INSERT INTO tp VALUES (1), (2), (3), (4), (5);
+              SELECT TOP (25) PERCENT id FROM tp ORDER BY id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "top_with_ties_and_nulls",
+        sql: "CREATE TABLE wt (id INT NULL);
+              INSERT INTO wt VALUES (NULL), (NULL), (1), (2);
+              SELECT TOP (1) WITH TIES id FROM wt ORDER BY id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "intersect_and_except_with_nulls_and_dups",
+        sql: "CREATE TABLE s1 (v INT NULL);
+              CREATE TABLE s2 (v INT NULL);
+              INSERT INTO s1 VALUES (1), (1), (2), (NULL), (NULL);
+              INSERT INTO s2 VALUES (1), (NULL);
+              SELECT 'I' AS op, v FROM (SELECT v FROM s1 INTERSECT SELECT v FROM s2) a
+              UNION ALL
+              SELECT 'E' AS op, v FROM (SELECT v FROM s1 EXCEPT SELECT v FROM s2) b
+              ORDER BY op, v;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "replace_case_insensitive",
+        sql: "SELECT REPLACE('Hello World', 'world', 'SQL');",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "charindex_zero_start_and_case_insensitive",
+        sql: "SELECT CHARINDEX('BC', 'abcd'), CHARINDEX('z', 'abcd'), CHARINDEX('a', 'banana', 3);",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "stuff_edge_positions",
+        sql: "SELECT STUFF('abcdef', 2, 3, 'XY'), STUFF('abcdef', 1, 0, 'Z'), STUFF('abcdef', 10, 1, 'X'), STUFF('abcdef', 0, 1, 'X');",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "substring_zero_and_negative_start",
+        sql: "SELECT SUBSTRING('abcd', 0, 2), SUBSTRING('abcd', -1, 4), SUBSTRING('abcd', 2, 10);",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "like_brackets_and_escape",
+        sql: "SELECT CASE WHEN 'abc' LIKE '[a-c]%' THEN 1 ELSE 0 END,
+                     CASE WHEN 'dbc' LIKE '[^a-c]%' THEN 1 ELSE 0 END,
+                     CASE WHEN '50%off' LIKE '%!%%' ESCAPE '!' THEN 1 ELSE 0 END,
+                     CASE WHEN '50aoff' LIKE '%!%%' ESCAPE '!' THEN 1 ELSE 0 END;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "SCALAR",
+        name: "try_cast_and_try_convert_invalid",
+        sql: "SELECT TRY_CAST('abc' AS INT), TRY_CONVERT(DATE, '2026-02-30'), TRY_CAST(123 AS VARCHAR(10));",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "WINDOW",
+        name: "lag_lead_offset_zero_and_null_default",
+        sql: "CREATE TABLE wl (id INT, v INT);
+              INSERT INTO wl VALUES (1, 10), (2, 20), (3, 30);
+              SELECT id,
+                     LAG(v, 0, -1) OVER (ORDER BY id),
+                     LEAD(v, 0, -1) OVER (ORDER BY id),
+                     LAG(v, 1, -9) OVER (ORDER BY id),
+                     LEAD(v, 2, NULL) OVER (ORDER BY id)
+              FROM wl ORDER BY id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "WINDOW",
+        name: "cume_dist_and_percent_rank_with_ties",
+        sql: "CREATE TABLE wc (v INT);
+              INSERT INTO wc VALUES (10), (10), (20), (30);
+              SELECT v, ROUND(CUME_DIST() OVER (ORDER BY v), 4), ROUND(PERCENT_RANK() OVER (ORDER BY v), 4)
+              FROM wc ORDER BY v;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "WINDOW",
+        name: "ntile_more_buckets_than_rows",
+        sql: "CREATE TABLE wn (id INT);
+              INSERT INTO wn VALUES (1), (2);
+              SELECT id, NTILE(5) OVER (ORDER BY id) FROM wn ORDER BY id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "WINDOW",
+        name: "rank_vs_dense_rank_vs_row_number_ties",
+        sql: "CREATE TABLE wr (v INT NULL);
+              INSERT INTO wr VALUES (NULL), (10), (10), (20);
+              SELECT v,
+                     ROW_NUMBER() OVER (ORDER BY v),
+                     RANK() OVER (ORDER BY v),
+                     DENSE_RANK() OVER (ORDER BY v)
+              FROM wr ORDER BY v;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "TRIGGER",
+        name: "after_insert_trigger_multi_row",
+        sql: "CREATE TABLE tg_src (id INT, v INT);
+              CREATE TABLE tg_log (id INT, v INT);
+              GO
+              CREATE TRIGGER tr_tg_src_ai ON tg_src AFTER INSERT AS
+              BEGIN
+                  INSERT INTO tg_log (id, v) SELECT id, v * 2 FROM inserted;
+              END;
+              GO
+              INSERT INTO tg_src VALUES (1, 10), (2, 20);
+              SELECT id, v FROM tg_log ORDER BY id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "TRIGGER",
+        name: "instead_of_delete_soft_delete",
+        sql: "CREATE TABLE td (id INT, active BIT);
+              INSERT INTO td VALUES (1, 1), (2, 1);
+              GO
+              CREATE TRIGGER tr_td_iod ON td INSTEAD OF DELETE AS
+              BEGIN
+                  UPDATE t SET active = 0 FROM td t JOIN deleted d ON t.id = d.id;
+              END;
+              GO
+              DELETE FROM td WHERE id = 1;
+              SELECT id, active FROM td ORDER BY id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "PROC",
+        name: "proc_output_param_and_return_code",
+        sql: "CREATE PROCEDURE p_out @x INT, @y INT OUTPUT AS
+              BEGIN
+                  SET @y = @x * 3;
+                  RETURN 7;
+              END;
+              GO
+              DECLARE @res INT, @rc INT;
+              EXEC @rc = p_out @x = 5, @y = @res OUTPUT;
+              SELECT @rc, @res;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "PROC",
+        name: "sp_executesql_with_output_param",
+        sql: "DECLARE @out INT;
+              EXEC sp_executesql N'SET @r = @a + @b;', N'@a INT, @b INT, @r INT OUTPUT', @a = 4, @b = 9, @r = @out OUTPUT;
+              SELECT @out;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "PROC",
+        name: "scalar_udf_in_where_and_select",
+        sql: "CREATE FUNCTION fn_double (@n INT) RETURNS INT AS
+              BEGIN
+                  RETURN @n * 2;
+              END;
+              GO
+              CREATE TABLE ft (id INT);
+              INSERT INTO ft VALUES (1), (2), (3);
+              SELECT id, dbo.fn_double(id) FROM ft WHERE dbo.fn_double(id) >= 4 ORDER BY id;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "QUERY",
+        name: "aggregate_empty_table_without_group_by",
+        sql: "CREATE TABLE emp (g INT, x INT);
+              SELECT COUNT(*), SUM(x) FROM emp;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "QUERY",
+        name: "aggregate_empty_table_with_group_by",
+        sql: "CREATE TABLE emp (g INT, x INT);
+              SELECT COUNT(*), SUM(x) FROM emp GROUP BY g;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "QUERY",
+        name: "having_without_group_by",
+        sql: "CREATE TABLE hwg (x INT);
+              INSERT INTO hwg VALUES (1), (2);
+              SELECT COUNT(*) FROM hwg HAVING COUNT(*) > 5;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "QUERY",
+        name: "order_by_ordinal_position",
+        sql: "CREATE TABLE ord_p (a INT, b INT);
+              INSERT INTO ord_p VALUES (1, 30), (2, 10), (3, 20);
+              SELECT a, b FROM ord_p ORDER BY 2 ASC;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "QUERY",
+        name: "distinct_case_insensitive_and_trailing_space",
+        sql: "CREATE TABLE dst (s VARCHAR(20));
+              INSERT INTO dst VALUES ('Alpha'), ('alpha  '), ('BETA');
+              SELECT COUNT(*) FROM (SELECT DISTINCT s FROM dst) d;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "QUERY",
+        name: "order_by_alias_in_union",
+        sql: "SELECT 2 AS n UNION ALL SELECT 1 AS n ORDER BY n;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "QUERY",
+        name: "derived_table_column_alias_list",
+        sql: "SELECT a, b FROM (VALUES (1, 'x'), (2, 'y')) AS t(a, b) ORDER BY a;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "QUERY",
+        name: "count_distinct_ignores_nulls",
+        sql: "CREATE TABLE cd (v INT NULL);
+              INSERT INTO cd VALUES (1), (1), (2), (NULL), (NULL);
+              SELECT COUNT(DISTINCT v), COUNT(v), COUNT(*) FROM cd;",
+        ordered: true,
+    },
+    FeatureProbe {
+        family: "QUERY",
+        name: "sum_avg_decimal_negative_values",
+        sql: "CREATE TABLE sd (v DECIMAL(10, 2));
+              INSERT INTO sd VALUES (-1.25), (-2.50), (3.75);
+              SELECT SUM(v), AVG(v) FROM sd;",
+        ordered: true,
+    },
+];
+
+fn split_go_batches(sql: &str) -> Vec<&str> {
+    let mut batches = Vec::new();
+    let mut start = 0usize;
+    let mut offset = 0usize;
+    for line in sql.split_inclusive('\n') {
+        if line.trim().eq_ignore_ascii_case("GO") {
+            let chunk = sql[start..offset].trim();
+            if !chunk.is_empty() {
+                batches.push(chunk);
+            }
+            start = offset + line.len();
+        }
+        offset += line.len();
+    }
+    let tail = sql[start..].trim();
+    if !tail.is_empty() {
+        batches.push(tail);
+    }
+    batches
+}
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_feature_probes_differential() {
+    let cfg = LiveSqlServerConfig::from_env();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async move {
+        let mut client = connect_sqlserver(&cfg).await.expect("connect sqlserver");
+        let mut pass = 0usize;
+        let mut fails = Vec::new();
+
+        for (i, p) in FEATURE_PROBES.iter().enumerate() {
+            let db_name = format!("tsql_lite_fp_{}_{}", std::process::id(), i);
+            let drop_sql = format!(
+                "IF DB_ID('{db_name}') IS NOT NULL BEGIN ALTER DATABASE [{db_name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db_name}]; END;"
+            );
+            let _ = run_sqlserver_batch_detailed(&mut client, "USE master;").await;
+            let _ = run_sqlserver_batch_detailed(&mut client, &drop_sql).await;
+            run_sqlserver_batch_detailed(&mut client, &format!("CREATE DATABASE [{db_name}];"))
+                .await
+                .unwrap();
+            run_sqlserver_batch_detailed(&mut client, &format!("USE [{db_name}];"))
+                .await
+                .unwrap();
+
+            let batches = split_go_batches(p.sql);
+            let mut ss_res: Result<Vec<Vec<DiffValue>>, BatchError> = Ok(Vec::new());
+            for b in &batches {
+                ss_res = run_sqlserver_batch_detailed(&mut client, b).await;
+                if ss_res.is_err() {
+                    break;
+                }
+            }
+
+            let engine = Engine::new();
+            let mut tl_res: Result<Vec<Vec<DiffValue>>, BatchError> = Ok(Vec::new());
+            for b in &batches {
+                tl_res = run_tsql_lite_batch_detailed(&engine, b);
+                if tl_res.is_err() {
+                    break;
+                }
+            }
+
+            let _ = run_sqlserver_batch_detailed(&mut client, "USE master;").await;
+            let _ = run_sqlserver_batch_detailed(&mut client, &drop_sql).await;
+
+            match (ss_res, tl_res) {
+                (Ok(mut s), Ok(mut t)) => {
+                    if !p.ordered {
+                        s.sort_by_key(|r| format!("{r:?}"));
+                        t.sort_by_key(|r| format!("{r:?}"));
+                    }
+                    if s == t {
+                        pass += 1;
+                    } else {
+                        fails.push(format!(
+                            "[{}::{}] MISMATCH\n  sqlserver: {s:?}\n  tsql-lite: {t:?}",
+                            p.family, p.name
+                        ));
+                    }
+                }
+                (Err(se), Err(te)) => {
+                    if se.code == te.code {
+                        pass += 1;
+                    } else {
+                        fails.push(format!(
+                            "[{}::{}] ERR_CODE\n  sqlserver: {:?} ({})\n  tsql-lite: {:?} ({})",
+                            p.family, p.name, se.code, se.message, te.code, te.message
+                        ));
+                    }
+                }
+                (sr, tr) => {
+                    fails.push(format!(
+                        "[{}::{}] STATUS\n  sqlserver: {sr:?}\n  tsql-lite: {tr:?}",
+                        p.family, p.name
+                    ));
+                }
+            }
+        }
+
+        println!(
+            "\n=== FEATURE PROBES DIFFERENTIAL MATRIX: {}/{} ===",
+            pass,
+            FEATURE_PROBES.len()
+        );
+        if !fails.is_empty() {
+            for f in &fails {
+                println!("FAIL: {f}");
+            }
+            panic!("{} feature probe(s) failed", fails.len());
+        }
+    });
 }

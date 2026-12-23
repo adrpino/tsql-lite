@@ -27,7 +27,7 @@ env:
 
 jobs:
   differential:
-    name: Differential Matrices vs SQL Server 2019 (3,140 cases)
+    name: Differential Matrices vs SQL Server 2019 (3,215 cases)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -53,8 +53,7 @@ jobs:
             --test cast_convert_differential_matrix \
             --test negative_grammar_ddl_differential_matrix \
             --test dml_query_fuzz_differential \
-            --test adversarial_fuzz_v2_differential \
-            --test btree_index_differential
+            --test adversarial_fuzz_v2_differential
 
       - name: Wait for SQL Server readiness
         run: |
@@ -95,16 +94,10 @@ jobs:
             --test dml_query_fuzz_differential \
             -- --ignored --nocapture
 
-      - name: Adversarial numeric, aggregate, window & subquery matrix (188 cases)
+      - name: Adversarial, BTreeIndex & feature-probe matrices (284 cases)
         run: |
           cargo test -p tsql-lite-core \
             --test adversarial_fuzz_v2_differential \
-            -- --ignored --nocapture
-
-      - name: BTreeIndex / PersistentDatabase differential matrix (21 cases)
-        run: |
-          cargo test -p tsql-lite-core \
-            --test btree_index_differential \
             -- --ignored --nocapture
 
       - name: Stop SQL Server container

@@ -435,6 +435,9 @@ pub trait TableRegistry {
     fn unregister_table_by_id(&mut self, id: u32);
     fn drop_table(&mut self, schema: &str, name: &str) -> Result<u32, DbError>;
     fn next_identity_value(&mut self, table_id: u32, column_name: &str) -> Result<i64, DbError>;
+    fn reset_table_identities(&mut self, _table_id: u32) -> Result<(), DbError> {
+        Ok(())
+    }
 }
 
 pub trait IndexRegistry {

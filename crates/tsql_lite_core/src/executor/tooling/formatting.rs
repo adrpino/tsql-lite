@@ -56,8 +56,8 @@ pub(crate) fn format_expr(expr: &Expr) -> String {
         Expr::Integer(v) => v.to_string(),
         Expr::FloatLiteral(s) => s.clone(),
         Expr::BinaryLiteral(bytes) => crate::types::format_binary(bytes),
-        Expr::String(s) => format!("'{}'", s),
-        Expr::UnicodeString(s) => format!("N'{}'", s),
+        Expr::String(s) => format!("'{}'", s.replace('\'', "''")),
+        Expr::UnicodeString(s) => format!("N'{}'", s.replace('\'', "''")),
         Expr::Null => "NULL".to_string(),
         Expr::FunctionCall {
             name,

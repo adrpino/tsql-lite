@@ -415,10 +415,14 @@ impl<'a> MutationExecutor<'a> {
             } else if col.identity.is_some() {
                 let table_upper = normalize_identifier(&table.name);
                 if !ctx.options.identity_insert.contains(&table_upper) {
-                    return Err(DbError::Execution(format!(
-                        "Cannot insert explicit value for identity column '{}' in table '{}' when IDENTITY_INSERT is set to OFF.",
-                        col.name, table.name
-                    )));
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 544,
+                        message: format!(
+                            "Cannot insert explicit value for identity column in table '{}' when IDENTITY_INSERT is set to OFF.",
+                            table.name
+                        ),
+                    });
                 }
             }
         }

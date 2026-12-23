@@ -262,6 +262,15 @@ where
                         }));
                     }
                     StmtOutcome::Ok(v) => {
+                        if is_dml {
+                            if let Some(ref result) = v {
+                                if !result.columns.is_empty() {
+                                    if let Some(ref sink) = ctx.frame.result_set_sink {
+                                        sink.lock().push(result.clone());
+                                    }
+                                }
+                            }
+                        }
                         let rows_affected = if is_dml && !options.nocount {
                             Some(ctx.last_rowcount())
                         } else {

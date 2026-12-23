@@ -1780,3 +1780,672 @@ fn adversarial_feature_probes_differential() {
         }
     });
 }
+
+// ── #1 Deep randomized relational query fuzz + #2 Error/rollback atomicity matrix ──
+
+const DEEP_REL_SCHEMA_SQL: &str = "
+CREATE TABLE dbo.r_dept (
+    id INT PRIMARY KEY,
+    code VARCHAR(10) NOT NULL,
+    budget DECIMAL(10, 2) NULL
+);
+CREATE TABLE dbo.r_emp (
+    id INT PRIMARY KEY,
+    dept_id INT NULL,
+    mgr_id INT NULL,
+    name VARCHAR(20) NULL,
+    salary DECIMAL(10, 2) NULL,
+    grade INT NULL
+);
+CREATE TABLE dbo.r_proj (
+    id INT PRIMARY KEY,
+    emp_id INT NULL,
+    dept_id INT NULL,
+    hours DECIMAL(8, 2) NULL,
+    status VARCHAR(10) NULL
+);
+INSERT INTO dbo.r_dept VALUES
+    (1, 'ENG', 500.00), (2, 'SLS', 300.50), (3, 'OPS', NULL), (4, 'HR ', 100.00);
+INSERT INTO dbo.r_emp VALUES
+    (1, 1, NULL, 'Alice', 120.50, 3),
+    (2, 1, 1,    'bob',    80.00, 2),
+    (3, 2, 1,    'Carol ', 95.25, 2),
+    (4, 2, 3,    NULL,     NULL,  1),
+    (5, 5, 1,    'Eve',    110.00, 3),
+    (6, NULL, 2, 'frank',  60.75, 1),
+    (7, 1, 2,    'Grace',  120.50, 3),
+    (8, 4, NULL, 'Heidi',  75.00, 2);
+INSERT INTO dbo.r_proj VALUES
+    (1, 1, 1, 10.50, 'OPEN'),
+    (2, 1, 1, 20.00, 'DONE'),
+    (3, 2, 1, NULL,  'OPEN'),
+    (4, 3, 2, 15.25, 'OPEN'),
+    (5, 3, 2, 5.75,  'DONE'),
+    (6, 5, 5, 40.00, 'OPEN'),
+    (7, NULL, 1, 12.00, NULL),
+    (8, 9, 4, 8.00,  'DONE'),
+    (9, 7, 1, 10.50, 'OPEN'),
+    (10, 2, 2, 25.00, 'DONE');
+";
+
+fn build_deep_relational_queries(seed: u64, count: usize) -> Vec<(String, String, bool)> {
+    let mut rng = Rng::new(seed);
+    let mut out = Vec::with_capacity(count);
+    let join_types = ["INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL OUTER JOIN"];
+    let set_ops = ["UNION", "UNION ALL", "INTERSECT", "EXCEPT"];
+    let aggs = ["COUNT(*)", "COUNT(e.salary)", "COALESCE(SUM(e.salary), 0)", "MAX(e.grade)", "MIN(p.hours)"];
+    let win_funcs = [
+        "ROW_NUMBER() OVER (ORDER BY e.id)",
+        "RANK() OVER (ORDER BY COALESCE(e.grade, 0) DESC, e.id)",
+        "DENSE_RANK() OVER (ORDER BY COALESCE(e.grade, 0) DESC)",
+        "SUM(COALESCE(e.salary, 0)) OVER (ORDER BY e.id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+        "SUM(COALESCE(e.salary, 0)) OVER (ORDER BY e.id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING)",
+    ];
+
+    for i in 0..count {
+        let shape = i % 6;
+        let (label, sql, ordered) = match shape {
+            0 => {
+                // 3-way mixed join + NULL/range predicate + ORDER BY
+                let j1 = rng.pick(&join_types);
+                let j2 = rng.pick(&join_types);
+                let pred = rng.pick(&[
+                    "e.grade >= 2 OR e.grade IS NULL",
+                    "COALESCE(e.salary, 0) BETWEEN 60 AND 120",
+                    "e.dept_id IN (1, 2, NULL)",
+                    "e.id NOT IN (SELECT p2.emp_id FROM dbo.r_proj p2 WHERE p2.status = 'NONE')",
+                    "d.code IS NULL OR d.code <> 'XYZ'",
+                ]);
+                let sql = format!(
+                    "SELECT e.id AS eid, d.id AS did, p.id AS pid, COALESCE(p.hours, -1) AS h
+                     FROM dbo.r_emp e
+                     {j1} dbo.r_dept d ON e.dept_id = d.id
+                     {j2} dbo.r_proj p ON e.id = p.emp_id
+                     WHERE {pred}
+                     ORDER BY COALESCE(e.id, -1), COALESCE(d.id, -1), COALESCE(p.id, -1);"
+                );
+                ("JOIN3_WHERE".to_string(), sql, true)
+            }
+            1 => {
+                // Multi-join + GROUP BY + HAVING (wrapped agg) + unprojected ORDER BY
+                let j1 = rng.pick(&["INNER JOIN", "LEFT JOIN", "FULL OUTER JOIN"]);
+                let a1 = rng.pick(&aggs);
+                let min_cnt = rng.pick(&["0", "1", "2"]);
+                let ob = rng.pick(&[
+                    "COALESCE(SUM(e.salary), 0) DESC, COALESCE(d.id, -1) ASC",
+                    "MIN(COALESCE(e.id, 99)), COALESCE(d.id, -1)",
+                    "COALESCE(d.code, 'ZZZ'), MAX(COALESCE(p.hours, 0)) DESC",
+                ]);
+                let sql = format!(
+                    "SELECT d.id AS did, {a1} AS agg_v
+                     FROM dbo.r_dept d
+                     {j1} dbo.r_emp e ON d.id = e.dept_id
+                     LEFT JOIN dbo.r_proj p ON e.id = p.emp_id
+                     GROUP BY d.id, d.code
+                     HAVING COUNT(*) >= {min_cnt} AND COALESCE(SUM(e.salary), 0) >= 0
+                     ORDER BY {ob};"
+                );
+                ("GROUP_HAVING_ORD".to_string(), sql, true)
+            }
+            2 => {
+                // Chained CTE + CROSS/OUTER APPLY TOP (1) + correlated subquery
+                let apply_kw = rng.pick(&["CROSS APPLY", "OUTER APPLY"]);
+                let dir = rng.pick(&["ASC", "DESC"]);
+                let corr = rng.pick(&[
+                    "CASE WHEN EXISTS (SELECT 1 FROM dbo.r_proj p3 WHERE p3.emp_id = b.eid AND p3.status = 'DONE') THEN 1 ELSE 0 END",
+                    "(SELECT COALESCE(SUM(p3.hours), 0) FROM dbo.r_proj p3 WHERE p3.emp_id = b.eid)",
+                    "(SELECT TOP (1) p3.id FROM dbo.r_proj p3 WHERE p3.emp_id = b.eid ORDER BY p3.id DESC)",
+                ]);
+                let sql = format!(
+                    "WITH c1 AS (
+                         SELECT e.id AS eid, e.dept_id, e.salary, e.grade
+                         FROM dbo.r_emp e
+                         WHERE e.id <= 8
+                     ),
+                     c2 AS (
+                         SELECT c1.eid, d.code, c1.salary
+                         FROM c1 LEFT JOIN dbo.r_dept d ON c1.dept_id = d.id
+                     )
+                     SELECT b.eid, b.code, x.pid, {corr} AS extra
+                     FROM c2 b
+                     {apply_kw} (
+                         SELECT TOP (1) p.id AS pid
+                         FROM dbo.r_proj p
+                         WHERE p.emp_id = b.eid
+                         ORDER BY COALESCE(p.hours, -1) {dir}, p.id ASC
+                     ) x
+                     ORDER BY b.eid;"
+                );
+                ("CTE_APPLY_CORR".to_string(), sql, true)
+            }
+            3 => {
+                // Set-op chain with NULLs, duplicates, and mixed numeric/string columns
+                let op1 = rng.pick(&set_ops);
+                let op2 = rng.pick(&set_ops);
+                let sql = format!(
+                    "SELECT q.k, q.v FROM (
+                         SELECT dept_id AS k, grade AS v FROM dbo.r_emp
+                         {op1}
+                         SELECT id AS k, 2 AS v FROM dbo.r_dept
+                         {op2}
+                         SELECT dept_id AS k, 3 AS v FROM dbo.r_proj
+                     ) q
+                     ORDER BY COALESCE(q.k, -99), COALESCE(q.v, -99);"
+                );
+                ("SET_OP_CHAIN".to_string(), sql, true)
+            }
+            4 => {
+                // Window functions over joined rows inside CTE + outer filter
+                let wf = rng.pick(&win_funcs);
+                let j1 = rng.pick(&["INNER JOIN", "LEFT JOIN"]);
+                let pred = rng.pick(&["w.wv IS NOT NULL", "w.id >= 1", "w.rn <= 4"]);
+                let sql = format!(
+                    "WITH w AS (
+                         SELECT e.id, e.grade, d.code, {wf} AS wv,
+                                ROW_NUMBER() OVER (PARTITION BY COALESCE(e.grade, 0) ORDER BY e.id) AS rn
+                         FROM dbo.r_emp e
+                         {j1} dbo.r_dept d ON e.dept_id = d.id
+                     )
+                     SELECT w.id, w.code, w.wv, w.rn
+                     FROM w
+                     WHERE {pred}
+                     ORDER BY w.id;"
+                );
+                ("WINDOW_CTE".to_string(), sql, true)
+            }
+            _ => {
+                // Non-equi outer join + quantified subquery + COALESCE/CASE
+                let j1 = rng.pick(&["LEFT JOIN", "RIGHT JOIN", "FULL OUTER JOIN"]);
+                let quant = rng.pick(&["ANY", "SOME", "ALL"]);
+                let cmp = rng.pick(&[">", ">=", "<", "<="]);
+                let sql = format!(
+                    "SELECT e.id AS eid, d.id AS did,
+                            CASE WHEN e.salary {cmp} {quant} (SELECT d2.budget FROM dbo.r_dept d2 WHERE d2.budget IS NOT NULL AND d2.id = 4)
+                                 THEN 1 ELSE 0 END AS qflag
+                     FROM dbo.r_emp e
+                     {j1} dbo.r_dept d ON COALESCE(e.grade, 0) < d.id AND d.id <= 3
+                     ORDER BY COALESCE(e.id, -1), COALESCE(d.id, -1);"
+                );
+                ("NONEQUI_QUANT".to_string(), sql, true)
+            }
+        };
+        out.push((label, sql, ordered));
+    }
+    out
+}
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_deep_relational_fuzz_differential() {
+    let cfg = LiveSqlServerConfig::from_env();
+    let report_only = std::env::var("SQLSERVER_FUZZ_REPORT_ONLY").is_ok();
+    let seed = 0xD3E9_2026_0001u64;
+    let queries = build_deep_relational_queries(seed, 120);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async move {
+        let mut client = connect_sqlserver(&cfg).await.expect("connect sqlserver");
+        let db_name = format!("tsql_lite_deeprel_{}", std::process::id());
+        let drop_sql = format!(
+            "IF DB_ID('{db_name}') IS NOT NULL BEGIN ALTER DATABASE [{db_name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db_name}]; END;"
+        );
+        let _ = run_sqlserver_batch_detailed(&mut client, "USE master;").await;
+        let _ = run_sqlserver_batch_detailed(&mut client, &drop_sql).await;
+        run_sqlserver_batch_detailed(&mut client, &format!("CREATE DATABASE [{db_name}];"))
+            .await
+            .unwrap();
+        run_sqlserver_batch_detailed(&mut client, &format!("USE [{db_name}];"))
+            .await
+            .unwrap();
+        run_sqlserver_batch_detailed(&mut client, DEEP_REL_SCHEMA_SQL)
+            .await
+            .unwrap();
+
+        let engine = Engine::new();
+        run_tsql_lite_batch_detailed(&engine, DEEP_REL_SCHEMA_SQL).unwrap();
+
+        let mut pass = 0usize;
+        let mut fails = Vec::new();
+        let mut cat_stats: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+
+        for (idx, (label, sql, ordered)) in queries.iter().enumerate() {
+            let ss = run_sqlserver_batch_detailed(&mut client, sql).await;
+            let tl = run_tsql_lite_batch_detailed(&engine, sql);
+            let entry = cat_stats.entry(label.clone()).or_insert((0, 0));
+            match (ss, tl) {
+                (Ok(mut s), Ok(mut t)) => {
+                    if !ordered {
+                        s.sort_by_key(|r| format!("{r:?}"));
+                        t.sort_by_key(|r| format!("{r:?}"));
+                    }
+                    if s == t {
+                        pass += 1;
+                        entry.0 += 1;
+                    } else {
+                        entry.1 += 1;
+                        fails.push(format!(
+                            "[#{idx} {label}] MISMATCH\n  sql: {sql}\n  sqlserver: {s:?}\n  tsql-lite: {t:?}"
+                        ));
+                    }
+                }
+                (Err(se), Err(te)) if se.code == te.code => {
+                    pass += 1;
+                    entry.0 += 1;
+                }
+                (sr, tr) => {
+                    entry.1 += 1;
+                    fails.push(format!(
+                        "[#{idx} {label}] DIVERGENCE\n  sql: {sql}\n  sqlserver: {sr:?}\n  tsql-lite: {tr:?}"
+                    ));
+                }
+            }
+        }
+
+        let _ = run_sqlserver_batch_detailed(&mut client, "USE master;").await;
+        let _ = run_sqlserver_batch_detailed(&mut client, &drop_sql).await;
+
+        println!(
+            "\n=== DEEP RELATIONAL FUZZ (seed=0x{seed:x}, total={}) ===",
+            queries.len()
+        );
+        println!("TOTAL: pass={pass}, fail={}", fails.len());
+        for (cat, (p, f)) in &cat_stats {
+            println!("  {cat:<18} pass={p:>3}, fail={f:>3}");
+        }
+        if !fails.is_empty() {
+            for f in fails.iter().take(20) {
+                println!("\nFAIL: {f}");
+            }
+            if !report_only {
+                panic!("{} deep relational fuzz case(s) failed", fails.len());
+            }
+        }
+    });
+}
+
+struct AtomicityCase {
+    name: &'static str,
+    sql: &'static str,
+}
+
+const ATOMICITY_CASES: &[AtomicityCase] = &[
+    AtomicityCase {
+        name: "xact_abort_off_pk_violation_keeps_prior_insert",
+        sql: "SET XACT_ABORT OFF;
+              CREATE TABLE at_t (id INT PRIMARY KEY, v INT);
+              BEGIN TRANSACTION;
+              INSERT INTO at_t VALUES (1, 10);
+              BEGIN TRY
+                  INSERT INTO at_t VALUES (1, 20);
+              END TRY
+              BEGIN CATCH
+              END CATCH;
+              INSERT INTO at_t VALUES (2, 30);
+              DECLARE @tc INT = @@TRANCOUNT, @xs INT = XACT_STATE();
+              COMMIT TRANSACTION;
+              SELECT @tc, @xs, COUNT(*), COALESCE(SUM(v), 0) FROM at_t;",
+    },
+    AtomicityCase {
+        name: "xact_abort_on_pk_violation_dooms_tx",
+        sql: "SET XACT_ABORT ON;
+              CREATE TABLE at_t (id INT PRIMARY KEY, v INT);
+              BEGIN TRY
+                  BEGIN TRANSACTION;
+                  INSERT INTO at_t VALUES (1, 10);
+                  INSERT INTO at_t VALUES (1, 20);
+                  COMMIT TRANSACTION;
+              END TRY
+              BEGIN CATCH
+                  DECLARE @tc INT = @@TRANCOUNT, @xs INT = XACT_STATE();
+                  IF @xs <> 0 ROLLBACK TRANSACTION;
+                  SELECT @tc, @xs, @@TRANCOUNT, COUNT(*) FROM at_t;
+              END CATCH;",
+    },
+    AtomicityCase {
+        name: "xact_abort_off_fk_violation_preserves_tx",
+        sql: "SET XACT_ABORT OFF;
+              CREATE TABLE at_p (id INT PRIMARY KEY);
+              CREATE TABLE at_c (id INT PRIMARY KEY, pid INT NOT NULL REFERENCES at_p(id));
+              INSERT INTO at_p VALUES (1);
+              BEGIN TRANSACTION;
+              INSERT INTO at_c VALUES (10, 1);
+              BEGIN TRY
+                  INSERT INTO at_c VALUES (20, 999);
+              END TRY
+              BEGIN CATCH
+              END CATCH;
+              DECLARE @xs INT = XACT_STATE();
+              COMMIT TRANSACTION;
+              SELECT @xs, COUNT(*) FROM at_c;",
+    },
+    AtomicityCase {
+        name: "xact_abort_on_check_violation_dooms_tx",
+        sql: "SET XACT_ABORT ON;
+              CREATE TABLE at_chk (id INT PRIMARY KEY, v INT CHECK (v > 0));
+              BEGIN TRY
+                  BEGIN TRANSACTION;
+                  INSERT INTO at_chk VALUES (1, 5);
+                  INSERT INTO at_chk VALUES (2, -1);
+                  COMMIT TRANSACTION;
+              END TRY
+              BEGIN CATCH
+                  DECLARE @xs INT = XACT_STATE();
+                  IF @xs <> 0 ROLLBACK TRANSACTION;
+                  SELECT @xs, COUNT(*) FROM at_chk;
+              END CATCH;",
+    },
+    AtomicityCase {
+        name: "xact_abort_off_div_zero_preserves_prior_rows",
+        sql: "SET XACT_ABORT OFF;
+              CREATE TABLE at_dz (id INT, v INT);
+              BEGIN TRANSACTION;
+              INSERT INTO at_dz VALUES (1, 10);
+              BEGIN TRY
+                  INSERT INTO at_dz VALUES (2, 1 / 0);
+              END TRY
+              BEGIN CATCH
+              END CATCH;
+              INSERT INTO at_dz VALUES (3, 30);
+              DECLARE @xs INT = XACT_STATE();
+              COMMIT TRANSACTION;
+              SELECT @xs, COUNT(*), COALESCE(SUM(v), 0) FROM at_dz;",
+    },
+    AtomicityCase {
+        name: "xact_abort_on_div_zero_dooms_tx",
+        sql: "SET XACT_ABORT ON;
+              CREATE TABLE at_dz2 (id INT, v INT);
+              BEGIN TRY
+                  BEGIN TRANSACTION;
+                  INSERT INTO at_dz2 VALUES (1, 10);
+                  INSERT INTO at_dz2 VALUES (2, 1 / 0);
+                  COMMIT TRANSACTION;
+              END TRY
+              BEGIN CATCH
+                  DECLARE @xs INT = XACT_STATE();
+                  IF @xs <> 0 ROLLBACK TRANSACTION;
+                  SELECT @xs, COUNT(*) FROM at_dz2;
+              END CATCH;",
+    },
+    AtomicityCase {
+        name: "xact_abort_off_not_null_violation_keeps_tx",
+        sql: "SET XACT_ABORT OFF;
+              CREATE TABLE at_nn (id INT PRIMARY KEY, v INT NOT NULL);
+              BEGIN TRANSACTION;
+              INSERT INTO at_nn VALUES (1, 10);
+              BEGIN TRY
+                  INSERT INTO at_nn VALUES (2, NULL);
+              END TRY
+              BEGIN CATCH
+              END CATCH;
+              DECLARE @xs INT = XACT_STATE();
+              COMMIT TRANSACTION;
+              SELECT @xs, COUNT(*) FROM at_nn;",
+    },
+    AtomicityCase {
+        name: "xact_abort_off_identity_insert_err_544",
+        sql: "SET XACT_ABORT OFF;
+              CREATE TABLE at_id (id INT IDENTITY(1,1) PRIMARY KEY, v INT);
+              BEGIN TRANSACTION;
+              INSERT INTO at_id (v) VALUES (10);
+              BEGIN TRY
+                  INSERT INTO at_id (id, v) VALUES (5, 20);
+              END TRY
+              BEGIN CATCH
+                  DECLARE @en INT = ERROR_NUMBER();
+              END CATCH;
+              COMMIT TRANSACTION;
+              SELECT @en, COUNT(*) FROM at_id;",
+    },
+    AtomicityCase {
+        name: "update_multi_row_atomic_on_check_error",
+        sql: "CREATE TABLE at_upd (id INT PRIMARY KEY, v INT CHECK (v > 0));
+              INSERT INTO at_upd VALUES (1, 10), (2, 5), (3, 20);
+              BEGIN TRY
+                  UPDATE at_upd SET v = v - 10;
+              END TRY
+              BEGIN CATCH
+              END CATCH;
+              SELECT id, v FROM at_upd ORDER BY id;",
+    },
+    AtomicityCase {
+        name: "delete_multi_row_atomic_on_fk_error",
+        sql: "CREATE TABLE at_dp (id INT PRIMARY KEY);
+              CREATE TABLE at_dc (id INT PRIMARY KEY, pid INT REFERENCES at_dp(id));
+              INSERT INTO at_dp VALUES (1), (2), (3);
+              INSERT INTO at_dc VALUES (10, 2);
+              BEGIN TRY
+                  DELETE FROM at_dp WHERE id IN (1, 2, 3);
+              END TRY
+              BEGIN CATCH
+              END CATCH;
+              SELECT COUNT(*) FROM at_dp;",
+    },
+    AtomicityCase {
+        name: "savepoint_rollback_inside_catch",
+        sql: "CREATE TABLE at_sp (id INT PRIMARY KEY, v INT);
+              BEGIN TRANSACTION;
+              INSERT INTO at_sp VALUES (1, 10);
+              SAVE TRANSACTION sp_a;
+              BEGIN TRY
+                  INSERT INTO at_sp VALUES (2, 20);
+                  INSERT INTO at_sp VALUES (1, 99);
+              END TRY
+              BEGIN CATCH
+                  ROLLBACK TRANSACTION sp_a;
+              END CATCH;
+              INSERT INTO at_sp VALUES (3, 30);
+              COMMIT TRANSACTION;
+              SELECT id, v FROM at_sp ORDER BY id;",
+    },
+    AtomicityCase {
+        name: "nested_savepoints_rollback_inner_only",
+        sql: "CREATE TABLE at_sp2 (id INT);
+              BEGIN TRANSACTION;
+              INSERT INTO at_sp2 VALUES (1);
+              SAVE TRANSACTION sp1;
+              INSERT INTO at_sp2 VALUES (2);
+              SAVE TRANSACTION sp2;
+              INSERT INTO at_sp2 VALUES (3);
+              ROLLBACK TRANSACTION sp2;
+              INSERT INTO at_sp2 VALUES (4);
+              COMMIT TRANSACTION;
+              SELECT id FROM at_sp2 ORDER BY id;",
+    },
+    AtomicityCase {
+        name: "trigger_error_rolls_back_insert",
+        sql: "CREATE TABLE at_tr_t (id INT);
+              GO
+              CREATE TRIGGER tr_at_fail ON at_tr_t AFTER INSERT AS
+              BEGIN
+                  IF EXISTS (SELECT 1 FROM inserted WHERE id < 0)
+                      THROW 51000, 'negative id not allowed', 1;
+              END;
+              GO
+              INSERT INTO at_tr_t VALUES (1);
+              BEGIN TRY
+                  INSERT INTO at_tr_t VALUES (2), (-1);
+              END TRY
+              BEGIN CATCH
+              END CATCH;
+              SELECT id FROM at_tr_t ORDER BY id;",
+    },
+    AtomicityCase {
+        name: "insert_multi_row_atomic_on_pk_dup",
+        sql: "CREATE TABLE at_ins (id INT PRIMARY KEY, v INT);
+              INSERT INTO at_ins VALUES (2, 20);
+              BEGIN TRY
+                  INSERT INTO at_ins VALUES (1, 10), (2, 99), (3, 30);
+              END TRY
+              BEGIN CATCH
+              END CATCH;
+              SELECT id, v FROM at_ins ORDER BY id;",
+    },
+    AtomicityCase {
+        name: "xact_abort_on_overflow_dooms_tx",
+        sql: "SET XACT_ABORT ON;
+              CREATE TABLE at_ovf (id INT);
+              BEGIN TRY
+                  BEGIN TRANSACTION;
+                  INSERT INTO at_ovf VALUES (1);
+                  DECLARE @x INT = 2147483647;
+                  SET @x = @x + 1;
+                  COMMIT TRANSACTION;
+              END TRY
+              BEGIN CATCH
+                  DECLARE @xs INT = XACT_STATE();
+                  IF @xs <> 0 ROLLBACK TRANSACTION;
+                  SELECT @xs, COUNT(*) FROM at_ovf;
+              END CATCH;",
+    },
+    AtomicityCase {
+        name: "rowcount_preserved_and_reset",
+        sql: "CREATE TABLE at_rc (id INT);
+              INSERT INTO at_rc VALUES (1), (2), (3);
+              DECLARE @r1 INT = @@ROWCOUNT;
+              UPDATE at_rc SET id = id + 10 WHERE id <= 2;
+              DECLARE @r2 INT = @@ROWCOUNT;
+              DELETE FROM at_rc WHERE id = 999;
+              DECLARE @r3 INT = @@ROWCOUNT;
+              SELECT @r1, @r2, @r3;",
+    },
+    AtomicityCase {
+        name: "insert_exec_error_inside_child_proc",
+        sql: "CREATE TABLE at_ie (id INT);
+              GO
+              CREATE PROCEDURE p_ie_fail AS
+              BEGIN
+                  SELECT 1 AS id;
+                  THROW 51001, 'child boom', 1;
+              END;
+              GO
+              BEGIN TRY
+                  INSERT INTO at_ie EXEC p_ie_fail;
+              END TRY
+              BEGIN CATCH
+                  DECLARE @en INT = ERROR_NUMBER();
+              END CATCH;
+              SELECT @en, COUNT(*) FROM at_ie;",
+    },
+    AtomicityCase {
+        name: "error_number_after_catch_inside_tx",
+        sql: "CREATE TABLE at_en (id INT PRIMARY KEY);
+              INSERT INTO at_en VALUES (1);
+              BEGIN TRY
+                  BEGIN TRANSACTION;
+                  INSERT INTO at_en VALUES (1);
+              END TRY
+              BEGIN CATCH
+                  DECLARE @en INT = ERROR_NUMBER(), @tc INT = @@TRANCOUNT;
+                  IF @tc > 0 ROLLBACK TRANSACTION;
+                  SELECT @en, @tc, @@TRANCOUNT;
+              END CATCH;",
+    },
+    AtomicityCase {
+        name: "xact_abort_off_truncation_keeps_prior_insert",
+        sql: "SET XACT_ABORT OFF;
+              CREATE TABLE at_str (id INT PRIMARY KEY, s VARCHAR(5));
+              BEGIN TRANSACTION;
+              INSERT INTO at_str VALUES (1, 'ok');
+              BEGIN TRY
+                  INSERT INTO at_str VALUES (2, 'toolong');
+              END TRY
+              BEGIN CATCH
+              END CATCH;
+              DECLARE @xs INT = XACT_STATE();
+              COMMIT TRANSACTION;
+              SELECT @xs, COUNT(*) FROM at_str;",
+    },
+    AtomicityCase {
+        name: "savepoint_with_xact_abort_off_after_proc_error",
+        sql: "SET XACT_ABORT OFF;
+              CREATE TABLE at_pe (id INT PRIMARY KEY);
+              GO
+              CREATE PROCEDURE p_pe_dup AS
+              BEGIN
+                  INSERT INTO at_pe VALUES (1);
+                  INSERT INTO at_pe VALUES (1);
+              END;
+              GO
+              BEGIN TRANSACTION;
+              SAVE TRANSACTION sp_p;
+              BEGIN TRY
+                  EXEC p_pe_dup;
+              END TRY
+              BEGIN CATCH
+                  ROLLBACK TRANSACTION sp_p;
+              END CATCH;
+              INSERT INTO at_pe VALUES (2);
+              COMMIT TRANSACTION;
+              SELECT id FROM at_pe ORDER BY id;",
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_error_atomicity_differential() {
+    let cfg = LiveSqlServerConfig::from_env();
+    let report_only = std::env::var("SQLSERVER_FUZZ_REPORT_ONLY").is_ok();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async move {
+        let mut client = connect_sqlserver(&cfg).await.expect("connect sqlserver");
+        let mut pass = 0usize;
+        let mut fails = Vec::new();
+
+        for (i, c) in ATOMICITY_CASES.iter().enumerate() {
+            let db_name = format!("tsql_lite_atom_{}_{}", std::process::id(), i);
+            let drop_sql = format!(
+                "IF DB_ID('{db_name}') IS NOT NULL BEGIN ALTER DATABASE [{db_name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db_name}]; END;"
+            );
+            let _ = run_sqlserver_batch_detailed(&mut client, "USE master;").await;
+            let _ = run_sqlserver_batch_detailed(&mut client, &drop_sql).await;
+            run_sqlserver_batch_detailed(&mut client, &format!("CREATE DATABASE [{db_name}];"))
+                .await
+                .unwrap();
+            run_sqlserver_batch_detailed(&mut client, &format!("USE [{db_name}];"))
+                .await
+                .unwrap();
+
+            let batches = split_go_batches(c.sql);
+            let mut ss_res: Result<Vec<Vec<DiffValue>>, BatchError> = Ok(Vec::new());
+            for b in &batches {
+                ss_res = run_sqlserver_batch_detailed(&mut client, b).await;
+                if ss_res.is_err() {
+                    break;
+                }
+            }
+
+            let engine = Engine::new();
+            let mut tl_res: Result<Vec<Vec<DiffValue>>, BatchError> = Ok(Vec::new());
+            for b in &batches {
+                tl_res = run_tsql_lite_batch_detailed(&engine, b);
+                if tl_res.is_err() {
+                    break;
+                }
+            }
+
+            let _ = run_sqlserver_batch_detailed(&mut client, "USE master;").await;
+            let _ = run_sqlserver_batch_detailed(&mut client, &drop_sql).await;
+
+            match (ss_res, tl_res) {
+                (Ok(s), Ok(t)) if s == t => pass += 1,
+                (Err(se), Err(te)) if se.code == te.code => pass += 1,
+                (sr, tr) => fails.push(format!(
+                    "[{}] DIVERGENCE\n  sqlserver: {sr:?}\n  tsql-lite: {tr:?}",
+                    c.name
+                )),
+            }
+        }
+
+        println!(
+            "\n=== ERROR/ROLLBACK ATOMICITY MATRIX: {}/{} ===",
+            pass,
+            ATOMICITY_CASES.len()
+        );
+        for f in &fails {
+            println!("\nFAIL: {f}");
+        }
+        if !report_only && !fails.is_empty() {
+            panic!("{} error atomicity case(s) failed", fails.len());
+        }
+    });
+}

@@ -52,16 +52,37 @@ pub(crate) fn eval_coalesce(
             | Value::SmallMoney(_)
     ) {
         if let Some(target_ty) = highest_numeric_arg_type(args, row, ctx) {
-            if chosen.data_type().as_ref() != Some(&target_ty) {
+            let effective_ty = match chosen.data_type() {
+                Some(ref chosen_ty) if is_numeric_data_type(chosen_ty) => {
+                    crate::types::type_precedence_join(chosen_ty, &target_ty)
+                }
+                _ => target_ty,
+            };
+            if chosen.data_type().as_ref() != Some(&effective_ty) {
                 return crate::executor::value_ops::coerce_value_to_type_with_dateformat(
                     chosen,
-                    &target_ty,
+                    &effective_ty,
                     &ctx.options.dateformat,
                 );
             }
         }
     }
     Ok(chosen)
+}
+
+fn is_numeric_data_type(ty: &crate::types::DataType) -> bool {
+    matches!(
+        ty,
+        crate::types::DataType::Bit
+            | crate::types::DataType::TinyInt
+            | crate::types::DataType::SmallInt
+            | crate::types::DataType::Int
+            | crate::types::DataType::BigInt
+            | crate::types::DataType::Decimal { .. }
+            | crate::types::DataType::Money
+            | crate::types::DataType::SmallMoney
+            | crate::types::DataType::Float
+    )
 }
 
 fn highest_numeric_arg_type(
@@ -125,6 +146,15 @@ fn declared_first_arg_type(
             .variables
             .get(&name.to_uppercase())
             .map(|(ty, _)| ty.clone()),
+        Expr::FunctionCall { name, args, .. }
+            if (name.eq_ignore_ascii_case("SUM")
+                || name.eq_ignore_ascii_case("AVG")
+                || name.eq_ignore_ascii_case("MIN")
+                || name.eq_ignore_ascii_case("MAX"))
+                && args.len() == 1 =>
+        {
+            declared_first_arg_type(&args[0], row, ctx)
+        }
         Expr::Identifier(col) => row.iter().find_map(|ct| {
             ct.table
                 .columns

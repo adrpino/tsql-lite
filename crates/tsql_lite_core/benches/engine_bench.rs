@@ -1063,3 +1063,101 @@ fn bench_37_outer_apply_sparse_500_rows(bencher: divan::Bencher) {
         black_box(query_rows(&db, sid, sql));
     });
 }
+
+#[divan::bench]
+fn bench_38_btree_seek_varchar_10000_entries(bencher: divan::Bencher) {
+    let mut idx = BTreeIndex::new(vec![0], true, true);
+    for i in 0..10_000i32 {
+        idx.insert_key(
+            i as usize,
+            IndexKey::new(vec![Value::VarChar(format!("Item_{i:05}"))]),
+        )
+        .expect("insert varchar key");
+    }
+    let needle = Value::VarChar("item_07500   ".to_string());
+    bencher.bench_local(|| {
+        black_box(idx.seek(&needle).is_some());
+    });
+}
+
+#[divan::bench]
+fn bench_39_btree_seek_range_composite_5000_entries(bencher: divan::Bencher) {
+    let mut idx = BTreeIndex::new(vec![0, 1], true, true);
+    for a in 0..500i32 {
+        for b in 0..10i32 {
+            idx.insert_key(
+                (a * 10 + b) as usize,
+                IndexKey::new(vec![Value::Int(a), Value::Int(b)]),
+            )
+            .expect("insert composite key");
+        }
+    }
+    let lo = Value::Int(200);
+    let hi = Value::Int(210);
+    bencher.bench_local(|| {
+        black_box(idx.seek_range(Some(&lo), Some(&hi)).len());
+    });
+}
+
+#[divan::bench]
+fn bench_40_btree_seek_range_full_10000_entries(bencher: divan::Bencher) {
+    let mut idx = BTreeIndex::new(vec![0], true, true);
+    for i in 0..10_000i32 {
+        idx.insert_key(i as usize, IndexKey::new(vec![Value::Int(i)]))
+            .expect("insert key");
+    }
+    bencher.bench_local(|| {
+        black_box(idx.seek_range(None, None).len());
+    });
+}
+
+#[divan::bench]
+fn bench_42_btree_seek_range_indices_full_10000_entries(bencher: divan::Bencher) {
+    let mut idx = BTreeIndex::new(vec![0], true, true);
+    for i in 0..10_000i32 {
+        idx.insert_key(i as usize, IndexKey::new(vec![Value::Int(i)]))
+            .expect("insert key");
+    }
+    bencher.bench_local(|| {
+        black_box(idx.seek_range_indices(None, None).len());
+    });
+}
+
+#[divan::bench]
+fn bench_41_persistent_db_varchar_index_seek_1000_rows(bencher: divan::Bencher) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = tsql_lite_core::PersistentDatabase::new_persistent(dir.path()).expect("open db");
+    let sid = db.create_session();
+    db.execute_session_batch_sql(
+        sid,
+        "CREATE TABLE dbo.IdxStrT (Id INT NOT NULL, Name VARCHAR(50) NOT NULL);
+         CREATE INDEX IX_IdxStrT_Name ON dbo.IdxStrT (Name);",
+    )
+    .expect("ddl");
+    let mut i = 1usize;
+    while i <= 1_000 {
+        let end = (i + 499).min(1_000);
+        let vals: Vec<String> = (i..=end)
+            .map(|k| format!("({k}, 'Customer_{k:05}')"))
+            .collect();
+        db.execute_session_batch_sql(
+            sid,
+            &format!(
+                "INSERT INTO dbo.IdxStrT (Id, Name) VALUES {};",
+                vals.join(",")
+            ),
+        )
+        .expect("insert");
+        i = end + 1;
+    }
+    bencher.bench_local(|| {
+        black_box(
+            db.execute_session_batch_sql(
+                sid,
+                "SELECT Id FROM dbo.IdxStrT WHERE Name = 'customer_00750   ';",
+            )
+            .expect("query")
+            .map_or(0, |r| r.rows.len()),
+        )
+    });
+}

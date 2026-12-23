@@ -34,6 +34,9 @@ impl IndexStorage for RedbStorage {
             .get(&(table_id, index_id))
             .ok_or_else(|| DbError::Storage(format!("index {} not found", index_id)))?;
 
+        if index.column_ids.len() > 1 {
+            return Ok(index.seek_range_indices(Some(key), Some(key)));
+        }
         let result = index.seek(key).cloned().unwrap_or_default();
         Ok(result)
     }
@@ -58,6 +61,21 @@ impl IndexStorage for RedbStorage {
             }
         }
         Ok(result)
+    }
+
+    fn seek_index_range_indices(
+        &self,
+        table_id: u32,
+        index_id: u32,
+        lower: Option<&Value>,
+        upper: Option<&Value>,
+    ) -> Result<Vec<usize>, DbError> {
+        let index = self
+            .indexes
+            .get(&(table_id, index_id))
+            .ok_or_else(|| DbError::Storage(format!("index {} not found", index_id)))?;
+
+        Ok(index.seek_range_indices(lower, upper))
     }
 
     fn insert_index_entry(

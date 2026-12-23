@@ -1,12 +1,175 @@
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
+use chrono::{NaiveDate, NaiveDateTime};
+
 use crate::error::DbError;
+use crate::executor::decimal_precision::compare_decimals_exact;
 use crate::types::Value;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone)]
 pub struct IndexKey {
     values: Vec<Value>,
+}
+
+fn unwrap_variant_ref(mut v: &Value) -> &Value {
+    while let Value::SqlVariant(inner) = v {
+        v = inner;
+    }
+    v
+}
+
+fn index_category_rank(v: &Value) -> u8 {
+    match v {
+        Value::Null => 0,
+        Value::Bit(_)
+        | Value::TinyInt(_)
+        | Value::SmallInt(_)
+        | Value::Int(_)
+        | Value::BigInt(_)
+        | Value::Decimal(_, _)
+        | Value::Money(_)
+        | Value::SmallMoney(_) => 1,
+        Value::Float(_) => 2,
+        Value::Char(_) | Value::VarChar(_) | Value::NChar(_) | Value::NVarChar(_) => 3,
+        Value::Binary(_) | Value::VarBinary(_) => 4,
+        Value::Vector(_) => 5,
+        Value::Date(_)
+        | Value::Time(_)
+        | Value::DateTime(_)
+        | Value::DateTime2(_)
+        | Value::SmallDateTime(_) => 6,
+        Value::DateTimeOffset(_) => 7,
+        Value::UniqueIdentifier(_) => 8,
+        Value::SqlVariant(inner) => index_category_rank(inner),
+    }
+}
+
+fn compare_sql_index_strings(a: &str, b: &str) -> Ordering {
+    let a = a.trim_end_matches(' ');
+    let b = b.trim_end_matches(' ');
+    if a.is_ascii() && b.is_ascii() {
+        return a
+            .bytes()
+            .map(|x| x.to_ascii_lowercase())
+            .cmp(b.bytes().map(|x| x.to_ascii_lowercase()));
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+fn normalize_index_datetime(v: &Value) -> Option<NaiveDateTime> {
+    match v {
+        Value::Date(d) => d.and_hms_opt(0, 0, 0),
+        Value::Time(t) => NaiveDate::from_ymd_opt(1900, 1, 1).map(|d| d.and_time(*t)),
+        Value::DateTime(dt) | Value::DateTime2(dt) | Value::SmallDateTime(dt) => Some(*dt),
+        _ => None,
+    }
+}
+
+/// Strict total ordering for `BTreeIndex` keys following SQL Server semantics:
+/// - `NULL` sorts first and equals `NULL`.
+/// - Exact numeric types (`BIT`..`BIGINT`, `DECIMAL`/`NUMERIC`, `MONEY`/`SMALLMONEY`)
+///   compare by exact mathematical value across scales.
+/// - `FLOAT` compares by numeric IEEE-754 order with `-0.0 == +0.0` (never raw `u64` bits).
+/// - String types compare case-insensitively with trailing ASCII spaces ignored.
+/// - Date/time types compare by normalized timestamp.
+pub(crate) fn cmp_index_value(a: &Value, b: &Value) -> Ordering {
+    let a = unwrap_variant_ref(a);
+    let b = unwrap_variant_ref(b);
+    let ra = index_category_rank(a);
+    let rb = index_category_rank(b);
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
+    match (a, b) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (
+            Value::Bit(_)
+            | Value::TinyInt(_)
+            | Value::SmallInt(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::Decimal(_, _)
+            | Value::Money(_)
+            | Value::SmallMoney(_),
+            Value::Bit(_)
+            | Value::TinyInt(_)
+            | Value::SmallInt(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::Decimal(_, _)
+            | Value::Money(_)
+            | Value::SmallMoney(_),
+        ) => {
+            let (ar, as_) = a.to_decimal_parts();
+            let (br, bs) = b.to_decimal_parts();
+            compare_decimals_exact(ar, as_, br, bs)
+        }
+        (Value::Float(ab), Value::Float(bb)) => {
+            let af = f64::from_bits(*ab);
+            let bf = f64::from_bits(*bb);
+            if af == 0.0 && bf == 0.0 {
+                Ordering::Equal
+            } else {
+                af.total_cmp(&bf)
+            }
+        }
+        (
+            Value::Char(sa) | Value::VarChar(sa) | Value::NChar(sa) | Value::NVarChar(sa),
+            Value::Char(sb) | Value::VarChar(sb) | Value::NChar(sb) | Value::NVarChar(sb),
+        ) => compare_sql_index_strings(sa, sb),
+        (Value::Binary(ba) | Value::VarBinary(ba), Value::Binary(bb) | Value::VarBinary(bb)) => {
+            ba.cmp(bb)
+        }
+        (Value::Vector(va), Value::Vector(vb)) => va.cmp(vb),
+        (
+            Value::Date(_)
+            | Value::Time(_)
+            | Value::DateTime(_)
+            | Value::DateTime2(_)
+            | Value::SmallDateTime(_),
+            Value::Date(_)
+            | Value::Time(_)
+            | Value::DateTime(_)
+            | Value::DateTime2(_)
+            | Value::SmallDateTime(_),
+        ) => match (normalize_index_datetime(a), normalize_index_datetime(b)) {
+            (Some(da), Some(db)) => da.cmp(&db),
+            _ => a.to_string_value().cmp(&b.to_string_value()),
+        },
+        (Value::DateTimeOffset(sa), Value::DateTimeOffset(sb)) => sa.cmp(sb),
+        (Value::UniqueIdentifier(ua), Value::UniqueIdentifier(ub)) => ua.cmp(ub),
+        _ => a.to_string_value().cmp(&b.to_string_value()),
+    }
+}
+
+impl PartialEq for IndexKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for IndexKey {}
+
+impl PartialOrd for IndexKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for IndexKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        for (a, b) in self.values.iter().zip(&other.values) {
+            let ord = cmp_index_value(a, b);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        self.values.len().cmp(&other.values.len())
+    }
 }
 
 impl IndexKey {
@@ -103,47 +266,54 @@ impl BTreeIndex {
         lower: Option<&Value>,
         upper: Option<&Value>,
     ) -> Vec<(IndexKey, Vec<usize>)> {
-        let mut result = Vec::new();
-
-        match (lower, upper) {
-            (Some(lo), Some(hi)) => {
-                if lo >= hi {
-                    return result;
-                }
-                let lo_key = IndexKey::new(vec![lo.clone()]);
-                let hi_key = IndexKey::new(vec![hi.clone()]);
-                for (k, v) in self
-                    .tree
-                    .range((Bound::Included(lo_key), Bound::Excluded(hi_key)))
-                {
-                    if !k.as_values().is_empty() {
-                        result.push((k.clone(), v.clone()));
-                    }
-                }
-            }
-            (Some(lo), None) => {
-                let lo_key = IndexKey::new(vec![lo.clone()]);
-                for (k, v) in self.tree.range((Bound::Included(lo_key), Bound::Unbounded)) {
-                    if !k.as_values().is_empty() {
-                        result.push((k.clone(), v.clone()));
-                    }
-                }
-            }
-            (None, Some(hi)) => {
-                let hi_key = IndexKey::new(vec![hi.clone()]);
-                for (k, v) in self.tree.range((Bound::Unbounded, Bound::Excluded(hi_key))) {
-                    if !k.as_values().is_empty() {
-                        result.push((k.clone(), v.clone()));
-                    }
-                }
-            }
-            (None, None) => {
-                for (k, v) in self.tree.iter() {
-                    result.push((k.clone(), v.clone()));
-                }
+        if let (Some(lo), Some(hi)) = (lower, upper) {
+            if cmp_index_value(lo, hi) == Ordering::Greater {
+                return Vec::new();
             }
         }
 
+        let start_bound = match lower {
+            Some(lo) => Bound::Included(IndexKey::new(vec![lo.clone()])),
+            None => Bound::Unbounded,
+        };
+        let mut result = Vec::new();
+        for (k, v) in self.tree.range((start_bound, Bound::Unbounded)) {
+            if let Some(hi) = upper {
+                let Some(first) = k.as_values().first() else {
+                    continue;
+                };
+                if cmp_index_value(first, hi) == Ordering::Greater {
+                    break;
+                }
+            }
+            result.push((k.clone(), v.clone()));
+        }
+        result
+    }
+
+    pub fn seek_range_indices(&self, lower: Option<&Value>, upper: Option<&Value>) -> Vec<usize> {
+        if let (Some(lo), Some(hi)) = (lower, upper) {
+            if cmp_index_value(lo, hi) == Ordering::Greater {
+                return Vec::new();
+            }
+        }
+
+        let start_bound = match lower {
+            Some(lo) => Bound::Included(IndexKey::new(vec![lo.clone()])),
+            None => Bound::Unbounded,
+        };
+        let mut result = Vec::new();
+        for (k, v) in self.tree.range((start_bound, Bound::Unbounded)) {
+            if let Some(hi) = upper {
+                let Some(first) = k.as_values().first() else {
+                    continue;
+                };
+                if cmp_index_value(first, hi) == Ordering::Greater {
+                    break;
+                }
+            }
+            result.extend_from_slice(v);
+        }
         result
     }
 
@@ -190,6 +360,16 @@ pub trait IndexStorage: Send + Sync {
         lower: Option<&Value>,
         upper: Option<&Value>,
     ) -> Result<Vec<(Value, Vec<usize>)>, DbError>;
+    fn seek_index_range_indices(
+        &self,
+        table_id: u32,
+        index_id: u32,
+        lower: Option<&Value>,
+        upper: Option<&Value>,
+    ) -> Result<Vec<usize>, DbError> {
+        let entries = self.seek_index_range(table_id, index_id, lower, upper)?;
+        Ok(entries.into_iter().flat_map(|(_, idx)| idx).collect())
+    }
     fn insert_index_entry(
         &mut self,
         table_id: u32,
@@ -228,7 +408,8 @@ mod tests {
                 let Some(first) = k.as_values().first() else {
                     return false;
                 };
-                lower.is_none_or(|lo| first >= lo) && upper.is_none_or(|hi| first < hi)
+                lower.is_none_or(|lo| cmp_index_value(first, lo) != Ordering::Less)
+                    && upper.is_none_or(|hi| cmp_index_value(first, hi) != Ordering::Greater)
             })
             .collect()
     }

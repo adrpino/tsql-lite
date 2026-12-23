@@ -64,10 +64,12 @@ impl FrameState {
                 }
             }
         }
-        if let Some(val) = session.identity_stack.pop() {
-            if let Some(last) = session.identity_stack.last_mut() {
-                if val.is_some() {
-                    *last = val;
+        if session.identity_stack.len() > 1 {
+            if let Some(val) = session.identity_stack.pop() {
+                if let Some(last) = session.identity_stack.last_mut() {
+                    if val.is_some() {
+                        *last = val;
+                    }
                 }
             }
         }

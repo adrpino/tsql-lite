@@ -594,17 +594,22 @@ pub(crate) fn execute_sp_rename(
     let objtype = args.get(2).map(|s| s.as_str()).unwrap_or("OBJECT");
 
     if objtype.eq_ignore_ascii_case("COLUMN") {
-        let parts: Vec<&str> = objname.splitn(2, '.').collect();
-        if parts.len() != 2 {
-            return Err(DbError::Execution(
-                "sp_rename with @objtype='COLUMN' expects @objname as 'table.column'".into(),
-            ));
-        }
-        let table_name = parts[0];
-        let old_col = parts[1];
+        let parts: Vec<&str> = objname
+            .split('.')
+            .map(|p| p.trim().trim_matches(|c| c == '[' || c == ']'))
+            .collect();
+        let (schema, table_name, old_col) = match parts.as_slice() {
+            [t, c] => ("dbo", *t, *c),
+            [s, t, c] => (*s, *t, *c),
+            _ => {
+                return Err(DbError::Execution(
+                    "sp_rename with @objtype='COLUMN' expects @objname as 'table.column'".into(),
+                ));
+            }
+        };
         let table = exec
             .catalog
-            .find_table_mut("dbo", table_name)
+            .find_table_mut(schema, table_name)
             .ok_or_else(|| DbError::object_not_found(format!("table '{}'", table_name)))?;
         let col = table
             .columns
@@ -613,13 +618,22 @@ pub(crate) fn execute_sp_rename(
             .ok_or_else(|| {
                 DbError::object_not_found(format!("column '{}.{}'", table_name, old_col))
             })?;
-        col.name = newname.clone();
+        col.name = newname.trim_matches(|c| c == '[' || c == ']').to_string();
     } else {
+        let parts: Vec<&str> = objname
+            .split('.')
+            .map(|p| p.trim().trim_matches(|c| c == '[' || c == ']'))
+            .collect();
+        let (schema, table_name) = match parts.as_slice() {
+            [t] => ("dbo", *t),
+            [s, t] => (*s, *t),
+            _ => ("dbo", objname.as_str()),
+        };
         let table = exec
             .catalog
-            .find_table_mut("dbo", objname)
+            .find_table_mut(schema, table_name)
             .ok_or_else(|| DbError::object_not_found(format!("object '{}'", objname)))?;
-        table.name = newname.clone();
+        table.name = newname.trim_matches(|c| c == '[' || c == ']').to_string();
         exec.catalog.rebuild_maps();
     }
 

@@ -145,7 +145,31 @@ pub(crate) fn compare_values_with_collation(
 ) -> Ordering {
     if let (Some(ls), Some(rs)) = (value_as_str(a), value_as_str(b)) {
         if flags.case_sensitive && flags.accent_sensitive {
-            return ls.trim_end_matches(' ').cmp(rs.trim_end_matches(' '));
+            let mut ai = ls.trim_end_matches(' ').chars();
+            let mut bi = rs.trim_end_matches(' ').chars();
+            loop {
+                match (ai.next(), bi.next()) {
+                    (None, None) => return Ordering::Equal,
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some(ca), Some(cb)) => {
+                        if ca == cb {
+                            continue;
+                        }
+                        // SQL Server Latin1_General_CS_AS groups letters alphabetically
+                        // with lowercase before uppercase (a < A < b < B).
+                        let ci = ca.to_lowercase().cmp(cb.to_lowercase());
+                        if ci != Ordering::Equal {
+                            return ci;
+                        }
+                        let case_ord = ca.is_uppercase().cmp(&cb.is_uppercase());
+                        if case_ord != Ordering::Equal {
+                            return case_ord;
+                        }
+                        return ca.cmp(&cb);
+                    }
+                }
+            }
         }
         let lf = fold_str(ls, flags, true);
         let rf = fold_str(rs, flags, true);

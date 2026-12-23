@@ -77,6 +77,32 @@ fn normalize_index_datetime(v: &Value) -> Option<NaiveDateTime> {
 /// - String types compare case-insensitively with trailing ASCII spaces ignored.
 /// - Date/time types compare by normalized timestamp.
 pub(crate) fn cmp_index_value(a: &Value, b: &Value) -> Ordering {
+    // Fast paths for the overwhelmingly common homogeneous key comparisons (zero widening, zero U256).
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => return x.cmp(y),
+        (Value::BigInt(x), Value::BigInt(y)) => return x.cmp(y),
+        (Value::SmallInt(x), Value::SmallInt(y)) => return x.cmp(y),
+        (Value::TinyInt(x), Value::TinyInt(y)) => return x.cmp(y),
+        (Value::Bit(x), Value::Bit(y)) => return x.cmp(y),
+        (Value::Decimal(xr, xs), Value::Decimal(yr, ys)) if xs == ys => return xr.cmp(yr),
+        (Value::Money(x), Value::Money(y)) => return x.cmp(y),
+        (Value::SmallMoney(x), Value::SmallMoney(y)) => return x.cmp(y),
+        (Value::Float(xb), Value::Float(yb)) => {
+            let af = f64::from_bits(*xb);
+            let bf = f64::from_bits(*yb);
+            return if af == 0.0 && bf == 0.0 {
+                Ordering::Equal
+            } else {
+                af.total_cmp(&bf)
+            };
+        }
+        (Value::VarChar(x), Value::VarChar(y)) | (Value::NVarChar(x), Value::NVarChar(y)) => {
+            return compare_sql_index_strings(x, y);
+        }
+        (Value::Null, Value::Null) => return Ordering::Equal,
+        _ => {}
+    }
+
     let a = unwrap_variant_ref(a);
     let b = unwrap_variant_ref(b);
     let ra = index_category_rank(a);

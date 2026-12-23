@@ -66,6 +66,146 @@ pub(crate) fn execute_flat_select(
     })
 }
 
+/// Precomputed sequence values for `NEXT VALUE FOR seq OVER (ORDER BY ...)`,
+/// stored column-wise (`(schema, name, values_by_row_idx)`) so there is one allocation
+/// per sequence instead of one `HashMap` per row.
+struct PrecomputedSequence {
+    schema: String,
+    name: String,
+    values: Vec<i64>,
+}
+
+fn with_row_sequence_cache<T>(
+    ctx: &mut ExecutionContext,
+    initial: Vec<(String, String, i64)>,
+    f: impl FnOnce(&mut ExecutionContext) -> T,
+) -> T {
+    let prev = ctx.session.extras.row_sequence_cache.replace(initial);
+    let out = f(ctx);
+    ctx.session.extras.row_sequence_cache = prev;
+    out
+}
+
+fn collect_ordered_sequences(
+    projection: &[SelectItem],
+) -> Vec<(&crate::ast::ObjectName, &[crate::ast::OrderByExpr])> {
+    let mut out = Vec::new();
+    for item in projection {
+        if let Expr::NextValueFor {
+            sequence_name,
+            over_order_by,
+        } = &item.expr
+        {
+            if !over_order_by.is_empty() {
+                out.push((sequence_name.as_ref(), over_order_by.as_slice()));
+            }
+        }
+    }
+    out
+}
+
+fn sort_indices_by_order_by(
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+    rows: &[JoinedRow],
+    order_by: &[crate::ast::OrderByExpr],
+    ctx: &mut ExecutionContext,
+) -> Result<Vec<usize>, DbError> {
+    let mut keys: Vec<(usize, Vec<Value>)> = Vec::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        let mut row_keys = Vec::with_capacity(order_by.len());
+        for ob in order_by {
+            row_keys.push(eval_expr(&ob.expr, row, ctx, catalog, storage, clock)?);
+        }
+        keys.push((idx, row_keys));
+    }
+    keys.sort_by(|a, b| {
+        for (i, ob) in order_by.iter().enumerate() {
+            let cmp = crate::executor::value_ops::compare_values(&a.1[i], &b.1[i]);
+            let ord = if ob.asc { cmp } else { cmp.reverse() };
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        a.0.cmp(&b.0)
+    });
+    Ok(keys.into_iter().map(|(idx, _)| idx).collect())
+}
+
+fn precompute_ordered_sequences(
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+    projection: &[SelectItem],
+    rows: &[JoinedRow],
+    ctx: &mut ExecutionContext,
+) -> Result<Vec<PrecomputedSequence>, DbError> {
+    let ordered_seqs = collect_ordered_sequences(projection);
+    if ordered_seqs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cols: Vec<PrecomputedSequence> = Vec::with_capacity(ordered_seqs.len());
+    for (seq_name, order_by) in ordered_seqs {
+        let schema = seq_name.schema_or_dbo();
+        if cols.iter().any(|c| {
+            c.schema.eq_ignore_ascii_case(schema) && c.name.eq_ignore_ascii_case(&seq_name.name)
+        }) {
+            continue;
+        }
+        let indices = sort_indices_by_order_by(catalog, storage, clock, rows, order_by, ctx)?;
+        let mut values = vec![0i64; rows.len()];
+        for row_idx in indices {
+            values[row_idx] = catalog.next_sequence_value_shared(schema, &seq_name.name)?;
+        }
+        cols.push(PrecomputedSequence {
+            schema: schema.to_string(),
+            name: seq_name.name.clone(),
+            values,
+        });
+    }
+    Ok(cols)
+}
+
+fn seed_row_sequences(precomputed: &[PrecomputedSequence], row_idx: usize) -> Vec<(String, String, i64)> {
+    if precomputed.is_empty() {
+        return Vec::new();
+    }
+    let mut seed = Vec::with_capacity(precomputed.len());
+    for col in precomputed {
+        seed.push((col.schema.clone(), col.name.clone(), col.values[row_idx]));
+    }
+    seed
+}
+
+fn project_single_row(
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+    projection: &[SelectItem],
+    row: &JoinedRow,
+    ctx: &mut ExecutionContext,
+) -> Result<Vec<Value>, DbError> {
+    let mut out = Vec::new();
+    for item in projection {
+        match &item.expr {
+            Expr::Wildcard => out.extend(expand_wildcard_values(row)),
+            Expr::QualifiedWildcard(parts) => {
+                let Some(table_name) = parts.last() else {
+                    continue;
+                };
+                out.extend(
+                    crate::executor::projection::expand_qualified_wildcard_values(row, table_name),
+                );
+            }
+            expr => {
+                out.push(eval_expr(expr, row, ctx, catalog, storage, clock)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn project_flat_rows(
     catalog: &dyn Catalog,
     storage: &dyn Storage,
@@ -75,33 +215,55 @@ pub(crate) fn project_flat_rows(
     ctx: &mut ExecutionContext,
 ) -> Result<Vec<Vec<Value>>, DbError> {
     let masked_rows = crate::executor::masking::apply_dynamic_masking_to_rows(catalog, ctx, rows);
+    let precomputed =
+        precompute_ordered_sequences(catalog, storage, clock, projection, &masked_rows, ctx)?;
+    let has_next_value = !precomputed.is_empty()
+        || projection
+            .iter()
+            .any(|item| expr_contains_next_value(&item.expr));
+    if !has_next_value {
+        return masked_rows
+            .iter()
+            .map(|row| project_single_row(catalog, storage, clock, projection, row, ctx))
+            .collect();
+    }
     masked_rows
         .iter()
-        .map(|row| {
-            let mut out = Vec::new();
-            for item in projection {
-                match &item.expr {
-                    Expr::Wildcard => out.extend(expand_wildcard_values(row)),
-                    Expr::QualifiedWildcard(parts) => {
-                        let table_name = match parts.last() {
-                            Some(name) => name,
-                            None => continue,
-                        };
-                        out.extend(
-                            crate::executor::projection::expand_qualified_wildcard_values(
-                                row, table_name,
-                            ),
-                        );
-                    }
-                    expr => {
-                        let val = eval_expr(expr, row, ctx, catalog, storage, clock)?;
-                        out.push(val);
-                    }
-                }
-            }
-            Ok(out)
+        .enumerate()
+        .map(|(row_idx, row)| {
+            let seed = seed_row_sequences(&precomputed, row_idx);
+            with_row_sequence_cache(ctx, seed, |ctx| {
+                project_single_row(catalog, storage, clock, projection, row, ctx)
+            })
         })
         .collect()
+}
+
+fn expr_contains_next_value(expr: &Expr) -> bool {
+    match expr {
+        Expr::NextValueFor { .. } => true,
+        Expr::Binary { left, right, .. } => {
+            expr_contains_next_value(left) || expr_contains_next_value(right)
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::TryCast { expr, .. }
+        | Expr::Convert { expr, .. }
+        | Expr::TryConvert { expr, .. } => expr_contains_next_value(expr),
+        Expr::FunctionCall { args, .. } => args.iter().any(expr_contains_next_value),
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_result,
+        } => {
+            operand.as_deref().is_some_and(expr_contains_next_value)
+                || when_clauses.iter().any(|wc| {
+                    expr_contains_next_value(&wc.condition) || expr_contains_next_value(&wc.result)
+                })
+                || else_result.as_deref().is_some_and(expr_contains_next_value)
+        }
+        _ => false,
+    }
 }
 
 fn derive_types_from_rows(rows: &[Vec<Value>], col_count: usize) -> Vec<Option<DataType>> {

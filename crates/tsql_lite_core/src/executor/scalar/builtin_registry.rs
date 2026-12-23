@@ -69,6 +69,7 @@ const SYSTEM_FUNCTIONS: &[BuiltinScalarFunction] = &[
     }),
     builtin!("__METHOD_STDISTANCE" => tsql_subsystems::eval_spatial_distance),
     builtin!("__METHOD_STASTEXT" => tsql_subsystems::eval_spatial_as_text),
+    builtin!("__METHOD_STAREA" => tsql_subsystems::eval_spatial_area),
     builtin!("__METHOD_LAT" => |args, row, ctx, catalog, storage, clock| {
         tsql_subsystems::eval_spatial_prop("LAT", args, row, ctx, catalog, storage, clock)
     }),

@@ -119,10 +119,14 @@ impl SequenceRegistry for CatalogImpl {
                     if seq.is_cycling {
                         seq.minimum_value
                     } else {
-                        return Err(DbError::Execution(format!(
-                            "sequence '{}' has reached its maximum value",
-                            name
-                        )));
+                        return Err(DbError::Custom {
+                            class: 16,
+                            number: 11728,
+                            message: format!(
+                                "The sequence object '{}' has reached its minimum or maximum value. Restart the sequence object to allow new values to be generated.",
+                                name
+                            ),
+                        });
                     }
                 } else {
                     val + seq.increment
@@ -131,10 +135,14 @@ impl SequenceRegistry for CatalogImpl {
                 if seq.is_cycling {
                     seq.maximum_value
                 } else {
-                    return Err(DbError::Execution(format!(
-                        "sequence '{}' has reached its minimum value",
-                        name
-                    )));
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 11728,
+                        message: format!(
+                            "The sequence object '{}' has reached its minimum or maximum value. Restart the sequence object to allow new values to be generated.",
+                            name
+                        ),
+                    });
                 }
             } else {
                 val + seq.increment

@@ -157,6 +157,7 @@ fn parse_for_xml_clause(parser: &mut Parser) -> ParseResult<Option<ForXmlClause>
 
     let mut root = None;
     let mut type_directive = false;
+    let mut xsinil = false;
     while matches!(parser.peek(), Some(Token::Comma)) {
         let _ = parser.next();
         let dir = match parser.peek() {
@@ -180,7 +181,11 @@ fn parse_for_xml_clause(parser: &mut Parser) -> ParseResult<Option<ForXmlClause>
                 }
             }
             "ELEMENTS" => {
-                if matches!(parser.peek(), Some(Token::Identifier(id)) if id.eq_ignore_ascii_case("XSINIL") || id.eq_ignore_ascii_case("ABSENT"))
+                if matches!(parser.peek(), Some(Token::Identifier(id)) if id.eq_ignore_ascii_case("XSINIL"))
+                {
+                    xsinil = true;
+                    let _ = parser.next();
+                } else if matches!(parser.peek(), Some(Token::Identifier(id)) if id.eq_ignore_ascii_case("ABSENT"))
                 {
                     let _ = parser.next();
                 }
@@ -213,6 +218,7 @@ fn parse_for_xml_clause(parser: &mut Parser) -> ParseResult<Option<ForXmlClause>
         path,
         root,
         type_directive,
+        xsinil,
     }))
 }
 

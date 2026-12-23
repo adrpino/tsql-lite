@@ -196,9 +196,17 @@ pub fn lower_expr(parser_expr: ast::Expr) -> Result<executor_ast::expressions::E
                 },
             )))
         }
-        ast::Expr::NextValueFor { sequence_name } => {
+        ast::Expr::NextValueFor {
+            sequence_name,
+            over_order_by,
+        } => {
+            let lowered_order = over_order_by
+                .into_iter()
+                .map(lower_order_by_expr)
+                .collect::<Result<Vec<_>, DbError>>()?;
             Ok(executor_ast::expressions::Expr::NextValueFor {
                 sequence_name: Box::new(lower_object_name(sequence_name)),
+                over_order_by: lowered_order,
             })
         }
     }

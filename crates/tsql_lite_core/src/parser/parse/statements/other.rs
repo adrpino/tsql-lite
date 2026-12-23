@@ -107,10 +107,47 @@ fn consume_set_compound_op(parser: &mut Parser) -> Option<BinaryOp> {
     Some(op)
 }
 
+fn try_parse_xml_modify_set(
+    parser: &mut Parser,
+    variable: &str,
+) -> ParseResult<Option<Statement>> {
+    let is_modify_call = matches!(parser.peek(), Some(Token::Dot))
+        && matches!(parser.peek_at(1), Some(Token::Identifier(id)) if id.eq_ignore_ascii_case("modify"))
+        && matches!(parser.peek_at(2), Some(Token::LParen));
+    if !is_modify_call {
+        return Ok(None);
+    }
+
+    let _ = parser.next(); // .
+    let _ = parser.next(); // modify
+    let _ = parser.next(); // (
+    let dml_expr = crate::parser::parse::expressions::parse_expr(parser)?;
+    parser.expect_rparen()?;
+
+    let mut fn_args = vec![Expr::Variable(variable.to_string()), dml_expr.clone()];
+    if let Expr::String(ref dml) | Expr::UnicodeString(ref dml) = dml_expr {
+        if let Some(arg_expr) = super::dml::extract_xml_modify_sql_ref(dml) {
+            fn_args.push(arg_expr);
+        }
+    }
+
+    Ok(Some(Statement::Procedural(ProceduralStatement::Set {
+        variable: variable.to_string(),
+        expr: Expr::FunctionCall {
+            name: "__XML_MODIFY".to_string(),
+            args: fn_args,
+            within_group: None,
+        },
+    })))
+}
+
 pub fn parse_set(parser: &mut Parser) -> ParseResult<Statement> {
     match parser.next() {
         Some(Token::Variable(variable)) => {
             let variable = variable.clone();
+            if let Some(stmt) = try_parse_xml_modify_set(parser, &variable)? {
+                return Ok(stmt);
+            }
             if let Some(bin_op) = consume_set_compound_op(parser) {
                 let rhs = crate::parser::parse::expressions::parse_expr(parser)?;
                 return Ok(Statement::Procedural(ProceduralStatement::Set {

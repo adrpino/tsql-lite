@@ -9,6 +9,7 @@ use crate::executor::value_ops::{coerce_value_to_type_with_dateformat, compare_v
 use crate::storage::Storage;
 use crate::types::Value;
 use std::cmp::Ordering;
+use std::fmt::Write as _;
 
 /// Evaluates `$PARTITION.<pf_name>(expr)` against `catalog.get_partition_functions()`.
 ///
@@ -425,6 +426,104 @@ pub(crate) fn eval_spatial_point(
     ))
 }
 
+fn parse_wkt_polygon_ring(wkt: &str) -> Result<Vec<(f64, f64)>, DbError> {
+    let trimmed = wkt.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("POLYGON") {
+        return Err(DbError::Execution(format!(
+            "Unsupported WKT geometry: '{}'",
+            wkt
+        )));
+    }
+    let body = trimmed[7..]
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .map(str::trim)
+        .and_then(|s| s.strip_prefix('('))
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or_else(|| DbError::Execution(format!("Unsupported WKT geometry: '{}'", wkt)))?;
+
+    let mut ring = Vec::new();
+    for pair in body.split(',') {
+        let mut coords = pair.split_whitespace();
+        let x: f64 = coords
+            .next()
+            .ok_or_else(|| DbError::Execution(format!("Invalid WKT coordinate in '{}'", wkt)))?
+            .parse()
+            .map_err(|_| DbError::Execution(format!("Invalid WKT coordinate in '{}'", wkt)))?;
+        let y: f64 = coords
+            .next()
+            .ok_or_else(|| DbError::Execution(format!("Invalid WKT coordinate in '{}'", wkt)))?
+            .parse()
+            .map_err(|_| DbError::Execution(format!("Invalid WKT coordinate in '{}'", wkt)))?;
+        ring.push((x, y));
+    }
+    if ring.len() < 4 {
+        return Err(DbError::Execution(format!(
+            "Invalid WKT POLYGON ring: '{}'",
+            wkt
+        )));
+    }
+    Ok(ring)
+}
+
+fn polygon_shoelace_area(ring: &[(f64, f64)]) -> f64 {
+    let mut sum = 0.0;
+    for pair in ring.windows(2) {
+        let (x1, y1) = pair[0];
+        let (x2, y2) = pair[1];
+        sum += x1 * y2 - x2 * y1;
+    }
+    (sum * 0.5).abs()
+}
+
+fn encode_spatial_polygon(is_geography: bool, srid: i32, ring: &[(f64, f64)]) -> String {
+    let tag = if is_geography { "GEOGPOLY" } else { "GEOMPOLY" };
+    let mut out = String::with_capacity(16 + ring.len() * 12);
+    let _ = write!(out, "__{}:{}:", tag, srid);
+    for (i, (x, y)) in ring.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{x} {y}");
+    }
+    out
+}
+
+struct SpatialPolygon {
+    #[cfg(test)]
+    is_geography: bool,
+    #[cfg(test)]
+    srid: i32,
+    ring: Vec<(f64, f64)>,
+}
+
+fn decode_spatial_polygon(raw: &str) -> Option<SpatialPolygon> {
+    let rest = raw.strip_prefix("__")?;
+    let mut parts = rest.splitn(3, ':');
+    let _is_geography = match parts.next()? {
+        "GEOGPOLY" => true,
+        "GEOMPOLY" => false,
+        _ => return None,
+    };
+    let _srid = parts.next()?.parse::<i32>().ok()?;
+    let coords_raw = parts.next()?;
+    let mut ring = Vec::new();
+    for pair in coords_raw.split(',') {
+        let mut xy = pair.split_whitespace();
+        let x = xy.next()?.parse::<f64>().ok()?;
+        let y = xy.next()?.parse::<f64>().ok()?;
+        ring.push((x, y));
+    }
+    Some(SpatialPolygon {
+        #[cfg(test)]
+        is_geography: _is_geography,
+        #[cfg(test)]
+        srid: _srid,
+        ring,
+    })
+}
+
 pub(crate) fn eval_spatial_from_text(
     is_geography: bool,
     args: &[Expr],
@@ -445,8 +544,39 @@ pub(crate) fn eval_spatial_from_text(
         return Ok(Value::Null);
     }
     let srid = srid_v.to_integer_i64().unwrap_or(0) as i32;
-    let pt = parse_wkt_point(&wkt_v.to_string_value(), srid, is_geography)?;
+    let wkt = wkt_v.to_string_value();
+    if wkt.trim().to_ascii_uppercase().starts_with("POLYGON") {
+        let ring = parse_wkt_polygon_ring(&wkt)?;
+        return Ok(Value::NVarChar(encode_spatial_polygon(
+            is_geography,
+            srid,
+            &ring,
+        )));
+    }
+    let pt = parse_wkt_point(&wkt, srid, is_geography)?;
     Ok(Value::NVarChar(pt.encode()))
+}
+
+pub(crate) fn eval_spatial_area(
+    args: &[Expr],
+    row: &[ContextTable],
+    ctx: &mut ExecutionContext<'_>,
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+) -> Result<Value, DbError> {
+    let v = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+    if v.is_null() {
+        return Ok(Value::Null);
+    }
+    let raw = v.to_string_value();
+    if let Some(poly) = decode_spatial_polygon(&raw) {
+        return Ok(Value::Float(polygon_shoelace_area(&poly.ring).to_bits()));
+    }
+    if SpatialPoint::decode(&raw).is_some() {
+        return Ok(Value::Float(0.0f64.to_bits()));
+    }
+    Err(DbError::Execution("Invalid spatial value in STArea".into()))
 }
 
 pub(crate) fn eval_spatial_distance(
@@ -728,5 +858,28 @@ pub(crate) fn eval_hierarchyid_get_reparented_value(
         Ok(Value::NVarChar(new_root))
     } else {
         Ok(Value::NVarChar(format!("{}{}", new_root, suffix)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polygon_ring_roundtrip_and_shoelace_area() {
+        let ring = parse_wkt_polygon_ring("POLYGON((0 0, 4 0, 4 3, 0 3, 0 0))").unwrap();
+        assert_eq!(ring.len(), 5);
+        assert_eq!(polygon_shoelace_area(&ring), 12.0);
+        let encoded = encode_spatial_polygon(false, 4326, &ring);
+        let poly = decode_spatial_polygon(&encoded).unwrap();
+        assert!(!poly.is_geography);
+        assert_eq!(poly.srid, 4326);
+        assert_eq!(poly.ring, ring);
+    }
+
+    #[test]
+    fn polygon_rejects_unclosed_or_short_ring() {
+        assert!(parse_wkt_polygon_ring("POLYGON((0 0, 1 0, 0 0))").is_err());
+        assert!(parse_wkt_polygon_ring("LINESTRING(0 0, 1 1)").is_err());
     }
 }

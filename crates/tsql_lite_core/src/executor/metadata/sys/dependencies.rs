@@ -176,7 +176,7 @@ fn collect_expr(expr: &Expr, ctes: &HashSet<String>, refs: &mut Vec<(Option<Stri
                 collect_expr(&o.expr, ctes, refs);
             }
         }
-        Expr::NextValueFor { sequence_name } => push_obj_name(refs, sequence_name),
+        Expr::NextValueFor { sequence_name, .. } => push_obj_name(refs, sequence_name),
         _ => {}
     }
 }

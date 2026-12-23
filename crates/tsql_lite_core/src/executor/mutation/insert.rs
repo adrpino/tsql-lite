@@ -49,6 +49,11 @@ impl<'a> MutationExecutor<'a> {
             if target_table.schema.is_none() {
                 target_table.schema = Some("dbo".to_string());
             }
+        } else if let Some(syn) = self
+            .catalog
+            .find_synonym(target_table.schema_or_dbo(), &target_table.name)
+        {
+            target_table = syn.base_object.clone();
         }
         let schema = target_table.schema_or_dbo().to_string();
         let table_name = target_table.name.clone();

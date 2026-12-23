@@ -112,6 +112,7 @@ pub enum Expr {
     WindowFunction(Box<WindowFunctionExpr>),
     NextValueFor {
         sequence_name: Vec<String>,
+        over_order_by: Vec<OrderByExpr>,
     },
 }
 

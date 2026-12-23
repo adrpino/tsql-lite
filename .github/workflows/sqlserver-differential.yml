@@ -27,7 +27,7 @@ env:
 
 jobs:
   differential:
-    name: Differential Matrices vs SQL Server 2019 (3,449 cases)
+    name: Differential Matrices vs SQL Server 2019 (3,532 cases)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -94,7 +94,7 @@ jobs:
             --test dml_query_fuzz_differential \
             -- --ignored --nocapture
 
-      - name: Adversarial, BTreeIndex, feature-probe, deep-relational, atomicity & mega matrices (518 cases)
+      - name: Adversarial, BTreeIndex, feature-probe, deep-relational, atomicity & mega matrices (601 cases)
         run: |
           cargo test -p tsql-lite-core \
             --test adversarial_fuzz_v2_differential \

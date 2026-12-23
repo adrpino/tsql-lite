@@ -108,7 +108,12 @@ impl<'a> QueryExecutor<'a> {
         }
 
         if let Some(fx) = for_xml {
-            result = format_for_xml_result(&result, &query.projection.items, &fx);
+            result = format_for_xml_result(
+                &result,
+                &query.projection.items,
+                query.from_clause.as_deref(),
+                &fx,
+            );
         } else if let Some(fj) = for_json {
             result = format_for_json_result(&result, &query.projection.items, &fj);
         }
@@ -317,9 +322,21 @@ fn xml_escape_text(s: &str) -> String {
     out
 }
 
+fn first_from_table_tag(from_clause: Option<&crate::ast::FromNode>) -> Option<&str> {
+    match from_clause? {
+        crate::ast::FromNode::Table(tr) => tr
+            .alias
+            .as_deref()
+            .or_else(|| tr.factor.as_object_name().map(|n| n.name.as_str())),
+        crate::ast::FromNode::Join { left, .. } => first_from_table_tag(Some(left)),
+        _ => None,
+    }
+}
+
 fn format_for_xml_result(
     result: &QueryResult,
     projection_items: &[crate::ast::SelectItem],
+    from_clause: Option<&crate::ast::FromNode>,
     for_xml: &crate::ast::ForXmlClause,
 ) -> QueryResult {
     let xml_col = "XML_F52E2B61-18A1-11d1-B105-00805F49916B".to_string();
@@ -338,9 +355,12 @@ fn format_for_xml_result(
         };
     }
 
+    let is_raw_mode = for_xml.mode.eq_ignore_ascii_case("RAW");
+    let is_auto_mode = for_xml.mode.eq_ignore_ascii_case("AUTO");
     let row_tag = match for_xml.path.as_deref() {
         Some(p) => p,
-        None if for_xml.mode == "PATH" || for_xml.mode == "RAW" => "row",
+        None if is_auto_mode => first_from_table_tag(from_clause).unwrap_or("row"),
+        None if for_xml.mode == "PATH" || is_raw_mode => "row",
         None => "",
     };
 
@@ -348,14 +368,20 @@ fn format_for_xml_result(
     if let Some(ref root) = for_xml.root {
         xml.push('<');
         xml.push_str(root);
+        if for_xml.xsinil {
+            xml.push_str(" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"");
+        }
         xml.push('>');
     }
     for row in &result.rows {
-        let is_raw_mode = for_xml.mode.eq_ignore_ascii_case("RAW");
         let mut attrs = Vec::new();
         let mut children = Vec::new();
         for (i, val) in row.iter().enumerate() {
+            let col_name = result.columns.get(i).map(String::as_str).unwrap_or("");
             if matches!(val, crate::types::Value::Null) {
+                if for_xml.xsinil && !col_name.is_empty() && !col_name.starts_with('@') {
+                    children.push(format!("<{col_name} xsi:nil=\"true\"/>"));
+                }
                 continue;
             }
             let text = val.to_string_value();
@@ -370,10 +396,13 @@ fn format_for_xml_result(
                         crate::ast::Expr::Identifier(_) | crate::ast::Expr::QualifiedIdentifier(_)
                     )
             });
-            let col_name = result.columns.get(i).map(String::as_str).unwrap_or("");
             if let Some(attr_name) = col_name.strip_prefix('@') {
                 attrs.push((attr_name.to_string(), text));
-            } else if is_raw_mode && !is_unnamed_expr && !col_name.is_empty() && !is_xml_typed {
+            } else if (is_raw_mode || is_auto_mode)
+                && !is_unnamed_expr
+                && !col_name.is_empty()
+                && !is_xml_typed
+            {
                 attrs.push((col_name.to_string(), text));
             } else {
                 let is_raw_text = is_unnamed_expr
@@ -395,6 +424,9 @@ fn format_for_xml_result(
         if !row_tag.is_empty() {
             xml.push('<');
             xml.push_str(row_tag);
+            if for_xml.xsinil && for_xml.root.is_none() {
+                xml.push_str(" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"");
+            }
             for (k, v) in &attrs {
                 let escaped = v
                     .replace('&', "&amp;")
@@ -483,29 +515,6 @@ fn value_to_for_json(val: &crate::types::Value) -> serde_json::Value {
     }
 }
 
-fn insert_json_nested_path(
-    map: &mut serde_json::Map<String, serde_json::Value>,
-    segments: &[&str],
-    val: serde_json::Value,
-) {
-    let Some((first, rest)) = segments.split_first() else {
-        return;
-    };
-    if rest.is_empty() {
-        map.insert((*first).to_string(), val);
-        return;
-    }
-    let entry = map
-        .entry((*first).to_string())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    if !entry.is_object() {
-        *entry = serde_json::Value::Object(serde_json::Map::new());
-    }
-    if let serde_json::Value::Object(child_map) = entry {
-        insert_json_nested_path(child_map, rest, val);
-    }
-}
-
 fn expr_produces_raw_json(expr: &crate::ast::Expr) -> bool {
     match expr {
         crate::ast::Expr::Subquery(sub) => sub.for_json().is_some(),
@@ -519,6 +528,96 @@ fn expr_produces_raw_json(expr: &crate::ast::Expr) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+const ORDERED_JSON_MAP_THRESHOLD: usize = 8;
+
+enum OrderedJson<'a> {
+    Obj {
+        entries: Vec<(&'a str, OrderedJson<'a>)>,
+        /// Lazily built once an object exceeds `ORDERED_JSON_MAP_THRESHOLD` keys,
+        /// avoiding O(C^2) linear scans on wide `FOR JSON PATH` rows.
+        index: Option<std::collections::HashMap<&'a str, usize>>,
+    },
+    Val(serde_json::Value),
+}
+
+impl<'a> OrderedJson<'a> {
+    fn new_obj() -> Self {
+        Self::Obj {
+            entries: Vec::new(),
+            index: None,
+        }
+    }
+
+    fn entry_mut<'b>(
+        entries: &'b mut Vec<(&'a str, OrderedJson<'a>)>,
+        index: &mut Option<std::collections::HashMap<&'a str, usize>>,
+        key: &'a str,
+        make_default: impl FnOnce() -> OrderedJson<'a>,
+    ) -> &'b mut OrderedJson<'a> {
+        let existing_idx = if let Some(map) = index.as_ref() {
+            map.get(key).copied()
+        } else {
+            entries.iter().position(|(k, _)| *k == key)
+        };
+        if let Some(pos) = existing_idx {
+            return &mut entries[pos].1;
+        }
+        let pos = entries.len();
+        entries.push((key, make_default()));
+        if let Some(map) = index.as_mut() {
+            map.insert(key, pos);
+        } else if entries.len() > ORDERED_JSON_MAP_THRESHOLD {
+            let map: std::collections::HashMap<&'a str, usize> = entries
+                .iter()
+                .enumerate()
+                .map(|(i, (k, _))| (*k, i))
+                .collect();
+            *index = Some(map);
+        }
+        &mut entries[pos].1
+    }
+
+    fn insert_path(&mut self, segments: impl Iterator<Item = &'a str>, val: serde_json::Value) {
+        let mut iter = segments.peekable();
+        let mut cur = self;
+        while let Some(seg) = iter.next() {
+            if !matches!(cur, Self::Obj { .. }) {
+                *cur = Self::new_obj();
+            }
+            let Self::Obj { entries, index } = cur else {
+                unreachable!()
+            };
+            if iter.peek().is_none() {
+                let slot =
+                    Self::entry_mut(entries, index, seg, || Self::Val(serde_json::Value::Null));
+                *slot = Self::Val(val);
+                return;
+            }
+            cur = Self::entry_mut(entries, index, seg, Self::new_obj);
+        }
+    }
+
+    fn write_to(&self, out: &mut String) {
+        match self {
+            Self::Val(v) => {
+                out.push_str(&serde_json::to_string(v).unwrap_or_else(|_| "null".to_string()));
+            }
+            Self::Obj { entries, .. } => {
+                out.push('{');
+                for (idx, (k, v)) in entries.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string()));
+                    out.push(':');
+                    v.write_to(out);
+                }
+                out.push('}');
+            }
+        }
     }
 }
 
@@ -547,10 +646,10 @@ fn format_for_json_result(
         .collect();
 
     let is_path_mode = for_json.mode.eq_ignore_ascii_case("PATH");
-    let mut objects: Vec<serde_json::Value> = Vec::with_capacity(result.rows.len());
+    let mut objects: Vec<String> = Vec::with_capacity(result.rows.len());
 
     for row in &result.rows {
-        let mut obj = serde_json::Map::new();
+        let mut obj = OrderedJson::new_obj();
         for (i, val) in row.iter().enumerate() {
             if matches!(val, crate::types::Value::Null) && !for_json.include_null_values {
                 continue;
@@ -573,27 +672,23 @@ fn format_for_json_result(
                 value_to_for_json(val)
             };
             if is_path_mode && col_name.contains('.') {
-                let segments: Vec<&str> = col_name.split('.').collect();
-                insert_json_nested_path(&mut obj, &segments, jv);
+                obj.insert_path(col_name.split('.'), jv);
             } else {
-                obj.insert(col_name.to_string(), jv);
+                obj.insert_path(std::iter::once(col_name), jv);
             }
         }
-        objects.push(serde_json::Value::Object(obj));
+        let mut serialized = String::new();
+        obj.write_to(&mut serialized);
+        objects.push(serialized);
     }
 
     let json_text = if let Some(ref root_name) = for_json.root {
-        let mut root_map = serde_json::Map::new();
-        root_map.insert(root_name.clone(), serde_json::Value::Array(objects));
-        serde_json::to_string(&serde_json::Value::Object(root_map)).unwrap_or_default()
+        let key = serde_json::to_string(root_name).unwrap_or_else(|_| "\"root\"".to_string());
+        format!("{{{key}:[{}]}}", objects.join(","))
     } else if for_json.without_array_wrapper {
-        objects
-            .iter()
-            .map(|o| serde_json::to_string(o).unwrap_or_default())
-            .collect::<Vec<_>>()
-            .join(",")
+        objects.join(",")
     } else {
-        serde_json::to_string(&serde_json::Value::Array(objects)).unwrap_or_default()
+        format!("[{}]", objects.join(","))
     };
 
     QueryResult {
@@ -602,5 +697,41 @@ fn format_for_json_result(
         column_nullabilities: vec![true],
         rows: vec![vec![crate::types::Value::NVarChar(json_text)]],
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordered_json_preserves_insertion_order_and_nests() {
+        let mut obj = OrderedJson::new_obj();
+        obj.insert_path(std::iter::once("z"), serde_json::json!(1));
+        obj.insert_path("addr.city".split('.'), serde_json::json!("NY"));
+        obj.insert_path("addr.zip".split('.'), serde_json::json!("10001"));
+        obj.insert_path(std::iter::once("a"), serde_json::json!(true));
+        let mut out = String::new();
+        obj.write_to(&mut out);
+        assert_eq!(
+            out,
+            r#"{"z":1,"addr":{"city":"NY","zip":"10001"},"a":true}"#
+        );
+    }
+
+    #[test]
+    fn ordered_json_upgrades_to_index_map_on_wide_objects() {
+        let mut obj = OrderedJson::new_obj();
+        let keys: Vec<String> = (0..16).map(|i| format!("k{i:02}")).collect();
+        for (i, k) in keys.iter().enumerate() {
+            obj.insert_path(std::iter::once(k.as_str()), serde_json::json!(i));
+        }
+        // Overwrite existing key after HashMap upgrade preserves position.
+        obj.insert_path(std::iter::once(keys[2].as_str()), serde_json::json!(999));
+        let mut out = String::new();
+        obj.write_to(&mut out);
+        assert!(out.starts_with(r#"{"k00":0,"k01":1,"k02":999,"k03":3"#));
+        assert!(out.ends_with(r#""k15":15}"#));
+        assert!(matches!(obj, OrderedJson::Obj { index: Some(_), .. }));
     }
 }

@@ -273,7 +273,7 @@ pub fn parse_update(parser: &mut Parser) -> ParseResult<UpdateStmt> {
     })
 }
 
-fn extract_xml_modify_sql_ref(dml: &str) -> Option<Expr> {
+pub(super) fn extract_xml_modify_sql_ref(dml: &str) -> Option<Expr> {
     let lower = dml.to_ascii_lowercase();
     if let Some(pos) = lower.find("sql:column(") {
         let rest = &dml[pos + "sql:column(".len()..];

@@ -444,6 +444,7 @@ impl<'a> ScriptExecutor<'a> {
             }
         }
         self.storage.clear_table(table.id)?;
+        self.catalog.reset_table_identities(table.id)?;
 
         let mut_exec = MutationExecutor {
             catalog: self.catalog,

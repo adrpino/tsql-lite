@@ -67,6 +67,9 @@ pub(crate) struct ScriptTransactionState {
     /// an outer session-level transaction so the session transaction manager
     /// rolls back its workspace.
     pub(crate) rolled_back: bool,
+    /// Set when a procedural block executes `ROLLBACK TRANSACTION <savepoint>`
+    /// targeting a savepoint owned by the outer session transaction manager.
+    pub(crate) pending_savepoint_rollback: Option<String>,
 }
 
 #[derive(Debug, Clone)]

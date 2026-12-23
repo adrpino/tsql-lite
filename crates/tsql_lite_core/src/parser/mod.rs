@@ -55,6 +55,7 @@ pub mod utils {
             .iter()
             .map(|t| match t {
                 ast::Token::String(s) => format!("'{}'", s.replace("'", "''")),
+                ast::Token::NString(s) => format!("N'{}'", s.replace("'", "''")),
                 ast::Token::Identifier(id) => format!("[{}]", id),
                 ast::Token::Variable(v) => v.to_string(),
                 ast::Token::Keyword(k) => k.to_string(),

@@ -291,12 +291,10 @@ impl<'a> MutationExecutor<'a> {
             return Ok(None);
         }
 
-        let has_after_triggers = !self
+        let has_after_triggers = self
             .find_triggers(&table, crate::ast::TriggerEvent::Update)
             .into_iter()
-            .filter(|t| !t.is_instead_of)
-            .collect::<Vec<_>>()
-            .is_empty();
+            .any(|t| !t.is_instead_of);
 
         let collect_rows = stmt.output.is_some() || has_after_triggers;
         let incoming_fks = collect_incoming_foreign_keys(&table, self.catalog)?;

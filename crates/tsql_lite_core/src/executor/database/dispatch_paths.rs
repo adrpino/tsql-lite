@@ -701,6 +701,7 @@ where
     // (e.g. `IF @@TRANCOUNT > 0 COMMIT TRANSACTION;` or `ROLLBACK TRANSACTION;`).
     if ctx.frame.script_tx.rolled_back {
         ctx.frame.script_tx.rolled_back = false;
+        ctx.frame.script_tx.pending_savepoint_rollback = None;
         if tx_manager.depth > 0 {
             transaction_exec::execute_transaction_statement(
                 state,
@@ -711,6 +712,19 @@ where
                 ctx,
                 session_options,
                 Statement::Transaction(crate::ast::TransactionStatement::Rollback(None)),
+            )?;
+        }
+    } else if let Some(sp_name) = ctx.frame.script_tx.pending_savepoint_rollback.take() {
+        if tx_manager.depth > 0 {
+            transaction_exec::execute_transaction_statement(
+                state,
+                session_id,
+                tx_manager,
+                journal,
+                workspace_slot,
+                ctx,
+                session_options,
+                Statement::Transaction(crate::ast::TransactionStatement::Rollback(Some(sp_name))),
             )?;
         }
     } else if out.is_ok() && tx_manager.active.is_some() {

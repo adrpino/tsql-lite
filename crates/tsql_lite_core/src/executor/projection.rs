@@ -234,6 +234,11 @@ pub fn resolve_projected_order_index_with_projection(
         }
         other => other,
     };
+    if let Expr::Integer(n) = target_expr {
+        if *n >= 1 && (*n as usize) <= columns.len() {
+            return Some((*n - 1) as usize);
+        }
+    }
     resolve_projected_order_expr_index(columns, projection, target_expr)
 }
 

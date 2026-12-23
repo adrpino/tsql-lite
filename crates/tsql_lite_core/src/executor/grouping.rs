@@ -271,12 +271,21 @@ impl<'a> GroupExecutor<'a> {
         let mut projected_rows = Vec::with_capacity(groups.len());
 
         for group in groups {
-            let sample_row = group.rows.first().cloned().unwrap_or_default();
+            let owned_sample;
+            let sample_row: &JoinedRow = if let Some(first) = group.rows.first() {
+                owned_sample = first.clone();
+                &owned_sample
+            } else if let Some(shape) = source_shape {
+                shape
+            } else {
+                owned_sample = Vec::new();
+                &owned_sample
+            };
             let guard = CurrentGroupGuard::new(ctx, group);
             if let Some(having_expr) = &having {
                 if !eval_having_predicate(
                     having_expr,
-                    &sample_row,
+                    sample_row,
                     guard.ctx,
                     self.catalog,
                     self.storage,
@@ -287,7 +296,7 @@ impl<'a> GroupExecutor<'a> {
             }
             projected_rows.push(self.project_active_group_row(
                 &projection,
-                &sample_row,
+                sample_row,
                 guard.ctx,
             )?);
         }

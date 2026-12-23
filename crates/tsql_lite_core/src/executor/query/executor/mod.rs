@@ -47,6 +47,9 @@ impl<'a> QueryExecutor<'a> {
             let mut trailing_offset: Option<&crate::ast::Expr> = None;
             let mut trailing_fetch: Option<&crate::ast::Expr> = None;
 
+            // SQL Server set-op precedence: INTERSECT binds tighter than UNION / UNION ALL / EXCEPT.
+            let mut pending_terms: Vec<(crate::ast::SetOpKind, QueryResult)> = Vec::new();
+            let mut cur_term = result;
             let mut cur_op: Option<&crate::ast::SetOpClause> = Some(head_op.as_ref());
             while let Some(op) = cur_op {
                 let is_tail = op.right.set_op.is_none();
@@ -66,8 +69,24 @@ impl<'a> QueryExecutor<'a> {
                     right_query.pagination.fetch = None;
                 }
                 let right = select::execute_select_internal(self, &right_query, ctx)?;
-                result = crate::executor::engine::execute_set_op(result, right, op.kind)?;
+                if op.kind == crate::ast::SetOpKind::Intersect {
+                    cur_term = crate::executor::engine::execute_set_op(cur_term, right, op.kind)?;
+                } else {
+                    pending_terms.push((op.kind, cur_term));
+                    cur_term = right;
+                }
                 cur_op = op.right.set_op.as_deref();
+            }
+            let mut iter = pending_terms.into_iter();
+            if let Some((first_op, mut acc)) = iter.next() {
+                let mut prev_op = first_op;
+                for (next_op, term) in iter {
+                    acc = crate::executor::engine::execute_set_op(acc, term, prev_op)?;
+                    prev_op = next_op;
+                }
+                result = crate::executor::engine::execute_set_op(acc, cur_term, prev_op)?;
+            } else {
+                result = cur_term;
             }
 
             if !trailing_order_by.is_empty()

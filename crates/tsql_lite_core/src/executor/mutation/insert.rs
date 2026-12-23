@@ -171,26 +171,50 @@ impl<'a> MutationExecutor<'a> {
             return Ok(None);
         }
 
-        let has_after_triggers = !self
+        let has_after_triggers = self
             .find_triggers(&table, crate::ast::TriggerEvent::Insert)
             .into_iter()
-            .filter(|t| !t.is_instead_of)
-            .collect::<Vec<_>>()
-            .is_empty();
+            .any(|t| !t.is_instead_of);
+
+        let pre_trigger_snap = if has_after_triggers {
+            self.storage.take_fast_snapshot()
+        } else {
+            None
+        };
+        let pre_trigger_rows = if has_after_triggers && pre_trigger_snap.is_none() {
+            Some(self.storage.get_rows(table_id)?)
+        } else {
+            None
+        };
 
         let collect_rows = stmt.output.is_some() || has_after_triggers;
         let inserted_rows_for_output =
             self.commit_insert_rows(&table, table_id, rows, ctx, collect_rows)?;
         ctx.set_last_rowcount(inserted_count);
 
-        self.execute_triggers(
+        if let Err(e) = self.execute_triggers(
             &table,
             crate::ast::TriggerEvent::Insert,
             false,
             &inserted_rows_for_output,
             &[],
             ctx,
-        )?;
+        ) {
+            // An error inside an AFTER INSERT trigger rolls back the triggering statement
+            // (and any partial table mutations performed by the trigger).
+            if let Some(ref snap) = pre_trigger_snap {
+                let preserve_ids: std::collections::HashSet<u32> = ctx
+                    .session
+                    .var_map
+                    .values()
+                    .filter_map(|phys| self.catalog.find_table("dbo", phys).map(|t| t.id))
+                    .collect();
+                let _ = self.storage.restore_fast_snapshot(snap, &preserve_ids);
+            } else if let Some(prev_rows) = pre_trigger_rows {
+                let _ = self.storage.replace_table(table_id, prev_rows);
+            }
+            return Err(e);
+        }
 
         if let Some(ref output) = stmt.output {
             let inserted: Vec<&crate::storage::StoredRow> =
@@ -415,10 +439,14 @@ impl<'a> MutationExecutor<'a> {
             } else if col.identity.is_some() {
                 let table_upper = normalize_identifier(&table.name);
                 if !ctx.options.identity_insert.contains(&table_upper) {
-                    return Err(DbError::Execution(format!(
-                        "Cannot insert explicit value for identity column '{}' in table '{}' when IDENTITY_INSERT is set to OFF.",
-                        col.name, table.name
-                    )));
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 544,
+                        message: format!(
+                            "Cannot insert explicit value for identity column in table '{}' when IDENTITY_INSERT is set to OFF.",
+                            table.name
+                        ),
+                    });
                 }
             }
         }

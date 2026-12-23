@@ -294,6 +294,11 @@ impl<'a> StatementVisitor<ExecutionContext<'_>> for ScriptExecutor<'a> {
                         ctx.set_last_rowcount(0);
                         return Ok(StmtOutcome::Ok(None));
                     }
+                    if ctx.frame.script_tx.root_snapshot.is_none() && ctx.frame.trancount > 0 {
+                        ctx.frame.script_tx.pending_savepoint_rollback = Some(sp_name.clone());
+                        ctx.set_last_rowcount(0);
+                        return Ok(StmtOutcome::Ok(None));
+                    }
                 }
                 if let Some(root_snap) = ctx.frame.script_tx.root_snapshot.take() {
                     self.restore_transactional_tables(&root_snap, ctx)?;

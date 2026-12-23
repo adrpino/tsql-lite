@@ -76,4 +76,17 @@ impl TableRegistry for CatalogImpl {
             )))
         }
     }
+
+    fn reset_table_identities(&mut self, table_id: u32) -> Result<(), DbError> {
+        let table = self
+            .tables
+            .find_mut_by(|t| t.id == table_id, table_key)
+            .ok_or_else(|| DbError::object_not_found(format!("table ID {}", table_id)))?;
+        for col in &mut table.columns {
+            if let Some(identity) = &mut col.identity {
+                identity.current = identity.seed;
+            }
+        }
+        Ok(())
+    }
 }

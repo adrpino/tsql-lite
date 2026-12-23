@@ -3190,11 +3190,11 @@ async fn adversarial_multi_session_isolation_differential() {
     exec_tl(sid_a, "INSERT INTO ms_id (v) VALUES (100);").unwrap();
     run_sqlserver_batch_detailed(&mut sb, "INSERT INTO ms_id (v) VALUES (200);").await.unwrap();
     exec_tl(sid_b, "INSERT INTO ms_id (v) VALUES (200);").unwrap();
-    let ss_id_a = run_sqlserver_batch_detailed(&mut sa, "SELECT CAST(SCOPE_IDENTITY() AS INT);").await;
-    let tl_id_a = exec_tl(sid_a, "SELECT CAST(SCOPE_IDENTITY() AS INT);");
+    let ss_id_a = run_sqlserver_batch_detailed(&mut sa, "SELECT SCOPE_IDENTITY();").await;
+    let tl_id_a = exec_tl(sid_a, "SELECT SCOPE_IDENTITY();");
     check("scope_identity_isolated_session_a", ss_id_a, tl_id_a);
-    let ss_id_b = run_sqlserver_batch_detailed(&mut sb, "SELECT CAST(SCOPE_IDENTITY() AS INT);").await;
-    let tl_id_b = exec_tl(sid_b, "SELECT CAST(SCOPE_IDENTITY() AS INT);");
+    let ss_id_b = run_sqlserver_batch_detailed(&mut sb, "SELECT SCOPE_IDENTITY();").await;
+    let tl_id_b = exec_tl(sid_b, "SELECT SCOPE_IDENTITY();");
     check("scope_identity_isolated_session_b", ss_id_b, tl_id_b);
 
     let _ = run_sqlserver_batch_detailed(&mut sb, "USE master;").await;
@@ -4213,5 +4213,130 @@ fn adversarial_spatial_seq_syn_extprop_differential() {
         "SPATIAL / SEQUENCE / SYNONYM / EXTPROP MATRIX",
         SPATIAL_SEQ_SYN_EXTPROP_CASES,
         "tsql_lite_ssse",
+    ));
+}
+
+// ── Family 12: Verified parity gaps (v0.3.68) ────────────────────────────
+
+const VERIFIED_GAPS_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "scope_identity_is_numeric_38_0",
+        sql: "CREATE TABLE id_meta (id INT IDENTITY(1,1) PRIMARY KEY, v INT);
+              INSERT INTO id_meta (v) VALUES (10);
+              SELECT SQL_VARIANT_PROPERTY(SCOPE_IDENTITY(), 'BaseType'),
+                     SQL_VARIANT_PROPERTY(SCOPE_IDENTITY(), 'Precision'),
+                     SQL_VARIANT_PROPERTY(SCOPE_IDENTITY(), 'Scale');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "distinct_groupby_unprojected_orderby_msg_145",
+        sql: "CREATE TABLE g_d (grp INT, v INT);
+              INSERT INTO g_d VALUES (1,10),(2,20);
+              SELECT DISTINCT grp FROM g_d GROUP BY grp ORDER BY SUM(v) DESC;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "groupby_window_unprojected_orderby",
+        sql: "CREATE TABLE g_w (grp INT, v INT);
+              INSERT INTO g_w VALUES (1,10),(1,20),(2,5),(2,100),(3,15);
+              SELECT grp, ROW_NUMBER() OVER (ORDER BY grp) AS rn FROM g_w GROUP BY grp ORDER BY SUM(v) DESC;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "groupby_grouping_sets_unprojected_orderby",
+        sql: "CREATE TABLE g_gs (grp INT, sub INT, v INT);
+              INSERT INTO g_gs VALUES (1,1,10),(1,2,20),(2,1,5),(2,2,100),(3,1,15);
+              SELECT grp, sub FROM g_gs GROUP BY GROUPING SETS ((grp), (grp, sub)) ORDER BY SUM(v) DESC, grp, sub;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "scalar_subquery_2_cols_exec_catchable_116",
+        sql: "BEGIN TRY
+                  EXEC(N'SELECT (SELECT 1, 2)');
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER();
+              END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "scalar_subquery_2_cols_direct_uncatchable_116",
+        sql: "BEGIN TRY
+                  SELECT (SELECT 1, 2);
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER();
+              END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "raiserror_format_sev_state_msg",
+        sql: "BEGIN TRY
+                  RAISERROR(N'err %s=%d', 16, 7, N'x', 42);
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE();
+              END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "spatial_linestring_contains_within_intersects_buffer",
+        sql: "DECLARE @ls GEOMETRY = GEOMETRY::STGeomFromText('LINESTRING(0 0, 3 4)', 0);
+              DECLARE @p GEOMETRY = GEOMETRY::STGeomFromText('POINT(1 1)', 0);
+              DECLARE @poly GEOMETRY = GEOMETRY::STGeomFromText('POLYGON((0 0, 4 0, 4 3, 0 3, 0 0))', 0);
+              SELECT @ls.STLength(),
+                     @poly.STContains(@p),
+                     @p.STWithin(@poly),
+                     @poly.STIntersects(@p),
+                     ROUND(@p.STBuffer(1).STArea(), 2);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "xml_namespace_predicate_and_modify_attr",
+        sql: "DECLARE @x XML = '<root xmlns:n=\"urn:t\"><n:item id=\"1\">a</n:item><n:item id=\"2\">b</n:item></root>';
+              DECLARE @xa XML = '<r id=\"1\">x</r>';
+              SET @xa.modify('replace value of (/r/@id)[1] with \"99\"');
+              SELECT @x.value('declare namespace n=\"urn:t\"; (/root/n:item[@id=\"2\"])[1]', 'NVARCHAR(10)'),
+                     @xa.value('(/r/@id)[1]', 'INT');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "xml_schema_namespace_missing_msg_6314",
+        sql: "SELECT XML_SCHEMA_NAMESPACE(N'dbo', N'no_such_coll');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "collation_latin_digraphs_ss_ae",
+        sql: "SELECT CASE WHEN N'ss' COLLATE Latin1_General_CI_AS = N'ß' COLLATE Latin1_General_CI_AS THEN 1 ELSE 0 END,
+                     CASE WHEN N'ae' COLLATE Latin1_General_CI_AS = N'æ' COLLATE Latin1_General_CI_AS THEN 1 ELSE 0 END,
+                     CASE WHEN N'ss' COLLATE Latin1_General_BIN = N'ß' COLLATE Latin1_General_BIN THEN 1 ELSE 0 END;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "sequence_over_order_by_wrapped_exprs",
+        sql: "CREATE TABLE st_w (k INT PRIMARY KEY, name VARCHAR(10));
+              INSERT INTO st_w VALUES (3,'c'),(1,'a'),(2,'b');
+              CREATE SEQUENCE dbo.seq_w AS INT START WITH 100 INCREMENT BY 1;
+              SELECT CAST(NEXT VALUE FOR dbo.seq_w OVER (ORDER BY k) AS INT) AS s_cast, name FROM st_w ORDER BY name DESC;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "sequence_over_order_by_arithmetic_wrap",
+        sql: "CREATE TABLE st_w2 (k INT PRIMARY KEY, name VARCHAR(10));
+              INSERT INTO st_w2 VALUES (3,'c'),(1,'a'),(2,'b');
+              CREATE SEQUENCE dbo.seq_w2 AS INT START WITH 100 INCREMENT BY 1;
+              SELECT 1000 + NEXT VALUE FOR dbo.seq_w2 OVER (ORDER BY k) AS s_add, name FROM st_w2 ORDER BY name DESC;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_verified_gaps_v0368_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "VERIFIED PARITY GAPS (v0.3.68) MATRIX",
+        VERIFIED_GAPS_CASES,
+        "tsql_lite_vg68",
     ));
 }

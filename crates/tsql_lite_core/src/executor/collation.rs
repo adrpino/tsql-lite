@@ -101,6 +101,15 @@ pub(crate) fn strip_latin_accent(c: char) -> char {
     }
 }
 
+fn expand_latin_digraph(ch: char) -> Option<&'static str> {
+    match ch {
+        'ß' | 'ẞ' => Some("ss"),
+        'æ' | 'Æ' => Some("ae"),
+        'œ' | 'Œ' => Some("oe"),
+        _ => None,
+    }
+}
+
 pub(crate) fn fold_str(s: &str, flags: CollationFlags, trim_trailing_spaces: bool) -> String {
     let base = if trim_trailing_spaces {
         s.trim_end_matches(' ')
@@ -118,6 +127,12 @@ pub(crate) fn fold_str(s: &str, flags: CollationFlags, trim_trailing_spaces: boo
     for ch in base.chars() {
         if !flags.accent_sensitive && is_combining_diacritic(ch) {
             continue;
+        }
+        if !flags.case_sensitive {
+            if let Some(exp) = expand_latin_digraph(ch) {
+                out.push_str(exp);
+                continue;
+            }
         }
         let c = if flags.accent_sensitive {
             ch
@@ -183,4 +198,39 @@ pub(crate) fn compare_values_with_collation(
         return lf.cmp(&rf);
     }
     crate::executor::value_ops::compare_values(a, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ci_as_expands_latin_digraphs_while_bin_does_not() {
+        let ci_as = CollationFlags::parse_collation_name("Latin1_General_CI_AS");
+        let bin = CollationFlags::parse_collation_name("Latin1_General_BIN");
+        assert_eq!(
+            compare_values_with_collation(
+                &Value::NVarChar("ss".into()),
+                &Value::NVarChar("ß".into()),
+                ci_as
+            ),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_values_with_collation(
+                &Value::NVarChar("ae".into()),
+                &Value::NVarChar("æ".into()),
+                ci_as
+            ),
+            Ordering::Equal
+        );
+        assert_ne!(
+            compare_values_with_collation(
+                &Value::NVarChar("ss".into()),
+                &Value::NVarChar("ß".into()),
+                bin
+            ),
+            Ordering::Equal
+        );
+    }
 }

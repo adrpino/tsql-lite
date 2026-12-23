@@ -86,22 +86,81 @@ fn with_row_sequence_cache<T>(
     out
 }
 
-fn collect_ordered_sequences(
-    projection: &[SelectItem],
-) -> Vec<(&crate::ast::ObjectName, &[crate::ast::OrderByExpr])> {
-    let mut out = Vec::new();
-    for item in projection {
-        if let Expr::NextValueFor {
+fn visit_next_value_expr<'a>(
+    expr: &'a Expr,
+    out: &mut Vec<(&'a crate::ast::ObjectName, &'a [crate::ast::OrderByExpr])>,
+) -> bool {
+    match expr {
+        Expr::NextValueFor {
             sequence_name,
             over_order_by,
-        } = &item.expr
-        {
+        } => {
             if !over_order_by.is_empty() {
                 out.push((sequence_name.as_ref(), over_order_by.as_slice()));
             }
+            true
+        }
+        Expr::Binary { left, right, .. } => {
+            let l = visit_next_value_expr(left, out);
+            let r = visit_next_value_expr(right, out);
+            l || r
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::TryCast { expr, .. }
+        | Expr::Convert { expr, .. }
+        | Expr::TryConvert { expr, .. } => visit_next_value_expr(expr, out),
+        Expr::FunctionCall { args, .. } => {
+            let mut found = false;
+            for a in args {
+                if visit_next_value_expr(a, out) {
+                    found = true;
+                }
+            }
+            found
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_result,
+        } => {
+            let mut found = operand
+                .as_deref()
+                .is_some_and(|e| visit_next_value_expr(e, out));
+            for wc in when_clauses {
+                if visit_next_value_expr(&wc.condition, out) {
+                    found = true;
+                }
+                if visit_next_value_expr(&wc.result, out) {
+                    found = true;
+                }
+            }
+            if else_result
+                .as_deref()
+                .is_some_and(|e| visit_next_value_expr(e, out))
+            {
+                found = true;
+            }
+            found
+        }
+        _ => false,
+    }
+}
+
+fn collect_ordered_sequences(
+    projection: &[SelectItem],
+) -> (
+    Vec<(&crate::ast::ObjectName, &[crate::ast::OrderByExpr])>,
+    bool,
+) {
+    let mut ordered = Vec::new();
+    let mut any_next_value = false;
+    for item in projection {
+        if visit_next_value_expr(&item.expr, &mut ordered) {
+            any_next_value = true;
         }
     }
-    out
+    (ordered, any_next_value)
 }
 
 fn sort_indices_by_order_by(
@@ -137,16 +196,15 @@ fn precompute_ordered_sequences(
     catalog: &dyn Catalog,
     storage: &dyn Storage,
     clock: &dyn Clock,
-    projection: &[SelectItem],
+    ordered_seqs: &[(&crate::ast::ObjectName, &[crate::ast::OrderByExpr])],
     rows: &[JoinedRow],
     ctx: &mut ExecutionContext,
 ) -> Result<Vec<PrecomputedSequence>, DbError> {
-    let ordered_seqs = collect_ordered_sequences(projection);
     if ordered_seqs.is_empty() {
         return Ok(Vec::new());
     }
     let mut cols: Vec<PrecomputedSequence> = Vec::with_capacity(ordered_seqs.len());
-    for (seq_name, order_by) in ordered_seqs {
+    for &(seq_name, order_by) in ordered_seqs {
         let schema = seq_name.schema_or_dbo();
         if cols.iter().any(|c| {
             c.schema.eq_ignore_ascii_case(schema) && c.name.eq_ignore_ascii_case(&seq_name.name)
@@ -215,18 +273,15 @@ pub(crate) fn project_flat_rows(
     ctx: &mut ExecutionContext,
 ) -> Result<Vec<Vec<Value>>, DbError> {
     let masked_rows = crate::executor::masking::apply_dynamic_masking_to_rows(catalog, ctx, rows);
-    let precomputed =
-        precompute_ordered_sequences(catalog, storage, clock, projection, &masked_rows, ctx)?;
-    let has_next_value = !precomputed.is_empty()
-        || projection
-            .iter()
-            .any(|item| expr_contains_next_value(&item.expr));
+    let (ordered_seqs, has_next_value) = collect_ordered_sequences(projection);
     if !has_next_value {
         return masked_rows
             .iter()
             .map(|row| project_single_row(catalog, storage, clock, projection, row, ctx))
             .collect();
     }
+    let precomputed =
+        precompute_ordered_sequences(catalog, storage, clock, &ordered_seqs, &masked_rows, ctx)?;
     masked_rows
         .iter()
         .enumerate()
@@ -237,33 +292,6 @@ pub(crate) fn project_flat_rows(
             })
         })
         .collect()
-}
-
-fn expr_contains_next_value(expr: &Expr) -> bool {
-    match expr {
-        Expr::NextValueFor { .. } => true,
-        Expr::Binary { left, right, .. } => {
-            expr_contains_next_value(left) || expr_contains_next_value(right)
-        }
-        Expr::Unary { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::TryCast { expr, .. }
-        | Expr::Convert { expr, .. }
-        | Expr::TryConvert { expr, .. } => expr_contains_next_value(expr),
-        Expr::FunctionCall { args, .. } => args.iter().any(expr_contains_next_value),
-        Expr::Case {
-            operand,
-            when_clauses,
-            else_result,
-        } => {
-            operand.as_deref().is_some_and(expr_contains_next_value)
-                || when_clauses.iter().any(|wc| {
-                    expr_contains_next_value(&wc.condition) || expr_contains_next_value(&wc.result)
-                })
-                || else_result.as_deref().is_some_and(expr_contains_next_value)
-        }
-        _ => false,
-    }
 }
 
 fn derive_types_from_rows(rows: &[Vec<Value>], col_count: usize) -> Vec<Option<DataType>> {

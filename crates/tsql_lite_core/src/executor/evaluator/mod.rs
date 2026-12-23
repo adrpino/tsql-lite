@@ -768,11 +768,81 @@ fn eval_at_time_zone(dt_val: Value, tz_name: &str) -> Result<Value, DbError> {
     }
 }
 
-fn extract_xml_target_tag(raw: &str) -> &str {
+fn strip_xquery_prolog(xpath: &str) -> &str {
+    let mut cur = xpath.trim();
+    loop {
+        let lower_prefix = cur.len() >= 17 && cur[..17].eq_ignore_ascii_case("declare namespace");
+        let default_prefix = cur.len() >= 25
+            && cur[..25].eq_ignore_ascii_case("declare default element");
+        if !lower_prefix && !default_prefix {
+            return cur;
+        }
+        let Some(semi) = cur.find(';') else {
+            return cur;
+        };
+        cur = cur[semi + 1..].trim();
+    }
+}
+
+fn replace_xml_attribute_value(xml: &str, elem_tag: &str, attr_name: &str, new_val: &str) -> String {
+    let needle = format!("{}=\"", attr_name);
+    let open_prefix = if elem_tag.is_empty() {
+        String::new()
+    } else {
+        format!("<{}", elem_tag)
+    };
+    let mut cursor = 0usize;
+    while cursor < xml.len() {
+        let start = if open_prefix.is_empty() {
+            cursor
+        } else {
+            let Some(rel) = xml[cursor..].find(&open_prefix) else {
+                break;
+            };
+            let s = cursor + rel;
+            let after = s + open_prefix.len();
+            if !matches!(
+                xml.as_bytes().get(after).copied(),
+                Some(b'>') | Some(b'/') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')
+            ) {
+                cursor = after;
+                continue;
+            }
+            s
+        };
+        let Some(gt_rel) = xml[start..].find('>') else {
+            break;
+        };
+        let gt_idx = start + gt_rel;
+        let open_tag = &xml[start..=gt_idx];
+        if let Some(attr_rel) = open_tag.find(&needle) {
+            let val_start = start + attr_rel + needle.len();
+            if let Some(quote_rel) = xml[val_start..=gt_idx].find('"') {
+                let val_end = val_start + quote_rel;
+                let mut out = String::with_capacity(xml.len() + new_val.len());
+                out.push_str(&xml[..val_start]);
+                out.push_str(new_val);
+                out.push_str(&xml[val_end..]);
+                return out;
+            }
+        }
+        cursor = gt_idx + 1;
+    }
+    xml.to_string()
+}
+
+fn extract_xml_replace_target(raw: &str) -> (&str, Option<&str>) {
     let no_idx = raw.split('[').next().unwrap_or(raw).trim();
     let unwrapped = strip_outer_parens(no_idx).trim();
+    if let Some((parent, last)) = unwrapped.rsplit_once("/@") {
+        let elem = parent.rsplit('/').next().unwrap_or("").trim();
+        return (elem, Some(last.trim()));
+    }
+    if let Some(attr) = unwrapped.strip_prefix('@') {
+        return ("", Some(attr.trim()));
+    }
     let no_text = unwrapped.strip_suffix("/text()").unwrap_or(unwrapped);
-    no_text.rsplit('/').next().unwrap_or("").trim()
+    (no_text.rsplit('/').next().unwrap_or("").trim(), None)
 }
 
 fn replace_xml_element_text(xml: &str, tag: &str, new_val: &str) -> String {
@@ -822,23 +892,27 @@ fn eval_xml_modify(xml: &str, dml: &str, injected: Option<&str>) -> String {
 
     // Handle `delete (/Root/Child)[1]` or `delete /Root/Child`
     if lower.starts_with("delete ") {
-        let target_tag = extract_xml_target_tag(&trimmed["delete ".len()..]);
+        let (target_tag, _) = extract_xml_replace_target(&trimmed["delete ".len()..]);
         if !target_tag.is_empty() {
             return remove_xml_elements_by_tag(xml, target_tag);
         }
         return xml.to_string();
     }
 
-    // Handle `replace value of (/Root/Child/text())[1] with "val"` (or `sql:variable(...)`)
+    // Handle `replace value of (/Root/Child/text())[1] with "val"` or `(/Root/@attr)[1]`
     if lower.starts_with("replace value of ") {
         if let Some(with_pos) = lower.rfind(" with ") {
-            let target_tag = extract_xml_target_tag(&trimmed["replace value of ".len()..with_pos]);
+            let (target_tag, attr_opt) =
+                extract_xml_replace_target(&trimmed["replace value of ".len()..with_pos]);
             let rhs = trimmed[with_pos + " with ".len()..].trim();
             let new_val = if let Some(inj) = injected {
                 inj
             } else {
                 rhs.trim_matches('"').trim_matches('\'')
             };
+            if let Some(attr_name) = attr_opt {
+                return replace_xml_attribute_value(xml, target_tag, attr_name, new_val);
+            }
             if !target_tag.is_empty() {
                 return replace_xml_element_text(xml, target_tag, new_val);
             }
@@ -864,7 +938,7 @@ fn eval_xml_modify(xml: &str, dml: &str, injected: Option<&str>) -> String {
                 };
                 frag.to_string()
             };
-            let target_tag = extract_xml_target_tag(&trimmed[into_pos + " into ".len()..]);
+            let (target_tag, _) = extract_xml_replace_target(&trimmed[into_pos + " into ".len()..]);
             if !target_tag.is_empty() && !fragment.is_empty() {
                 if as_first {
                     let open_prefix = format!("<{}", target_tag);
@@ -1244,50 +1318,43 @@ pub(crate) fn eval_xml_query(xml: &str, xpath: &str) -> String {
 }
 
 fn eval_xml_value(xml: &str, xpath: &str) -> Option<String> {
-    let trimmed = xpath.trim();
+    let trimmed = strip_xquery_prolog(xpath);
     if trimmed == "." || trimmed == "text()" || trimmed == "(./text())[1]" || trimmed == "(.)[1]" {
         return Some(strip_xml_tags(xml));
     }
 
-    // Parse optional trailing `[N]` 1-based ordinal index and outer parens.
+    // Parse optional trailing `[N]` 1-based ordinal index (only when digits, not a predicate).
     let (path_body, ordinal) = if let Some(lb) = trimmed.rfind('[') {
         if let Some(rb) = trimmed[lb..].find(']') {
-            let idx = trimmed[lb + 1..lb + rb]
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .unwrap_or(1);
-            (&trimmed[..lb], idx.max(1))
+            let inside = trimmed[lb + 1..lb + rb].trim();
+            let after_rb = trimmed[lb + rb + 1..].trim();
+            if after_rb.is_empty() {
+                if let Ok(idx) = inside.parse::<usize>() {
+                    (&trimmed[..lb], idx.max(1))
+                } else {
+                    (trimmed, 1)
+                }
+            } else {
+                (trimmed, 1)
+            }
         } else {
             (trimmed, 1)
         }
     } else {
         (trimmed, 1)
     };
-    let clean_path = strip_outer_parens(path_body).trim_start_matches('/');
+    let clean_path = strip_outer_parens(path_body).trim();
+    let clean_path = clean_path.strip_suffix("/text()").unwrap_or(clean_path);
 
-    let segments: Vec<&str> = clean_path
-        .split('/')
-        .map(|s| s.split('[').next().unwrap_or(s).trim())
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("text()") && *s != ".")
-        .collect();
-    if segments.is_empty() {
-        return Some(strip_xml_tags(xml));
-    }
-
-    let (elem_segments, attr_name) = if let Some(last) = segments.last() {
-        if let Some(attr) = last.strip_prefix('@') {
-            (&segments[..segments.len() - 1], Some(attr))
-        } else {
-            (segments.as_slice(), None)
-        }
+    let (elem_path, attr_name) = if let Some((parent, attr)) = clean_path.rsplit_once("/@") {
+        (parent.trim(), Some(attr.trim()))
+    } else if let Some(attr) = clean_path.strip_prefix('@') {
+        ("", Some(attr.trim()))
     } else {
-        (segments.as_slice(), None)
+        (clean_path, None)
     };
 
-    // If only `@attr` was requested (e.g. `.value('@id', 'INT')` on a `.nodes()` fragment),
-    // read directly from the root element's opening tag.
-    if elem_segments.is_empty() {
+    if elem_path.is_empty() {
         if let Some(attr) = attr_name {
             let open_tag = xml.find('>').map(|gt| &xml[..=gt]).unwrap_or(xml);
             return extract_xml_attr(open_tag, attr);
@@ -1295,28 +1362,13 @@ fn eval_xml_value(xml: &str, xpath: &str) -> Option<String> {
         return Some(strip_xml_tags(xml));
     }
 
-    // Walk element path segments in order, narrowing slice to the matching element.
-    let mut slice = xml;
-    let mut matched_open_tag = "";
-    let mut matched_inner = "";
-    for (seg_idx, tag) in elem_segments.iter().enumerate() {
-        let target_ord = if seg_idx + 1 == elem_segments.len() {
-            ordinal
-        } else {
-            1
-        };
-        let matches = find_matching_xml_elements(slice, tag);
-        let &(_, elem_open, elem_inner) = matches.get(target_ord - 1)?;
-        matched_open_tag = elem_open;
-        matched_inner = elem_inner;
-        slice = elem_inner;
-    }
-
+    let nodes = eval_xml_nodes(xml, elem_path);
+    let node = nodes.get(ordinal - 1)?;
     if let Some(attr) = attr_name {
-        return extract_xml_attr(matched_open_tag, attr);
+        let open_tag = node.find('>').map(|gt| &node[..=gt]).unwrap_or(node);
+        return extract_xml_attr(open_tag, attr);
     }
-
-    Some(strip_xml_tags(matched_inner))
+    Some(strip_xml_tags(node))
 }
 
 fn parse_xml_value_target_type(sql_type: &str) -> crate::types::DataType {
@@ -1351,9 +1403,10 @@ mod xml_modify_tests {
 
     #[test]
     fn extract_target_tag_handles_parens_index_and_text() {
-        assert_eq!(extract_xml_target_tag("(/r/a)[1]"), "a");
-        assert_eq!(extract_xml_target_tag("(/r/a/text())[1]"), "a");
-        assert_eq!(extract_xml_target_tag("/r/b"), "b");
+        assert_eq!(extract_xml_replace_target("(/r/a)[1]"), ("a", None));
+        assert_eq!(extract_xml_replace_target("(/r/a/text())[1]"), ("a", None));
+        assert_eq!(extract_xml_replace_target("/r/b"), ("b", None));
+        assert_eq!(extract_xml_replace_target("(/r/@id)[1]"), ("r", Some("id")));
     }
 
     #[test]
@@ -1371,6 +1424,19 @@ mod xml_modify_tests {
         assert_eq!(
             eval_xml_modify("<r><ab>keep</ab><a/></r>", "replace value of (/r/a/text())[1] with \"x\"", None),
             "<r><ab>keep</ab><a>x</a></r>"
+        );
+        assert_eq!(
+            eval_xml_modify("<r id=\"1\">x</r>", "replace value of (/r/@id)[1] with \"99\"", None),
+            "<r id=\"99\">x</r>"
+        );
+    }
+
+    #[test]
+    fn xml_value_handles_namespace_prolog_and_attribute_predicate() {
+        let xml = "<root xmlns:n=\"urn:t\"><n:item id=\"1\">a</n:item><n:item id=\"2\">b</n:item></root>";
+        assert_eq!(
+            eval_xml_value(xml, "declare namespace n=\"urn:t\"; (/root/n:item[@id=\"2\"])[1]").as_deref(),
+            Some("b")
         );
     }
 }

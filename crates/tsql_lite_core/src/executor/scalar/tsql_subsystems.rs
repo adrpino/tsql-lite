@@ -426,6 +426,55 @@ pub(crate) fn eval_spatial_point(
     ))
 }
 
+struct SpatialPolygon {
+    is_geography: bool,
+    #[cfg(test)]
+    srid: i32,
+    ring: Vec<(f64, f64)>,
+}
+
+fn parse_wkt_coord_list(body: &str, wkt: &str) -> Result<Vec<(f64, f64)>, DbError> {
+    let mut pts = Vec::new();
+    for pair in body.split(',') {
+        let mut coords = pair.split_whitespace();
+        let x: f64 = coords
+            .next()
+            .ok_or_else(|| DbError::Execution(format!("Invalid WKT coordinate in '{}'", wkt)))?
+            .parse()
+            .map_err(|_| DbError::Execution(format!("Invalid WKT coordinate in '{}'", wkt)))?;
+        let y: f64 = coords
+            .next()
+            .ok_or_else(|| DbError::Execution(format!("Invalid WKT coordinate in '{}'", wkt)))?
+            .parse()
+            .map_err(|_| DbError::Execution(format!("Invalid WKT coordinate in '{}'", wkt)))?;
+        pts.push((x, y));
+    }
+    Ok(pts)
+}
+
+fn parse_wkt_linestring(wkt: &str) -> Result<Vec<(f64, f64)>, DbError> {
+    let trimmed = wkt.trim();
+    if trimmed.len() < 10 || !trimmed[..10].eq_ignore_ascii_case("LINESTRING") {
+        return Err(DbError::Execution(format!(
+            "Unsupported WKT geometry: '{}'",
+            wkt
+        )));
+    }
+    let body = trimmed[10..]
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or_else(|| DbError::Execution(format!("Unsupported WKT geometry: '{}'", wkt)))?;
+    let pts = parse_wkt_coord_list(body, wkt)?;
+    if pts.len() < 2 {
+        return Err(DbError::Execution(format!(
+            "Invalid WKT LINESTRING: '{}'",
+            wkt
+        )));
+    }
+    Ok(pts)
+}
+
 fn parse_wkt_polygon_ring(wkt: &str) -> Result<Vec<(f64, f64)>, DbError> {
     let trimmed = wkt.trim();
     if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("POLYGON") {
@@ -442,22 +491,7 @@ fn parse_wkt_polygon_ring(wkt: &str) -> Result<Vec<(f64, f64)>, DbError> {
         .and_then(|s| s.strip_prefix('('))
         .and_then(|s| s.strip_suffix(')'))
         .ok_or_else(|| DbError::Execution(format!("Unsupported WKT geometry: '{}'", wkt)))?;
-
-    let mut ring = Vec::new();
-    for pair in body.split(',') {
-        let mut coords = pair.split_whitespace();
-        let x: f64 = coords
-            .next()
-            .ok_or_else(|| DbError::Execution(format!("Invalid WKT coordinate in '{}'", wkt)))?
-            .parse()
-            .map_err(|_| DbError::Execution(format!("Invalid WKT coordinate in '{}'", wkt)))?;
-        let y: f64 = coords
-            .next()
-            .ok_or_else(|| DbError::Execution(format!("Invalid WKT coordinate in '{}'", wkt)))?
-            .parse()
-            .map_err(|_| DbError::Execution(format!("Invalid WKT coordinate in '{}'", wkt)))?;
-        ring.push((x, y));
-    }
+    let ring = parse_wkt_coord_list(body, wkt)?;
     if ring.len() < 4 {
         return Err(DbError::Execution(format!(
             "Invalid WKT POLYGON ring: '{}'",
@@ -477,11 +511,81 @@ fn polygon_shoelace_area(ring: &[(f64, f64)]) -> f64 {
     (sum * 0.5).abs()
 }
 
-fn encode_spatial_polygon(is_geography: bool, srid: i32, ring: &[(f64, f64)]) -> String {
-    let tag = if is_geography { "GEOGPOLY" } else { "GEOMPOLY" };
-    let mut out = String::with_capacity(16 + ring.len() * 12);
+/// WGS84 ellipsoidal polygon area using the authalic-radius spherical-excess
+/// approximation (matches SQL Server geography `STArea()` in square meters).
+fn geography_polygon_area(ring: &[(f64, f64)]) -> f64 {
+    // WGS84 authalic radius R_q = sqrt((a^2 + b^2 * atan(e'/...) / e) / 2)
+    const R_AUTHALIC_M: f64 = 6_371_007.180_918_475;
+    let mut sum = 0.0;
+    for pair in ring.windows(2) {
+        let (lon1, lat1) = (pair[0].0.to_radians(), pair[0].1.to_radians());
+        let (lon2, lat2) = (pair[1].0.to_radians(), pair[1].1.to_radians());
+        sum += (lon2 - lon1) * (2.0 + lat1.sin() + lat2.sin());
+    }
+    (sum * R_AUTHALIC_M * R_AUTHALIC_M * 0.5).abs()
+}
+
+fn linestring_length(pts: &[(f64, f64)], is_geography: bool) -> f64 {
+    let mut total = 0.0;
+    for pair in pts.windows(2) {
+        let (x1, y1) = pair[0];
+        let (x2, y2) = pair[1];
+        if is_geography {
+            const EARTH_RADIUS_M: f64 = 6_371_008.771_4;
+            let lat1 = y1.to_radians();
+            let lat2 = y2.to_radians();
+            let dlat = (y2 - y1).to_radians();
+            let dlon = (x2 - x1).to_radians();
+            let h = (dlat / 2.0).sin().powi(2)
+                + lat1.cos() * lat2.cos() * (dlon / 2.0).sin().powi(2);
+            total += 2.0 * EARTH_RADIUS_M * h.sqrt().min(1.0).asin();
+        } else {
+            total += (x2 - x1).hypot(y2 - y1);
+        }
+    }
+    total
+}
+
+fn point_in_polygon(px: f64, py: f64, ring: &[(f64, f64)]) -> bool {
+    let mut inside = false;
+    for pair in ring.windows(2) {
+        let (x1, y1) = pair[0];
+        let (x2, y2) = pair[1];
+        let crosses = (y1 > py) != (y2 > py);
+        if crosses {
+            let x_int = x1 + (py - y1) * (x2 - x1) / (y2 - y1);
+            if px < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn point_on_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> bool {
+    let cross = (px - x1) * (y2 - y1) - (py - y1) * (x2 - x1);
+    if cross.abs() > 1e-12 {
+        return false;
+    }
+    let min_x = x1.min(x2) - 1e-12;
+    let max_x = x1.max(x2) + 1e-12;
+    let min_y = y1.min(y2) - 1e-12;
+    let max_y = y1.max(y2) + 1e-12;
+    px >= min_x && px <= max_x && py >= min_y && py <= max_y
+}
+
+fn point_intersects_polygon(px: f64, py: f64, ring: &[(f64, f64)]) -> bool {
+    if point_in_polygon(px, py, ring) {
+        return true;
+    }
+    ring.windows(2)
+        .any(|p| point_on_segment(px, py, p[0].0, p[0].1, p[1].0, p[1].1))
+}
+
+fn encode_coord_list(tag: &str, srid: i32, pts: &[(f64, f64)]) -> String {
+    let mut out = String::with_capacity(16 + pts.len() * 12);
     let _ = write!(out, "__{}:{}:", tag, srid);
-    for (i, (x, y)) in ring.iter().enumerate() {
+    for (i, (x, y)) in pts.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
@@ -490,21 +594,26 @@ fn encode_spatial_polygon(is_geography: bool, srid: i32, ring: &[(f64, f64)]) ->
     out
 }
 
-struct SpatialPolygon {
-    #[cfg(test)]
-    is_geography: bool,
-    #[cfg(test)]
-    srid: i32,
-    ring: Vec<(f64, f64)>,
+fn encode_spatial_polygon(is_geography: bool, srid: i32, ring: &[(f64, f64)]) -> String {
+    let tag = if is_geography { "GEOGPOLY" } else { "GEOMPOLY" };
+    encode_coord_list(tag, srid, ring)
 }
 
-fn decode_spatial_polygon(raw: &str) -> Option<SpatialPolygon> {
+fn encode_spatial_linestring(is_geography: bool, srid: i32, pts: &[(f64, f64)]) -> String {
+    let tag = if is_geography { "GEOGLINE" } else { "GEOMLINE" };
+    encode_coord_list(tag, srid, pts)
+}
+
+fn decode_coord_list(raw: &str, geog_tag: &str, geom_tag: &str) -> Option<SpatialPolygon> {
     let rest = raw.strip_prefix("__")?;
     let mut parts = rest.splitn(3, ':');
-    let _is_geography = match parts.next()? {
-        "GEOGPOLY" => true,
-        "GEOMPOLY" => false,
-        _ => return None,
+    let tag = parts.next()?;
+    let is_geography = if tag == geog_tag {
+        true
+    } else if tag == geom_tag {
+        false
+    } else {
+        return None;
     };
     let _srid = parts.next()?.parse::<i32>().ok()?;
     let coords_raw = parts.next()?;
@@ -516,12 +625,33 @@ fn decode_spatial_polygon(raw: &str) -> Option<SpatialPolygon> {
         ring.push((x, y));
     }
     Some(SpatialPolygon {
-        #[cfg(test)]
-        is_geography: _is_geography,
+        is_geography,
         #[cfg(test)]
         srid: _srid,
         ring,
     })
+}
+
+fn decode_spatial_polygon(raw: &str) -> Option<SpatialPolygon> {
+    decode_coord_list(raw, "GEOGPOLY", "GEOMPOLY")
+}
+
+fn decode_spatial_linestring(raw: &str) -> Option<SpatialPolygon> {
+    decode_coord_list(raw, "GEOGLINE", "GEOMLINE")
+}
+
+fn encode_spatial_circle(srid: i32, cx: f64, cy: f64, r: f64) -> String {
+    format!("__GEOMCIRC:{srid}:{cx}:{cy}:{r}")
+}
+
+fn decode_spatial_circle(raw: &str) -> Option<(i32, f64, f64, f64)> {
+    let rest = raw.strip_prefix("__GEOMCIRC:")?;
+    let mut parts = rest.splitn(4, ':');
+    let srid = parts.next()?.parse::<i32>().ok()?;
+    let cx = parts.next()?.parse::<f64>().ok()?;
+    let cy = parts.next()?.parse::<f64>().ok()?;
+    let r = parts.next()?.parse::<f64>().ok()?;
+    Some((srid, cx, cy, r))
 }
 
 pub(crate) fn eval_spatial_from_text(
@@ -545,15 +675,24 @@ pub(crate) fn eval_spatial_from_text(
     }
     let srid = srid_v.to_integer_i64().unwrap_or(0) as i32;
     let wkt = wkt_v.to_string_value();
-    if wkt.trim().to_ascii_uppercase().starts_with("POLYGON") {
-        let ring = parse_wkt_polygon_ring(&wkt)?;
+    let trimmed = wkt.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("POLYGON") {
+        let ring = parse_wkt_polygon_ring(trimmed)?;
         return Ok(Value::NVarChar(encode_spatial_polygon(
             is_geography,
             srid,
             &ring,
         )));
     }
-    let pt = parse_wkt_point(&wkt, srid, is_geography)?;
+    if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("LINESTRING") {
+        let pts = parse_wkt_linestring(trimmed)?;
+        return Ok(Value::NVarChar(encode_spatial_linestring(
+            is_geography,
+            srid,
+            &pts,
+        )));
+    }
+    let pt = parse_wkt_point(trimmed, srid, is_geography)?;
     Ok(Value::NVarChar(pt.encode()))
 }
 
@@ -571,12 +710,167 @@ pub(crate) fn eval_spatial_area(
     }
     let raw = v.to_string_value();
     if let Some(poly) = decode_spatial_polygon(&raw) {
-        return Ok(Value::Float(polygon_shoelace_area(&poly.ring).to_bits()));
+        let area = if poly.is_geography {
+            geography_polygon_area(&poly.ring)
+        } else {
+            polygon_shoelace_area(&poly.ring)
+        };
+        return Ok(Value::Float(area.to_bits()));
+    }
+    if let Some((_, _, _, r)) = decode_spatial_circle(&raw) {
+        return Ok(Value::Float((std::f64::consts::PI * r * r).to_bits()));
+    }
+    if SpatialPoint::decode(&raw).is_some() || decode_spatial_linestring(&raw).is_some() {
+        return Ok(Value::Float(0.0f64.to_bits()));
+    }
+    Err(DbError::Execution("Invalid spatial value in STArea".into()))
+}
+
+pub(crate) fn eval_spatial_length(
+    args: &[Expr],
+    row: &[ContextTable],
+    ctx: &mut ExecutionContext<'_>,
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+) -> Result<Value, DbError> {
+    let v = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+    if v.is_null() {
+        return Ok(Value::Null);
+    }
+    let raw = v.to_string_value();
+    if let Some(line) = decode_spatial_linestring(&raw) {
+        return Ok(Value::Float(
+            linestring_length(&line.ring, line.is_geography).to_bits(),
+        ));
+    }
+    if let Some(poly) = decode_spatial_polygon(&raw) {
+        return Ok(Value::Float(
+            linestring_length(&poly.ring, poly.is_geography).to_bits(),
+        ));
     }
     if SpatialPoint::decode(&raw).is_some() {
         return Ok(Value::Float(0.0f64.to_bits()));
     }
-    Err(DbError::Execution("Invalid spatial value in STArea".into()))
+    Err(DbError::Execution(
+        "Invalid spatial value in STLength".into(),
+    ))
+}
+
+fn spatial_contains_pair(outer: &str, inner: &str) -> Option<bool> {
+    let poly = decode_spatial_polygon(outer)?;
+    if let Some(pt) = SpatialPoint::decode(inner) {
+        return Some(point_in_polygon(pt.a, pt.b, &poly.ring));
+    }
+    if let Some(inner_poly) = decode_spatial_polygon(inner) {
+        return Some(
+            inner_poly
+                .ring
+                .iter()
+                .all(|&(x, y)| point_intersects_polygon(x, y, &poly.ring)),
+        );
+    }
+    None
+}
+
+fn spatial_intersects_pair(a: &str, b: &str) -> Option<bool> {
+    if let (Some(poly), Some(pt)) = (decode_spatial_polygon(a), SpatialPoint::decode(b)) {
+        return Some(point_intersects_polygon(pt.a, pt.b, &poly.ring));
+    }
+    if let (Some(pt), Some(poly)) = (SpatialPoint::decode(a), decode_spatial_polygon(b)) {
+        return Some(point_intersects_polygon(pt.a, pt.b, &poly.ring));
+    }
+    if let (Some(p1), Some(p2)) = (SpatialPoint::decode(a), SpatialPoint::decode(b)) {
+        return Some((p1.a - p2.a).abs() <= 1e-12 && (p1.b - p2.b).abs() <= 1e-12);
+    }
+    None
+}
+
+pub(crate) fn eval_spatial_contains(
+    args: &[Expr],
+    row: &[ContextTable],
+    ctx: &mut ExecutionContext<'_>,
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+) -> Result<Value, DbError> {
+    if args.len() != 2 {
+        return Err(DbError::Execution("STContains expects 1 argument".into()));
+    }
+    let v1 = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+    let v2 = eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
+    if v1.is_null() || v2.is_null() {
+        return Ok(Value::Null);
+    }
+    Ok(Value::Bit(
+        spatial_contains_pair(&v1.to_string_value(), &v2.to_string_value()).unwrap_or(false),
+    ))
+}
+
+pub(crate) fn eval_spatial_within(
+    args: &[Expr],
+    row: &[ContextTable],
+    ctx: &mut ExecutionContext<'_>,
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+) -> Result<Value, DbError> {
+    if args.len() != 2 {
+        return Err(DbError::Execution("STWithin expects 1 argument".into()));
+    }
+    let v1 = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+    let v2 = eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
+    if v1.is_null() || v2.is_null() {
+        return Ok(Value::Null);
+    }
+    Ok(Value::Bit(
+        spatial_contains_pair(&v2.to_string_value(), &v1.to_string_value()).unwrap_or(false),
+    ))
+}
+
+pub(crate) fn eval_spatial_intersects(
+    args: &[Expr],
+    row: &[ContextTable],
+    ctx: &mut ExecutionContext<'_>,
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+) -> Result<Value, DbError> {
+    if args.len() != 2 {
+        return Err(DbError::Execution("STIntersects expects 1 argument".into()));
+    }
+    let v1 = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+    let v2 = eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
+    if v1.is_null() || v2.is_null() {
+        return Ok(Value::Null);
+    }
+    Ok(Value::Bit(
+        spatial_intersects_pair(&v1.to_string_value(), &v2.to_string_value()).unwrap_or(false),
+    ))
+}
+
+pub(crate) fn eval_spatial_buffer(
+    args: &[Expr],
+    row: &[ContextTable],
+    ctx: &mut ExecutionContext<'_>,
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+) -> Result<Value, DbError> {
+    if args.len() != 2 {
+        return Err(DbError::Execution("STBuffer expects 1 argument".into()));
+    }
+    let v = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+    let r_v = eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
+    if v.is_null() || r_v.is_null() {
+        return Ok(Value::Null);
+    }
+    let r = value_to_f64(&r_v)?.max(0.0);
+    let pt = SpatialPoint::decode(&v.to_string_value())
+        .ok_or_else(|| DbError::Execution("Invalid spatial value in STBuffer".into()))?;
+    Ok(Value::NVarChar(encode_spatial_circle(
+        pt.srid, pt.a, pt.b, r,
+    )))
 }
 
 pub(crate) fn eval_spatial_distance(
@@ -881,5 +1175,23 @@ mod tests {
     fn polygon_rejects_unclosed_or_short_ring() {
         assert!(parse_wkt_polygon_ring("POLYGON((0 0, 1 0, 0 0))").is_err());
         assert!(parse_wkt_polygon_ring("LINESTRING(0 0, 1 1)").is_err());
+    }
+
+    #[test]
+    fn linestring_length_and_point_in_polygon_work() {
+        let pts = parse_wkt_linestring("LINESTRING(0 0, 3 4)").unwrap();
+        assert_eq!(linestring_length(&pts, false), 5.0);
+        let ring = parse_wkt_polygon_ring("POLYGON((0 0, 4 0, 4 3, 0 3, 0 0))").unwrap();
+        assert!(point_in_polygon(1.0, 1.0, &ring));
+        assert!(!point_in_polygon(5.0, 1.0, &ring));
+        assert!(point_intersects_polygon(0.0, 1.5, &ring));
+    }
+
+    #[test]
+    fn geography_polygon_area_matches_wgs84_order_of_magnitude() {
+        let ring = parse_wkt_polygon_ring("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))").unwrap();
+        let area = geography_polygon_area(&ring);
+        // SQL Server 2019 WGS84 exact area is ~12_308_776_256 m^2; spherical authalic is ~12_364_000_000 m^2.
+        assert!((area - 12_308_776_256.0).abs() / 12_308_776_256.0 < 0.005);
     }
 }

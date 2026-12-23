@@ -19,7 +19,7 @@ fn test_state_restoration_on_savepoint_rollback() {
 
     let r = engine.query("SELECT @x, SCOPE_IDENTITY()").unwrap();
     assert_eq!(r.rows[0][0], Value::Int(20));
-    assert_eq!(r.rows[0][1], Value::BigInt(1));
+    assert_eq!(r.rows[0][1], Value::Decimal(1, 0));
 
     // 4. Save transaction
     engine.exec("SAVE TRANSACTION sp1").unwrap();
@@ -30,7 +30,7 @@ fn test_state_restoration_on_savepoint_rollback() {
 
     let r = engine.query("SELECT @x, SCOPE_IDENTITY()").unwrap();
     assert_eq!(r.rows[0][0], Value::Int(30));
-    assert_eq!(r.rows[0][1], Value::BigInt(2));
+    assert_eq!(r.rows[0][1], Value::Decimal(2, 0));
 
     // 6. Rollback to savepoint
     engine.exec("ROLLBACK TRANSACTION sp1").unwrap();
@@ -38,7 +38,7 @@ fn test_state_restoration_on_savepoint_rollback() {
     // 7. Verify state is restored to step 4
     let r = engine.query("SELECT @x, SCOPE_IDENTITY()").unwrap();
     assert_eq!(r.rows[0][0], Value::Int(20));
-    assert_eq!(r.rows[0][1], Value::BigInt(1));
+    assert_eq!(r.rows[0][1], Value::Decimal(1, 0));
 
     // 8. Verify table content
     let r = engine.query("SELECT val FROM t ORDER BY val").unwrap();

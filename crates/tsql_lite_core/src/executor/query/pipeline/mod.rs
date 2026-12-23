@@ -65,14 +65,43 @@ pub(crate) fn execute_rows_to_result(
         || state.has_aggregate
         || query.filter.having.is_some();
 
+    if query.projection.distinct && !query.sort.order_by.is_empty() {
+        let base_cols = crate::executor::projection::expand_projection_columns(
+            &query.projection.items,
+            source_shape,
+        );
+        for item in query.sort.order_by.iter() {
+            if crate::executor::projection::resolve_projected_order_index_with_projection(
+                &base_cols,
+                &query.projection.items,
+                item,
+            )
+            .is_none()
+            {
+                return Err(DbError::Custom {
+                    class: 15,
+                    number: 145,
+                    message:
+                        "ORDER BY items must appear in the select list if SELECT DISTINCT is specified."
+                            .to_string(),
+                });
+            }
+        }
+    }
+
     let (result, already_sorted) = if !query.sort.order_by.is_empty()
         && !state.needs_pre_sort
         && is_grouped
         && !query.projection.distinct
-        && !state.has_window
-        && query.filter.grouping_sets.is_empty()
     {
-        execute_grouped_with_order_by(executor, query, source_rows, source_shape, ctx)?
+        execute_grouped_with_order_by(
+            executor,
+            query,
+            source_rows,
+            source_shape,
+            ctx,
+            state.has_window,
+        )?
     } else {
         (
             projection::execute_projection_stage(
@@ -128,6 +157,7 @@ fn execute_grouped_with_order_by(
     source_rows: Vec<JoinedRow>,
     source_shape: Option<&JoinedRow>,
     ctx: &mut ExecutionContext,
+    has_window: bool,
 ) -> Result<(result::QueryResult, bool), DbError> {
     let base_cols = crate::executor::projection::expand_projection_columns(
         &query.projection.items,
@@ -159,20 +189,15 @@ fn execute_grouped_with_order_by(
         }
     }
 
-    let group_executor = crate::executor::grouping::GroupExecutor {
-        catalog: executor.catalog,
-        storage: executor.storage,
-        clock: executor.clock,
-    };
-
     if hidden_items.is_empty() {
-        let res = group_executor.execute_grouped_select(
+        let res = projection::execute_grouped_items(
+            executor,
+            query,
             query.projection.items.to_vec(),
             source_rows,
             source_shape,
-            query.filter.group_by.to_vec(),
-            query.filter.having.as_deref().cloned(),
             ctx,
+            has_window,
         )?;
         return Ok((res, false));
     }
@@ -180,13 +205,14 @@ fn execute_grouped_with_order_by(
     let mut extended_proj = query.projection.items.to_vec();
     let hidden_count = hidden_items.len();
     extended_proj.extend(hidden_items);
-    let mut res = group_executor.execute_grouped_select(
+    let mut res = projection::execute_grouped_items(
+        executor,
+        query,
         extended_proj,
         source_rows,
         source_shape,
-        query.filter.group_by.to_vec(),
-        query.filter.having.as_deref().cloned(),
         ctx,
+        has_window,
     )?;
 
     let visible_len = res.columns.len().saturating_sub(hidden_count);

@@ -248,9 +248,19 @@ pub fn parse_primary(parser: &mut Parser) -> ParseResult<Expr> {
         Some(Token::LParen) => {
             let _ = parser.next();
             let expr = if parser.at_keyword(Keyword::Select) {
-                Expr::Subquery(Box::new(
-                    crate::parser::parse::statements::query::parse_select(parser)?,
-                ))
+                let sub = crate::parser::parse::statements::query::parse_select(parser)?;
+                let is_serialized = sub
+                    .extra
+                    .as_deref()
+                    .is_some_and(|e| e.for_xml.is_some() || e.for_json.is_some());
+                if !is_serialized && sub.projection.len() > 1 {
+                    return Err(crate::parser::error::ParseError::new(parser.save()).expected(
+                        Expected::Message(
+                            "Only one expression can be specified in the select list when the subquery is not introduced with EXISTS.",
+                        ),
+                    ));
+                }
+                Expr::Subquery(Box::new(sub))
             } else {
                 parse_expr(parser)?
             };
@@ -416,6 +426,11 @@ fn map_instance_method_name(method: &str) -> Option<&'static str> {
         "STDISTANCE" => Some("__METHOD_STDISTANCE"),
         "STASTEXT" => Some("__METHOD_STASTEXT"),
         "STAREA" => Some("__METHOD_STAREA"),
+        "STLENGTH" => Some("__METHOD_STLENGTH"),
+        "STCONTAINS" => Some("__METHOD_STCONTAINS"),
+        "STWITHIN" => Some("__METHOD_STWITHIN"),
+        "STINTERSECTS" => Some("__METHOD_STINTERSECTS"),
+        "STBUFFER" => Some("__METHOD_STBUFFER"),
         "TOSTRING" => Some("__METHOD_TOSTRING"),
         "GETLEVEL" => Some("__METHOD_GETLEVEL"),
         "ISDESCENDANTOF" => Some("__METHOD_ISDESCENDANTOF"),

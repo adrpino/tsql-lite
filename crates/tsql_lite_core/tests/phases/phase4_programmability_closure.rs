@@ -169,7 +169,7 @@ fn test_identity_functions() {
         &mut e,
         "SELECT SCOPE_IDENTITY() AS s, @@IDENTITY AS a, IDENT_CURRENT('t') AS c",
     );
-    assert_eq!(r.rows[0][0], Value::BigInt(1));
+    assert_eq!(r.rows[0][0], Value::Decimal(1, 0));
     assert_eq!(r.rows[0][1], Value::BigInt(1));
     assert_eq!(r.rows[0][2], Value::BigInt(1));
 }

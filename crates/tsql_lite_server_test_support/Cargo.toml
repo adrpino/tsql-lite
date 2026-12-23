@@ -12,7 +12,7 @@ categories = ["database", "development-tools::testing"]
 [dependencies]
 tsql-lite-core = { path = "../tsql_lite_core", version = "0.3.41" }
 tsql-lite-server = { path = "../tsql_lite_server", version = "0.3.41" }
-tiberius = { version = "0.12", default-features = false, features = ["tokio", "tds73", "chrono", "rustls"] }
+tiberius = { version = "0.13", default-features = false, features = ["tokio", "tds73", "chrono", "native-tls"] }
 tokio = { version = "1", features = ["net"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 log = "0.4"

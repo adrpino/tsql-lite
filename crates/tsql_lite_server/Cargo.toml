@@ -19,7 +19,7 @@ log = "0.4"
 parking_lot = "0.12"
 
 [dev-dependencies]
-tiberius = { version = "0.12", default-features = false, features = ["tokio", "tds73", "chrono", "rustls"] }
+tiberius = { version = "0.13", default-features = false, features = ["tokio", "tds73", "chrono", "native-tls"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 chrono = "0.4"
 serde = { version = "1", features = ["derive"] }

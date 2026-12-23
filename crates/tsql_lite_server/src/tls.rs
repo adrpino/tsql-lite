@@ -3,6 +3,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use std::io;
+use std::sync::Arc;
 
 pub fn generate_self_signed_cert(cert_path: &str, key_path: &str) -> io::Result<()> {
     let certified_key =
@@ -43,10 +44,15 @@ fn build_tls_config(
     let private_key = PrivateKeyDer::from_pem_slice(&key_data)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("No private key found: {e}")))?;
 
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = if tls12_only {
-        ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+        ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
     } else {
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
     };
 
     let mut config = builder

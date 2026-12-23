@@ -7,6 +7,7 @@ use crate::types::Value;
 pub(crate) struct CollationFlags {
     pub case_sensitive: bool,
     pub accent_sensitive: bool,
+    pub binary: bool,
 }
 
 impl Default for CollationFlags {
@@ -15,6 +16,7 @@ impl Default for CollationFlags {
         Self {
             case_sensitive: false,
             accent_sensitive: true,
+            binary: false,
         }
     }
 }
@@ -26,6 +28,7 @@ impl CollationFlags {
             return Self {
                 case_sensitive: true,
                 accent_sensitive: true,
+                binary: true,
             };
         }
         let case_sensitive = upper.contains("_CS_") || upper.ends_with("_CS");
@@ -33,6 +36,7 @@ impl CollationFlags {
         Self {
             case_sensitive,
             accent_sensitive,
+            binary: false,
         }
     }
 }
@@ -144,6 +148,9 @@ pub(crate) fn compare_values_with_collation(
     flags: CollationFlags,
 ) -> Ordering {
     if let (Some(ls), Some(rs)) = (value_as_str(a), value_as_str(b)) {
+        if flags.binary {
+            return ls.trim_end_matches(' ').cmp(rs.trim_end_matches(' '));
+        }
         if flags.case_sensitive && flags.accent_sensitive {
             let mut ai = ls.trim_end_matches(' ').chars();
             let mut bi = rs.trim_end_matches(' ').chars();

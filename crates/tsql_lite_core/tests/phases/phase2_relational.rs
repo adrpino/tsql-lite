@@ -402,5 +402,68 @@ fn test_scalar_subquery_raises_error_512_on_multiple_rows() {
     assert_eq!(r1.rows[0][0], Value::Int(2));
 }
 
+#[test]
+fn test_grouped_query_unprojected_order_by_keys_and_aggregates() {
+    let mut e = Engine::new();
+    exec(
+        &mut e,
+        "CREATE TABLE grp_ord (label VARCHAR(20), seq INT, grp_flag BIT)",
+    );
+    exec(
+        &mut e,
+        "INSERT INTO grp_ord VALUES ('b', 3, 1), ('a', 2, 0), ('b', 1, 1), ('c', 5, 0)",
+    );
+
+    // Unprojected aggregate in ORDER BY
+    let r_agg = query(
+        &mut e,
+        "SELECT label FROM grp_ord GROUP BY label ORDER BY MIN(seq)",
+    );
+    let vals_agg: Vec<String> = r_agg.rows.iter().map(|r| r[0].to_string_value()).collect();
+    assert_eq!(vals_agg, vec!["b", "a", "c"]);
+
+    // Unprojected GROUP BY key + unprojected aggregate in ORDER BY
+    let r_both = query(
+        &mut e,
+        "SELECT label FROM grp_ord GROUP BY label, grp_flag ORDER BY grp_flag, MAX(seq)",
+    );
+    let vals_both: Vec<String> = r_both.rows.iter().map(|r| r[0].to_string_value()).collect();
+    assert_eq!(vals_both, vec!["a", "c", "b"]);
+
+    // Unprojected GROUP BY key + projected alias in ORDER BY
+    let r_alias = query(
+        &mut e,
+        "SELECT label AS lbl FROM grp_ord GROUP BY label, grp_flag ORDER BY grp_flag, lbl",
+    );
+    let vals_alias: Vec<String> = r_alias
+        .rows
+        .iter()
+        .map(|r| r[0].to_string_value())
+        .collect();
+    assert_eq!(vals_alias, vec!["a", "c", "b"]);
+
+    // Qualified column in GROUP BY + unprojected qualified column in ORDER BY
+    let r_qual = query(
+        &mut e,
+        "SELECT g.label FROM grp_ord g GROUP BY g.label, g.grp_flag ORDER BY g.grp_flag, g.label",
+    );
+    let vals_qual: Vec<String> = r_qual.rows.iter().map(|r| r[0].to_string_value()).collect();
+    assert_eq!(vals_qual, vec!["a", "c", "b"]);
+
+    // STUFF + FOR XML PATH('') with CONCAT, GROUP BY, and unprojected ORDER BY key + MAX(seq)
+    let r_xml = query(
+        &mut e,
+        "SELECT STUFF((
+             SELECT CONCAT(';', label)
+             FROM grp_ord
+             GROUP BY label, grp_flag
+             ORDER BY grp_flag, MAX(seq)
+             FOR XML PATH(''), TYPE
+         ).value('.', 'NVARCHAR(MAX)'), 1, 1, '') AS joined",
+    );
+    assert_eq!(r_xml.columns.len(), 1);
+    assert_eq!(r_xml.rows[0][0].to_string_value(), "a;c;b");
+}
+
 // ─── SET OPERATIONS ────────────────────────────────────────────────────
 

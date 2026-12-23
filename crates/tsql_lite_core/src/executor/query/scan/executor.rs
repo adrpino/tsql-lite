@@ -259,22 +259,18 @@ fn apply_index_strategy_indexed(
                     )?;
                     results
                         .into_iter()
-                        .filter(|(k, _)| compare_values(k, &rhs_val) == Ordering::Greater)
+                        .filter(|(k, _)| {
+                            !k.is_null() && compare_values(k, &rhs_val) == Ordering::Greater
+                        })
                         .flat_map(|(_, indices)| indices)
                         .collect()
                 }
-                BinaryOp::Gte => {
-                    let results = index_storage.seek_index_range(
-                        scan.bound.table.id,
-                        index_id,
-                        Some(&rhs_val),
-                        None,
-                    )?;
-                    results
-                        .into_iter()
-                        .flat_map(|(_, indices)| indices)
-                        .collect()
-                }
+                BinaryOp::Gte => index_storage.seek_index_range_indices(
+                    scan.bound.table.id,
+                    index_id,
+                    Some(&rhs_val),
+                    None,
+                )?,
                 BinaryOp::Lt => {
                     let results = index_storage.seek_index_range(
                         scan.bound.table.id,
@@ -284,7 +280,9 @@ fn apply_index_strategy_indexed(
                     )?;
                     results
                         .into_iter()
-                        .filter(|(k, _)| compare_values(k, &rhs_val) == Ordering::Less)
+                        .filter(|(k, _)| {
+                            !k.is_null() && compare_values(k, &rhs_val) == Ordering::Less
+                        })
                         .flat_map(|(_, indices)| indices)
                         .collect()
                 }
@@ -297,6 +295,7 @@ fn apply_index_strategy_indexed(
                     )?;
                     results
                         .into_iter()
+                        .filter(|(k, _)| !k.is_null())
                         .flat_map(|(_, indices)| indices)
                         .collect()
                 }
@@ -306,8 +305,7 @@ fn apply_index_strategy_indexed(
             return Ok(None);
         }
     } else {
-        let all = index_storage.seek_index_range(scan.bound.table.id, index_id, None, None)?;
-        all.into_iter().flat_map(|(_, indices)| indices).collect()
+        index_storage.seek_index_range_indices(scan.bound.table.id, index_id, None, None)?
     };
 
     let mut out = Vec::with_capacity(row_indices.len());

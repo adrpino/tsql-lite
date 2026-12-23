@@ -30,6 +30,11 @@ impl<'a> MutationExecutor<'a> {
             if target_table.schema.is_none() {
                 target_table.schema = Some("dbo".to_string());
             }
+        } else if let Some(syn) = self
+            .catalog
+            .find_synonym(target_table.schema_or_dbo(), &target_table.name)
+        {
+            target_table = syn.base_object.clone();
         }
         let mut target_alias = target_table.name.clone();
         let resolved_direct =

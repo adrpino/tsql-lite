@@ -3210,3 +3210,1008 @@ async fn adversarial_multi_session_isolation_differential() {
         panic!("{} multi-session isolation case(s) failed", fails.len());
     }
 }
+
+// ── Family 6: XML / XQuery / FOR XML / OPENXML ───────────────────────────
+
+const XML_XQUERY_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "for_xml_path_empty_concat",
+        sql: "CREATE TABLE xt1 (id INT PRIMARY KEY, tag VARCHAR(10));
+              INSERT INTO xt1 VALUES (1, 'a'), (2, 'b'), (3, 'c');
+              SELECT STUFF((SELECT ',' + tag FROM xt1 ORDER BY id FOR XML PATH('')), 1, 1, '');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "for_xml_path_root_and_elements",
+        sql: "CREATE TABLE xt2 (id INT PRIMARY KEY, name VARCHAR(10));
+              INSERT INTO xt2 VALUES (1, 'alpha'), (2, 'beta');
+              SELECT id, name FROM xt2 ORDER BY id FOR XML PATH('row'), ROOT('rows');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "for_xml_path_elements_xsinil",
+        sql: "CREATE TABLE xt3 (id INT PRIMARY KEY, note VARCHAR(10) NULL);
+              INSERT INTO xt3 VALUES (1, NULL), (2, 'ok');
+              SELECT id, note FROM xt3 ORDER BY id FOR XML PATH('r'), ROOT('all'), ELEMENTS XSINIL;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "for_xml_auto",
+        sql: "CREATE TABLE xt4 (id INT PRIMARY KEY, name VARCHAR(10));
+              INSERT INTO xt4 VALUES (1, 'x'), (2, 'y');
+              SELECT id, name FROM xt4 ORDER BY id FOR XML AUTO;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "for_xml_raw",
+        sql: "CREATE TABLE xt5 (id INT PRIMARY KEY, v INT);
+              INSERT INTO xt5 VALUES (1, 10), (2, 20);
+              SELECT id, v FROM xt5 ORDER BY id FOR XML RAW('item'), ROOT('list');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "for_xml_path_type_value_escape_roundtrip",
+        sql: "CREATE TABLE xt6 (id INT PRIMARY KEY, txt NVARCHAR(40));
+              INSERT INTO xt6 VALUES (1, N'a < b & c > \"d\"');
+              SELECT (SELECT txt FROM xt6 WHERE id = 1 FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(100)');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "xml_value_types_and_missing",
+        sql: "DECLARE @x XML = '<root id=\"42\"><name>alice</name><flag>true</flag></root>';
+              SELECT @x.value('(/root/@id)[1]', 'INT'),
+                     @x.value('(/root/name)[1]', 'NVARCHAR(20)'),
+                     @x.value('(/root/flag)[1]', 'BIT'),
+                     @x.value('(/root/missing)[1]', 'INT');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "xml_exist_true_false_null",
+        sql: "DECLARE @x XML = '<r><a>1</a></r>';
+              DECLARE @n XML = NULL;
+              SELECT @x.exist('/r/a'),
+                     @x.exist('/r/b'),
+                     @x.exist('/r/a[.=\"1\"]'),
+                     @n.exist('/r/a');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "xml_query_subtree",
+        sql: "DECLARE @x XML = '<r><a>1</a><b>2</b></r>';
+              SELECT CAST(@x.query('/r/b') AS NVARCHAR(100));",
+        ordered: true,
+    },
+    MegaCase {
+        name: "xml_nodes_cross_apply",
+        sql: "DECLARE @x XML = '<items><item id=\"1\">x</item><item id=\"2\">y</item><item id=\"3\">z</item></items>';
+              SELECT T.c.value('@id', 'INT') AS id, T.c.value('.', 'NVARCHAR(10)') AS val
+              FROM @x.nodes('/items/item') AS T(c)
+              ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "xml_modify_insert",
+        sql: "DECLARE @x XML = '<r><a>1</a></r>';
+              SET @x.modify('insert <b>2</b> into (/r)[1]');
+              SELECT @x.value('(/r/a)[1]', 'INT'), @x.value('(/r/b)[1]', 'INT');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "xml_modify_replace_value",
+        sql: "DECLARE @x XML = '<r><a>10</a></r>';
+              SET @x.modify('replace value of (/r/a/text())[1] with \"99\"');
+              SELECT @x.value('(/r/a)[1]', 'INT');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "xml_modify_delete",
+        sql: "DECLARE @x XML = '<r><a>1</a><b>2</b></r>';
+              SET @x.modify('delete (/r/a)[1]');
+              SELECT @x.exist('/r/a'), @x.value('(/r/b)[1]', 'INT');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "openxml_attributes_flag1",
+        sql: "DECLARE @h INT, @doc NVARCHAR(500) = N'<rows><row id=\"1\" name=\"a\"/><row id=\"2\" name=\"b\"/></rows>';
+              EXEC sp_xml_preparedocument @h OUTPUT, @doc;
+              SELECT id, name FROM OPENXML(@h, '/rows/row', 1) WITH (id INT, name NVARCHAR(10)) ORDER BY id;
+              EXEC sp_xml_removedocument @h;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "openxml_elements_flag2",
+        sql: "DECLARE @h INT, @doc NVARCHAR(500) = N'<rows><row><id>10</id><name>x</name></row><row><id>20</id><name>y</name></row></rows>';
+              EXEC sp_xml_preparedocument @h OUTPUT, @doc;
+              SELECT id, name FROM OPENXML(@h, '/rows/row', 2) WITH (id INT, name NVARCHAR(10)) ORDER BY id;
+              EXEC sp_xml_removedocument @h;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_xml_xquery_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "XML / XQUERY / FOR XML / OPENXML MATRIX",
+        XML_XQUERY_CASES,
+        "tsql_lite_xml",
+    ));
+}
+
+// ── Family 7: JSON / FOR JSON / OPENJSON edge cases ──────────────────────
+
+const JSON_OPENJSON_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "for_json_path_nested_dotted_alias",
+        sql: "CREATE TABLE jt1 (id INT PRIMARY KEY, city VARCHAR(20), zip VARCHAR(10));
+              INSERT INTO jt1 VALUES (1, 'NY', '10001');
+              SELECT id, city AS [addr.city], zip AS [addr.zip] FROM jt1 ORDER BY id FOR JSON PATH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "for_json_path_root",
+        sql: "CREATE TABLE jt2 (id INT PRIMARY KEY, name VARCHAR(20));
+              INSERT INTO jt2 VALUES (1, 'a'), (2, 'b');
+              SELECT id, name FROM jt2 ORDER BY id FOR JSON PATH, ROOT('items');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "for_json_path_without_array_wrapper",
+        sql: "CREATE TABLE jt3 (id INT PRIMARY KEY, v INT);
+              INSERT INTO jt3 VALUES (1, 42);
+              SELECT id, v FROM jt3 FOR JSON PATH, WITHOUT_ARRAY_WRAPPER;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "for_json_path_include_null_values",
+        sql: "CREATE TABLE jt4 (id INT PRIMARY KEY, note VARCHAR(20) NULL);
+              INSERT INTO jt4 VALUES (1, NULL);
+              SELECT id, note FROM jt4 FOR JSON PATH, INCLUDE_NULL_VALUES;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "for_json_path_excludes_null_by_default",
+        sql: "CREATE TABLE jt5 (id INT PRIMARY KEY, note VARCHAR(20) NULL);
+              INSERT INTO jt5 VALUES (1, NULL);
+              SELECT id, note FROM jt5 FOR JSON PATH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "for_json_auto_basic",
+        sql: "CREATE TABLE jt6 (id INT PRIMARY KEY, name VARCHAR(20));
+              INSERT INTO jt6 VALUES (1, 'one'), (2, 'two');
+              SELECT id, name FROM jt6 ORDER BY id FOR JSON AUTO;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "openjson_default_schema_object",
+        sql: "SELECT [key], [value], [type] FROM OPENJSON(N'{\"a\":1,\"b\":\"hi\",\"c\":true,\"d\":null,\"e\":[1,2],\"f\":{\"k\":9}}') ORDER BY [key];",
+        ordered: true,
+    },
+    MegaCase {
+        name: "openjson_default_schema_array",
+        sql: "SELECT [key], [value], [type] FROM OPENJSON(N'[10,\"x\",null]') ORDER BY CAST([key] AS INT);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "openjson_with_explicit_nested_and_as_json",
+        sql: "DECLARE @j NVARCHAR(MAX) = N'[{\"id\":1,\"meta\":{\"role\":\"admin\"},\"tags\":[\"a\",\"b\"]},{\"id\":2,\"meta\":{},\"tags\":null}]';
+              SELECT id, role_name, tags, missing
+              FROM OPENJSON(@j) WITH (
+                  id INT '$.id',
+                  role_name NVARCHAR(20) '$.meta.role',
+                  tags NVARCHAR(MAX) '$.tags' AS JSON,
+                  missing INT '$.nope'
+              )
+              ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "openjson_null_and_empty_array",
+        sql: "SELECT (SELECT COUNT(*) FROM OPENJSON(NULL)) AS c_null,
+                     (SELECT COUNT(*) FROM OPENJSON(N'[]')) AS c_empty,
+                     (SELECT COUNT(*) FROM OPENJSON(N'{}')) AS c_obj;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "json_value_scalar_missing_and_object",
+        sql: "DECLARE @j NVARCHAR(MAX) = N'{\"n\":7,\"s\":\"ok\",\"o\":{\"x\":1},\"a\":[10,20]}';
+              SELECT JSON_VALUE(@j, '$.n'),
+                     JSON_VALUE(@j, '$.s'),
+                     JSON_VALUE(@j, '$.a[1]'),
+                     JSON_VALUE(@j, '$.missing'),
+                     JSON_VALUE(@j, '$.o');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "json_value_strict_missing_errors",
+        sql: "SELECT JSON_VALUE(N'{\"a\":1}', 'strict $.b');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "json_query_object_array_scalar",
+        sql: "DECLARE @j NVARCHAR(MAX) = N'{\"o\":{\"k\":1},\"a\":[1,2],\"s\":\"hi\"}';
+              SELECT JSON_QUERY(@j, '$.o'),
+                     JSON_QUERY(@j, '$.a'),
+                     JSON_QUERY(@j, '$.s'),
+                     JSON_QUERY(@j, '$.missing');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "json_modify_update_insert_delete_append",
+        sql: "DECLARE @j NVARCHAR(MAX) = N'{\"a\":1,\"b\":2,\"arr\":[10]}';
+              SET @j = JSON_MODIFY(@j, '$.a', 99);
+              SET @j = JSON_MODIFY(@j, '$.c', 'new');
+              SET @j = JSON_MODIFY(@j, '$.b', NULL);
+              SET @j = JSON_MODIFY(@j, 'append $.arr', 20);
+              SELECT JSON_VALUE(@j, '$.a'), JSON_VALUE(@j, '$.b'), JSON_VALUE(@j, '$.c'), JSON_QUERY(@j, '$.arr');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "isjson_valid_and_invalid",
+        sql: "SELECT ISJSON(N'{\"a\":1}'), ISJSON(N'[1,2]'), ISJSON(N'not json'), ISJSON(N''), ISJSON(NULL);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "cross_apply_openjson_nested_flatten",
+        sql: "DECLARE @j NVARCHAR(MAX) = N'[{\"id\":1,\"nums\":[10,20]},{\"id\":2,\"nums\":[30]}]';
+              SELECT o.id, CAST(n.[value] AS INT) AS num
+              FROM OPENJSON(@j) WITH (id INT, nums NVARCHAR(MAX) AS JSON) o
+              CROSS APPLY OPENJSON(o.nums) n
+              ORDER BY o.id, num;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "json_unicode_and_escapes",
+        sql: "DECLARE @j NVARCHAR(MAX) = N'{\"msg\":\"a\\\"b\\\\c\\nd\",\"uni\":\"caf\\u00e9\"}';
+              SELECT JSON_VALUE(@j, '$.msg'), JSON_VALUE(@j, '$.uni'), STRING_ESCAPE(N'a\"b\\c', 'json');",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_json_openjson_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "JSON / FOR JSON / OPENJSON MATRIX",
+        JSON_OPENJSON_CASES,
+        "tsql_lite_json",
+    ));
+}
+
+// ── Family 8: Cursors (DECLARE/OPEN/FETCH/CLOSE/DEALLOCATE) ──────────────
+
+const CURSOR_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "cursor_forward_only_loop_and_fetch_status",
+        sql: "CREATE TABLE ct1 (id INT PRIMARY KEY, v INT);
+              INSERT INTO ct1 VALUES (1, 10), (2, 20), (3, 30);
+              DECLARE @id INT, @v INT, @sum INT = 0, @last_status INT;
+              DECLARE cur CURSOR FOR SELECT id, v FROM ct1 ORDER BY id;
+              OPEN cur;
+              FETCH NEXT FROM cur INTO @id, @v;
+              WHILE @@FETCH_STATUS = 0
+              BEGIN
+                  SET @sum = @sum + @v;
+                  FETCH NEXT FROM cur INTO @id, @v;
+              END;
+              SET @last_status = @@FETCH_STATUS;
+              CLOSE cur;
+              DEALLOCATE cur;
+              SELECT @sum, @last_status;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "cursor_static_snapshot_unaffected_by_updates",
+        sql: "CREATE TABLE ct2 (id INT PRIMARY KEY, v INT);
+              INSERT INTO ct2 VALUES (1, 10), (2, 20);
+              DECLARE @id INT, @v INT, @sum INT = 0;
+              DECLARE cur CURSOR STATIC FOR SELECT id, v FROM ct2 ORDER BY id;
+              OPEN cur;
+              UPDATE ct2 SET v = 999 WHERE id = 2;
+              INSERT INTO ct2 VALUES (3, 300);
+              FETCH NEXT FROM cur INTO @id, @v;
+              WHILE @@FETCH_STATUS = 0
+              BEGIN
+                  SET @sum = @sum + @v;
+                  FETCH NEXT FROM cur INTO @id, @v;
+              END;
+              CLOSE cur;
+              DEALLOCATE cur;
+              SELECT @sum;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "cursor_scroll_navigation",
+        sql: "CREATE TABLE ct3 (id INT PRIMARY KEY);
+              INSERT INTO ct3 VALUES (10), (20), (30), (40), (50);
+              DECLARE @f INT, @l INT, @p INT, @a INT, @r INT, @n INT;
+              DECLARE cur SCROLL CURSOR FOR SELECT id FROM ct3 ORDER BY id;
+              OPEN cur;
+              FETCH FIRST FROM cur INTO @f;
+              FETCH LAST FROM cur INTO @l;
+              FETCH PRIOR FROM cur INTO @p;
+              FETCH ABSOLUTE 2 FROM cur INTO @a;
+              FETCH RELATIVE 2 FROM cur INTO @r;
+              FETCH NEXT FROM cur INTO @n;
+              CLOSE cur;
+              DEALLOCATE cur;
+              SELECT @f, @l, @p, @a, @r, @n;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "cursor_scroll_out_of_range",
+        sql: "CREATE TABLE ct4 (id INT PRIMARY KEY);
+              INSERT INTO ct4 VALUES (1), (2);
+              DECLARE @v INT;
+              DECLARE cur SCROLL CURSOR FOR SELECT id FROM ct4 ORDER BY id;
+              OPEN cur;
+              FETCH ABSOLUTE 99 FROM cur INTO @v;
+              DECLARE @s1 INT = @@FETCH_STATUS;
+              FETCH ABSOLUTE -99 FROM cur INTO @v;
+              DECLARE @s2 INT = @@FETCH_STATUS;
+              CLOSE cur;
+              DEALLOCATE cur;
+              SELECT @s1, @s2;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "cursor_empty_result_set",
+        sql: "CREATE TABLE ct5 (id INT PRIMARY KEY);
+              DECLARE @v INT;
+              DECLARE cur CURSOR FOR SELECT id FROM ct5;
+              OPEN cur;
+              FETCH NEXT FROM cur INTO @v;
+              DECLARE @st INT = @@FETCH_STATUS;
+              CLOSE cur;
+              DEALLOCATE cur;
+              SELECT @st;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "cursor_with_join_where_order_by",
+        sql: "CREATE TABLE ct6a (id INT PRIMARY KEY, grp VARCHAR(5));
+              CREATE TABLE ct6b (aid INT, amt INT);
+              INSERT INTO ct6a VALUES (1, 'x'), (2, 'y'), (3, 'x');
+              INSERT INTO ct6b VALUES (1, 5), (2, 100), (3, 7);
+              DECLARE @amt INT, @out VARCHAR(50) = '';
+              DECLARE cur CURSOR FOR
+                  SELECT b.amt FROM ct6a a JOIN ct6b b ON b.aid = a.id WHERE a.grp = 'x' ORDER BY a.id DESC;
+              OPEN cur;
+              FETCH NEXT FROM cur INTO @amt;
+              WHILE @@FETCH_STATUS = 0
+              BEGIN
+                  SET @out = @out + CAST(@amt AS VARCHAR(10)) + ',';
+                  FETCH NEXT FROM cur INTO @amt;
+              END;
+              CLOSE cur;
+              DEALLOCATE cur;
+              SELECT @out;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "cursor_nested_outer_and_inner",
+        sql: "CREATE TABLE ct7 (id INT PRIMARY KEY);
+              INSERT INTO ct7 VALUES (1), (2), (3);
+              DECLARE @a INT, @b INT, @pairs INT = 0, @sum INT = 0;
+              DECLARE c_out CURSOR LOCAL FOR SELECT id FROM ct7 ORDER BY id;
+              OPEN c_out;
+              FETCH NEXT FROM c_out INTO @a;
+              WHILE @@FETCH_STATUS = 0
+              BEGIN
+                  DECLARE c_in CURSOR LOCAL FOR SELECT id FROM ct7 WHERE id > @a ORDER BY id;
+                  OPEN c_in;
+                  FETCH NEXT FROM c_in INTO @b;
+                  WHILE @@FETCH_STATUS = 0
+                  BEGIN
+                      SET @pairs = @pairs + 1;
+                      SET @sum = @sum + @a * 10 + @b;
+                      FETCH NEXT FROM c_in INTO @b;
+                  END;
+                  CLOSE c_in;
+                  DEALLOCATE c_in;
+                  FETCH NEXT FROM c_out INTO @a;
+              END;
+              CLOSE c_out;
+              DEALLOCATE c_out;
+              SELECT @pairs, @sum;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "cursor_fetch_multiple_cols_with_nulls",
+        sql: "CREATE TABLE ct8 (id INT PRIMARY KEY, a INT NULL, b VARCHAR(10) NULL);
+              INSERT INTO ct8 VALUES (1, NULL, 'x'), (2, 5, NULL);
+              DECLARE @id INT, @a INT, @b VARCHAR(10);
+              DECLARE @res TABLE (id INT, a INT NULL, b VARCHAR(10) NULL);
+              DECLARE cur CURSOR FOR SELECT id, a, b FROM ct8 ORDER BY id;
+              OPEN cur;
+              FETCH NEXT FROM cur INTO @id, @a, @b;
+              WHILE @@FETCH_STATUS = 0
+              BEGIN
+                  INSERT INTO @res VALUES (@id, @a, @b);
+                  FETCH NEXT FROM cur INTO @id, @a, @b;
+              END;
+              CLOSE cur;
+              DEALLOCATE cur;
+              SELECT id, a, b FROM @res ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "cursor_survives_commit_by_default",
+        sql: "CREATE TABLE ct9 (id INT PRIMARY KEY);
+              INSERT INTO ct9 VALUES (1), (2);
+              DECLARE @id INT;
+              BEGIN TRANSACTION;
+              DECLARE cur CURSOR FOR SELECT id FROM ct9 ORDER BY id;
+              OPEN cur;
+              FETCH NEXT FROM cur INTO @id;
+              DECLARE @first INT = @id;
+              COMMIT TRANSACTION;
+              FETCH NEXT FROM cur INTO @id;
+              DECLARE @second INT = @id;
+              CLOSE cur;
+              DEALLOCATE cur;
+              SELECT @first, @second;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "cursor_redeclare_after_deallocate",
+        sql: "CREATE TABLE ct10 (v INT);
+              INSERT INTO ct10 VALUES (7), (8);
+              DECLARE @v INT;
+              DECLARE cur CURSOR FOR SELECT v FROM ct10 ORDER BY v ASC;
+              OPEN cur;
+              FETCH NEXT FROM cur INTO @v;
+              DECLARE @first INT = @v;
+              CLOSE cur;
+              DEALLOCATE cur;
+              DECLARE cur CURSOR FOR SELECT v FROM ct10 ORDER BY v DESC;
+              OPEN cur;
+              FETCH NEXT FROM cur INTO @v;
+              DECLARE @second INT = @v;
+              CLOSE cur;
+              DEALLOCATE cur;
+              SELECT @first, @second;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "cursor_fetch_undeclared_error",
+        sql: "DECLARE @x INT; FETCH NEXT FROM no_such_cursor INTO @x;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_cursors_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "CURSORS MATRIX",
+        CURSOR_CASES,
+        "tsql_lite_cur",
+    ));
+}
+
+// ── Family 9: TVPs & OUTPUT parameters ───────────────────────────────────
+
+const TVP_OUTPUT_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "tvp_basic_readonly_param",
+        sql: "CREATE TYPE dbo.IntList AS TABLE (id INT PRIMARY KEY, lbl VARCHAR(20));
+              GO
+              CREATE PROCEDURE dbo.usp_read_tvp @items dbo.IntList READONLY AS
+              BEGIN
+                  SELECT id, lbl FROM @items ORDER BY id;
+              END;
+              GO
+              DECLARE @t dbo.IntList;
+              INSERT INTO @t VALUES (2, 'b'), (1, 'a');
+              EXEC dbo.usp_read_tvp @items = @t;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "tvp_empty_passed_to_proc",
+        sql: "CREATE TYPE dbo.ItemTvp AS TABLE (id INT);
+              GO
+              CREATE PROCEDURE dbo.usp_count_tvp @items dbo.ItemTvp READONLY AS
+              BEGIN
+                  SELECT COUNT(*) AS cnt FROM @items;
+              END;
+              GO
+              DECLARE @empty dbo.ItemTvp;
+              EXEC dbo.usp_count_tvp @empty;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "tvp_with_identity_default_notnull_pk",
+        sql: "CREATE TYPE dbo.RichTvp AS TABLE (
+                  seq INT IDENTITY(1,1) PRIMARY KEY,
+                  code VARCHAR(10) NOT NULL,
+                  qty INT NOT NULL DEFAULT 5
+              );
+              GO
+              CREATE PROCEDURE dbo.usp_rich_tvp @t dbo.RichTvp READONLY AS
+              BEGIN
+                  SELECT seq, code, qty FROM @t ORDER BY seq;
+              END;
+              GO
+              DECLARE @x dbo.RichTvp;
+              INSERT INTO @x (code) VALUES ('A');
+              INSERT INTO @x (code, qty) VALUES ('B', 9);
+              EXEC dbo.usp_rich_tvp @x;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "tvp_join_against_base_table",
+        sql: "CREATE TABLE tvp_prod (id INT PRIMARY KEY, price INT);
+              INSERT INTO tvp_prod VALUES (1, 100), (2, 250), (3, 50);
+              CREATE TYPE dbo.CartTvp AS TABLE (prod_id INT, qty INT);
+              GO
+              CREATE PROCEDURE dbo.usp_cart_total @cart dbo.CartTvp READONLY AS
+              BEGIN
+                  SELECT SUM(p.price * c.qty) AS total
+                  FROM @cart c JOIN tvp_prod p ON p.id = c.prod_id;
+              END;
+              GO
+              DECLARE @c dbo.CartTvp;
+              INSERT INTO @c VALUES (1, 2), (3, 4);
+              EXEC dbo.usp_cart_total @c;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "tvp_multiple_params_single_proc",
+        sql: "CREATE TYPE dbo.Ids AS TABLE (id INT);
+              GO
+              CREATE PROCEDURE dbo.usp_two_tvps @a dbo.Ids READONLY, @b dbo.Ids READONLY AS
+              BEGIN
+                  SELECT id FROM @a UNION SELECT id FROM @b ORDER BY id;
+              END;
+              GO
+              DECLARE @x dbo.Ids, @y dbo.Ids;
+              INSERT INTO @x VALUES (1), (2);
+              INSERT INTO @y VALUES (2), (3);
+              EXEC dbo.usp_two_tvps @x, @y;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "output_param_basic_in_and_mutated",
+        sql: "CREATE PROCEDURE dbo.usp_bump @n INT OUTPUT, @s NVARCHAR(30) OUTPUT AS
+              BEGIN
+                  SET @n = @n * 3;
+                  SET @s = UPPER(@s) + N'!';
+              END;
+              GO
+              DECLARE @num INT = 7, @txt NVARCHAR(30) = N'hello';
+              EXEC dbo.usp_bump @n = @num OUTPUT, @s = @txt OUTPUT;
+              SELECT @num, @txt;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "output_param_set_to_null",
+        sql: "CREATE PROCEDURE dbo.usp_clear @v INT OUTPUT AS
+              BEGIN
+                  SET @v = NULL;
+              END;
+              GO
+              DECLARE @x INT = 42;
+              EXEC dbo.usp_clear @x OUTPUT;
+              SELECT @x;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "output_params_with_return_code_and_unmodified",
+        sql: "CREATE PROCEDURE dbo.usp_combo @in_val INT, @out_a INT OUTPUT, @out_b INT = 99 OUTPUT AS
+              BEGIN
+                  SET @out_a = @in_val + 10;
+                  RETURN 77;
+              END;
+              GO
+              DECLARE @rc INT, @a INT = 0, @b INT = 5;
+              EXEC @rc = dbo.usp_combo @in_val = 4, @out_a = @a OUTPUT, @out_b = @b OUTPUT;
+              SELECT @rc, @a, @b;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "sp_executesql_output_param",
+        sql: "DECLARE @res INT, @msg NVARCHAR(20);
+              EXEC sp_executesql
+                  N'SET @r = @a * @b; SET @m = N''ok'';',
+                  N'@a INT, @b INT, @r INT OUTPUT, @m NVARCHAR(20) OUTPUT',
+                  @a = 6, @b = 7, @r = @res OUTPUT, @m = @msg OUTPUT;
+              SELECT @res, @msg;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "nested_proc_forwards_output_param",
+        sql: "CREATE PROCEDURE dbo.usp_inner @v INT OUTPUT AS
+              BEGIN
+                  SET @v = @v + 100;
+              END;
+              GO
+              CREATE PROCEDURE dbo.usp_outer @v INT OUTPUT AS
+              BEGIN
+                  SET @v = @v * 2;
+                  EXEC dbo.usp_inner @v = @v OUTPUT;
+              END;
+              GO
+              DECLARE @x INT = 5;
+              EXEC dbo.usp_outer @v = @x OUTPUT;
+              SELECT @x;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "proc_named_default_params_out_of_order",
+        sql: "CREATE PROCEDURE dbo.usp_defaults @a INT = 1, @b INT = 2, @c INT = 3 AS
+              BEGIN
+                  SELECT @a, @b, @c;
+              END;
+              GO
+              EXEC dbo.usp_defaults @c = 30, @a = 10;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "tvp_combined_with_output_param",
+        sql: "CREATE TYPE dbo.Nums AS TABLE (n INT);
+              GO
+              CREATE PROCEDURE dbo.usp_sum_tvp @nums dbo.Nums READONLY, @total INT OUTPUT, @cnt INT OUTPUT AS
+              BEGIN
+                  SELECT @total = ISNULL(SUM(n), 0), @cnt = COUNT(*) FROM @nums;
+              END;
+              GO
+              DECLARE @t dbo.Nums, @tot INT, @c INT;
+              INSERT INTO @t VALUES (10), (20), (30);
+              EXEC dbo.usp_sum_tvp @t, @tot OUTPUT, @c OUTPUT;
+              SELECT @tot, @c;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_tvp_output_params_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "TVP & OUTPUT PARAMS MATRIX",
+        TVP_OUTPUT_CASES,
+        "tsql_lite_tvp",
+    ));
+}
+
+// ── Family 10: Views, CTEs, RLS & DDM interactions ───────────────────────
+
+const VIEWS_CTE_RLS_DDM_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "nested_views_three_levels",
+        sql: "CREATE TABLE vt1 (id INT PRIMARY KEY, v INT);
+              INSERT INTO vt1 VALUES (1, 10), (2, 20), (3, 30);
+              GO
+              CREATE VIEW v_l1 AS SELECT id, v * 2 AS v2 FROM vt1 WHERE v >= 10;
+              GO
+              CREATE VIEW v_l2 AS SELECT id, v2 + 1 AS v3 FROM v_l1 WHERE v2 >= 40;
+              GO
+              CREATE VIEW v_l3 AS SELECT id, v3 FROM v_l2;
+              GO
+              SELECT id, v3 FROM v_l3 ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "updatable_view_insert_update_delete",
+        sql: "CREATE TABLE vt2 (id INT PRIMARY KEY, v INT, active BIT);
+              INSERT INTO vt2 VALUES (1, 10, 1), (2, 20, 0);
+              GO
+              CREATE VIEW v_active AS SELECT id, v, active FROM vt2 WHERE active = 1;
+              GO
+              INSERT INTO v_active VALUES (3, 30, 1);
+              UPDATE v_active SET v = 100 WHERE id = 1;
+              DELETE FROM v_active WHERE id = 3;
+              SELECT id, v, active FROM vt2 ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "view_with_check_option_rejects_insert_550",
+        sql: "CREATE TABLE vt3 (id INT PRIMARY KEY, grp INT);
+              GO
+              CREATE VIEW v_chk AS SELECT id, grp FROM vt3 WHERE grp = 1 WITH CHECK OPTION;
+              GO
+              INSERT INTO v_chk VALUES (1, 2);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "view_with_check_option_rejects_update_550",
+        sql: "CREATE TABLE vt4 (id INT PRIMARY KEY, grp INT);
+              INSERT INTO vt4 VALUES (1, 1);
+              GO
+              CREATE VIEW v_chk2 AS SELECT id, grp FROM vt4 WHERE grp = 1 WITH CHECK OPTION;
+              GO
+              UPDATE v_chk2 SET grp = 2 WHERE id = 1;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "updatable_cte_update_and_delete",
+        sql: "CREATE TABLE vt5 (id INT PRIMARY KEY, grp INT, v INT);
+              INSERT INTO vt5 VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);
+              WITH cte AS (SELECT id, v FROM vt5 WHERE grp = 1)
+              UPDATE cte SET v = v + 5;
+              WITH cte_d AS (SELECT id FROM vt5 WHERE v = 15)
+              DELETE FROM cte_d;
+              SELECT id, grp, v FROM vt5 ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "recursive_cte_hierarchy_sum",
+        sql: "CREATE TABLE emp (id INT PRIMARY KEY, mgr INT NULL, sal INT);
+              INSERT INTO emp VALUES (1, NULL, 100), (2, 1, 60), (3, 1, 50), (4, 2, 30);
+              WITH tree AS (
+                  SELECT id, sal, 0 AS lvl FROM emp WHERE mgr IS NULL
+                  UNION ALL
+                  SELECT e.id, e.sal, t.lvl + 1 FROM emp e JOIN tree t ON e.mgr = t.id
+              )
+              SELECT id, sal, lvl FROM tree ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "recursive_cte_maxrecursion_530",
+        sql: "WITH nums AS (
+                  SELECT 1 AS n
+                  UNION ALL
+                  SELECT n + 1 FROM nums WHERE n < 20
+              )
+              SELECT n FROM nums OPTION (MAXRECURSION 5);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "recursive_cte_maxrecursion_0",
+        sql: "WITH nums AS (
+                  SELECT 1 AS n
+                  UNION ALL
+                  SELECT n + 1 FROM nums WHERE n < 150
+              )
+              SELECT COUNT(*), MAX(n) FROM nums OPTION (MAXRECURSION 0);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "rls_filter_predicate_and_disable",
+        sql: "CREATE TABLE rt1 (id INT PRIMARY KEY, tenant VARCHAR(10));
+              INSERT INTO rt1 VALUES (1, 't1'), (2, 't2'), (3, 't1');
+              GO
+              CREATE FUNCTION dbo.fn_rls(@tenant VARCHAR(10)) RETURNS TABLE WITH SCHEMABINDING AS
+              RETURN SELECT 1 AS ok WHERE @tenant = 't1';
+              GO
+              CREATE SECURITY POLICY dbo.pol_rt1
+              ADD FILTER PREDICATE dbo.fn_rls(tenant) ON dbo.rt1
+              WITH (STATE = ON);
+              GO
+              DECLARE @c_on INT = (SELECT COUNT(*) FROM rt1);
+              ALTER SECURITY POLICY dbo.pol_rt1 WITH (STATE = OFF);
+              DECLARE @c_off INT = (SELECT COUNT(*) FROM rt1);
+              SELECT @c_on, @c_off;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "rls_block_predicate_after_insert_33504",
+        sql: "CREATE TABLE rt2 (id INT PRIMARY KEY, tenant VARCHAR(10));
+              GO
+              CREATE FUNCTION dbo.fn_rls2(@tenant VARCHAR(10)) RETURNS TABLE WITH SCHEMABINDING AS
+              RETURN SELECT 1 AS ok WHERE @tenant = 't1';
+              GO
+              CREATE SECURITY POLICY dbo.pol_rt2
+              ADD BLOCK PREDICATE dbo.fn_rls2(tenant) ON dbo.rt2 AFTER INSERT
+              WITH (STATE = ON);
+              GO
+              INSERT INTO rt2 VALUES (1, 't2');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "rls_filter_through_view_and_join",
+        sql: "CREATE TABLE rt3 (id INT PRIMARY KEY, tenant VARCHAR(10), amt INT);
+              CREATE TABLE rt3_meta (id INT PRIMARY KEY, note VARCHAR(10));
+              INSERT INTO rt3 VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', 30);
+              INSERT INTO rt3_meta VALUES (1, 'm1'), (2, 'm2'), (3, 'm3');
+              GO
+              CREATE VIEW v_rt3 AS SELECT r.id, r.amt, m.note FROM rt3 r JOIN rt3_meta m ON m.id = r.id;
+              GO
+              CREATE FUNCTION dbo.fn_rls3(@tenant VARCHAR(10)) RETURNS TABLE WITH SCHEMABINDING AS
+              RETURN SELECT 1 AS ok WHERE @tenant = 'a';
+              GO
+              CREATE SECURITY POLICY dbo.pol_rt3
+              ADD FILTER PREDICATE dbo.fn_rls3(tenant) ON dbo.rt3
+              WITH (STATE = ON);
+              GO
+              SELECT id, amt, note FROM v_rt3 ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "ddm_masked_vs_unmask",
+        sql: "CREATE TABLE ddm_t (
+                  id INT PRIMARY KEY,
+                  email VARCHAR(50) MASKED WITH (FUNCTION = 'email()'),
+                  secret VARCHAR(20) MASKED WITH (FUNCTION = 'default()'),
+                  phone VARCHAR(20) MASKED WITH (FUNCTION = 'partial(2, \"XXXX\", 2)')
+              );
+              INSERT INTO ddm_t VALUES (1, 'alice@example.com', 'topsecret', '5551234567');
+              CREATE USER reader WITHOUT LOGIN;
+              GRANT SELECT ON dbo.ddm_t TO reader;
+              EXECUTE AS USER = 'reader';
+              DECLARE @e1 VARCHAR(50), @s1 VARCHAR(20), @p1 VARCHAR(20);
+              SELECT @e1 = email, @s1 = secret, @p1 = phone FROM dbo.ddm_t WHERE id = 1;
+              REVERT;
+              GRANT UNMASK TO reader;
+              EXECUTE AS USER = 'reader';
+              DECLARE @e2 VARCHAR(50), @s2 VARCHAR(20), @p2 VARCHAR(20);
+              SELECT @e2 = email, @s2 = secret, @p2 = phone FROM dbo.ddm_t WHERE id = 1;
+              REVERT;
+              SELECT @e1, @s1, @p1, @e2, @s2, @p2;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "view_group_by_having_outer_where",
+        sql: "CREATE TABLE vt6 (grp VARCHAR(5), v INT);
+              INSERT INTO vt6 VALUES ('a', 10), ('a', 20), ('b', 5), ('c', 100);
+              GO
+              CREATE VIEW v_agg AS SELECT grp, SUM(v) AS total FROM vt6 GROUP BY grp HAVING SUM(v) >= 20;
+              GO
+              SELECT grp, total FROM v_agg WHERE total < 100 ORDER BY grp;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "schemabound_view_blocks_drop_table_3729",
+        sql: "CREATE TABLE vt7 (id INT PRIMARY KEY);
+              GO
+              CREATE VIEW v_sb WITH SCHEMABINDING AS SELECT id FROM dbo.vt7;
+              GO
+              DROP TABLE dbo.vt7;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "sp_refreshview_after_alter_table",
+        sql: "CREATE TABLE vt8 (id INT PRIMARY KEY, a INT);
+              INSERT INTO vt8 VALUES (1, 10);
+              GO
+              CREATE VIEW v_ref AS SELECT * FROM dbo.vt8;
+              GO
+              ALTER TABLE dbo.vt8 ADD b INT NOT NULL DEFAULT 77;
+              EXEC sp_refreshview N'dbo.v_ref';
+              GO
+              SELECT id, a, b FROM dbo.v_ref;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_views_cte_rls_ddm_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "VIEWS / CTE / RLS / DDM MATRIX",
+        VIEWS_CTE_RLS_DDM_CASES,
+        "tsql_lite_vcrd",
+    ));
+}
+
+// ── Family 11: Sequences, Synonyms, Extended Properties, Spatial/HID ─────
+
+const SPATIAL_SEQ_SYN_EXTPROP_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "sequence_basic_start_increment",
+        sql: "CREATE SEQUENCE dbo.seq1 AS INT START WITH 10 INCREMENT BY 5;
+              SELECT NEXT VALUE FOR dbo.seq1, NEXT VALUE FOR dbo.seq1, NEXT VALUE FOR dbo.seq1;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "sequence_cycle_wraps_around",
+        sql: "CREATE SEQUENCE dbo.seq_c AS INT START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 3 CYCLE;
+              SELECT NEXT VALUE FOR dbo.seq_c, NEXT VALUE FOR dbo.seq_c, NEXT VALUE FOR dbo.seq_c, NEXT VALUE FOR dbo.seq_c;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "sequence_no_cycle_overflow_error",
+        sql: "CREATE SEQUENCE dbo.seq_nc AS INT START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 2 NO CYCLE;
+              DECLARE @a INT = NEXT VALUE FOR dbo.seq_nc;
+              DECLARE @b INT = NEXT VALUE FOR dbo.seq_nc;
+              SELECT NEXT VALUE FOR dbo.seq_nc;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "sequence_alter_restart_with",
+        sql: "CREATE SEQUENCE dbo.seq_r AS INT START WITH 1 INCREMENT BY 1;
+              DECLARE @a INT = NEXT VALUE FOR dbo.seq_r;
+              ALTER SEQUENCE dbo.seq_r RESTART WITH 50 INCREMENT BY 10;
+              SELECT @a, NEXT VALUE FOR dbo.seq_r, NEXT VALUE FOR dbo.seq_r;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "sequence_over_order_by",
+        sql: "CREATE TABLE st1 (k INT PRIMARY KEY, name VARCHAR(10));
+              INSERT INTO st1 VALUES (3, 'c'), (1, 'a'), (2, 'b');
+              CREATE SEQUENCE dbo.seq_o AS INT START WITH 100 INCREMENT BY 1;
+              SELECT NEXT VALUE FOR dbo.seq_o OVER (ORDER BY k) AS s, name FROM st1 ORDER BY k;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "sequence_rollback_immunity",
+        sql: "CREATE SEQUENCE dbo.seq_rb AS INT START WITH 1 INCREMENT BY 1;
+              BEGIN TRANSACTION;
+              DECLARE @a INT = NEXT VALUE FOR dbo.seq_rb;
+              ROLLBACK TRANSACTION;
+              SELECT @a, NEXT VALUE FOR dbo.seq_rb;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "synonym_table_crud",
+        sql: "CREATE TABLE syn_base (id INT PRIMARY KEY, v INT);
+              CREATE SYNONYM dbo.syn_tbl FOR dbo.syn_base;
+              INSERT INTO dbo.syn_tbl VALUES (1, 10), (2, 20);
+              UPDATE dbo.syn_tbl SET v = 99 WHERE id = 2;
+              DELETE FROM dbo.syn_tbl WHERE id = 1;
+              SELECT id, v FROM dbo.syn_tbl ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "synonym_procedure_exec",
+        sql: "CREATE PROCEDURE dbo.usp_syn_tgt @x INT AS SELECT @x * 5;
+              GO
+              CREATE SYNONYM dbo.syn_proc FOR dbo.usp_syn_tgt;
+              EXEC dbo.syn_proc 6;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "synonym_drop_and_missing_error",
+        sql: "CREATE TABLE syn_b2 (id INT);
+              CREATE SYNONYM dbo.syn_d FOR dbo.syn_b2;
+              DROP SYNONYM dbo.syn_d;
+              SELECT * FROM dbo.syn_d;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "extended_property_add_list_update_drop",
+        sql: "CREATE TABLE ep_t (id INT PRIMARY KEY, name VARCHAR(10));
+              EXEC sp_addextendedproperty @name = N'MS_Description', @value = N'desc1', @level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'TABLE', @level1name = N'ep_t';
+              EXEC sp_addextendedproperty @name = N'MS_Description', @value = N'col1', @level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'TABLE', @level1name = N'ep_t', @level2type = N'COLUMN', @level2name = N'name';
+              DECLARE @v1 NVARCHAR(50) = (SELECT CAST(value AS NVARCHAR(50)) FROM fn_listextendedproperty(N'MS_Description', N'SCHEMA', N'dbo', N'TABLE', N'ep_t', NULL, NULL));
+              EXEC sp_updateextendedproperty @name = N'MS_Description', @value = N'desc2', @level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'TABLE', @level1name = N'ep_t';
+              DECLARE @v2 NVARCHAR(50) = (SELECT CAST(value AS NVARCHAR(50)) FROM fn_listextendedproperty(N'MS_Description', N'SCHEMA', N'dbo', N'TABLE', N'ep_t', NULL, NULL));
+              EXEC sp_dropextendedproperty @name = N'MS_Description', @level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'TABLE', @level1name = N'ep_t';
+              DECLARE @c_after INT = (SELECT COUNT(*) FROM fn_listextendedproperty(N'MS_Description', N'SCHEMA', N'dbo', N'TABLE', N'ep_t', NULL, NULL));
+              SELECT @v1, @v2, @c_after;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "geometry_point_area_distance_astext",
+        sql: "DECLARE @p1 GEOMETRY = GEOMETRY::STGeomFromText('POINT(0 0)', 0);
+              DECLARE @p2 GEOMETRY = GEOMETRY::STGeomFromText('POINT(3 4)', 0);
+              DECLARE @poly GEOMETRY = GEOMETRY::STGeomFromText('POLYGON((0 0, 4 0, 4 3, 0 3, 0 0))', 0);
+              SELECT @p1.STAsText(), @p1.STDistance(@p2), @poly.STArea();",
+        ordered: true,
+    },
+    MegaCase {
+        name: "hierarchyid_root_parse_level",
+        sql: "DECLARE @r HIERARCHYID = HIERARCHYID::GetRoot();
+              DECLARE @c HIERARCHYID = HIERARCHYID::Parse('/1/2/3/');
+              SELECT @r.ToString(), @c.ToString(), @c.GetLevel();",
+        ordered: true,
+    },
+    MegaCase {
+        name: "catalog_sys_sequences_synonyms_extprops",
+        sql: "CREATE TABLE cat_t (id INT PRIMARY KEY);
+              CREATE SEQUENCE dbo.cat_seq AS INT START WITH 1 INCREMENT BY 1;
+              CREATE SYNONYM dbo.cat_syn FOR dbo.cat_t;
+              EXEC sp_addextendedproperty @name = N'Tag', @value = N'v1', @level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'TABLE', @level1name = N'cat_t';
+              SELECT (SELECT COUNT(*) FROM sys.sequences WHERE name = 'cat_seq'),
+                     (SELECT COUNT(*) FROM sys.synonyms WHERE name = 'cat_syn'),
+                     (SELECT COUNT(*) FROM sys.extended_properties WHERE name = 'Tag');",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_spatial_seq_syn_extprop_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "SPATIAL / SEQUENCE / SYNONYM / EXTPROP MATRIX",
+        SPATIAL_SEQ_SYN_EXTPROP_CASES,
+        "tsql_lite_ssse",
+    ));
+}

@@ -758,6 +758,7 @@ const BUILTIN_NULL_MATRIX: &[(&str, NullSpec)] = &[
     ("HIERARCHYID::GETROOT", NullSpec::Exempt),
     ("__METHOD_STDISTANCE", NullSpec::Exempt),
     ("__METHOD_STASTEXT", NullSpec::Exempt),
+    ("__METHOD_STAREA", NullSpec::Exempt),
     ("__METHOD_LAT", NullSpec::Exempt),
     ("__METHOD_LONG", NullSpec::Exempt),
     ("__METHOD_STX", NullSpec::Exempt),

@@ -24,9 +24,19 @@ pub(crate) fn eval_special_runtime_expr(
                 })
             }
         }
-        Expr::NextValueFor { sequence_name } => {
+        Expr::NextValueFor { sequence_name, .. } => {
             let schema = sequence_name.schema_or_dbo();
+            if let Some(cache) = ctx.session.extras.row_sequence_cache.as_ref() {
+                if let Some((_, _, cached)) = cache.iter().find(|(s, n, _)| {
+                    s.eq_ignore_ascii_case(schema) && n.eq_ignore_ascii_case(&sequence_name.name)
+                }) {
+                    return Ok(Value::BigInt(*cached));
+                }
+            }
             let val = catalog.next_sequence_value_shared(schema, &sequence_name.name)?;
+            if let Some(cache) = ctx.session.extras.row_sequence_cache.as_mut() {
+                cache.push((schema.to_string(), sequence_name.name.clone(), val));
+            }
             Ok(Value::BigInt(val))
         }
         _ => Err(DbError::Execution(

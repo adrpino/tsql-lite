@@ -35,6 +35,7 @@ pub struct ForXmlClause {
     pub path: Option<String>,
     pub root: Option<String>,
     pub type_directive: bool,
+    pub xsinil: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

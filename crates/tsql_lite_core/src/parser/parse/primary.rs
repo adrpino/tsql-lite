@@ -180,7 +180,11 @@ pub fn parse_primary(parser: &mut Parser) -> ParseResult<Expr> {
             parser.expect_keyword(Keyword::For)?;
             let sequence_name =
                 crate::parser::parse::statements::query::parse_multipart_name(parser)?;
-            Ok(Expr::NextValueFor { sequence_name })
+            let over_order_by = parse_next_value_over_order_by(parser)?;
+            Ok(Expr::NextValueFor {
+                sequence_name,
+                over_order_by,
+            })
         }
         Some(Token::Keyword(k))
             if matches!(
@@ -391,10 +395,27 @@ pub fn parse_try_convert(parser: &mut Parser) -> ParseResult<Expr> {
     })
 }
 
+fn parse_next_value_over_order_by(parser: &mut Parser) -> ParseResult<Vec<OrderByExpr>> {
+    if !parser.at_keyword(Keyword::Over) {
+        return Ok(Vec::new());
+    }
+    let _ = parser.next(); // OVER
+    parser.expect_lparen()?;
+    parser.expect_keyword(Keyword::Order)?;
+    parser.expect_keyword(Keyword::By)?;
+    let order_by = parse_comma_list(
+        parser,
+        crate::parser::parse::statements::query::parse_order_by_expr,
+    )?;
+    parser.expect_rparen()?;
+    Ok(order_by)
+}
+
 fn map_instance_method_name(method: &str) -> Option<&'static str> {
     match method.to_ascii_uppercase().as_str() {
         "STDISTANCE" => Some("__METHOD_STDISTANCE"),
         "STASTEXT" => Some("__METHOD_STASTEXT"),
+        "STAREA" => Some("__METHOD_STAREA"),
         "TOSTRING" => Some("__METHOD_TOSTRING"),
         "GETLEVEL" => Some("__METHOD_GETLEVEL"),
         "ISDESCENDANTOF" => Some("__METHOD_ISDESCENDANTOF"),

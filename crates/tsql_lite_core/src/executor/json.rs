@@ -158,9 +158,11 @@ pub fn json_value(json_str: &str, path: &str) -> Result<Value, DbError> {
     match result {
         None => {
             if mods.strict {
-                Err(DbError::Execution(
-                    "Property cannot be found on the specified JSON path.".into(),
-                ))
+                Err(DbError::Custom {
+                    class: 16,
+                    number: 13608,
+                    message: "Property cannot be found on the specified JSON path.".into(),
+                })
             } else {
                 Ok(Value::Null)
             }
@@ -192,9 +194,11 @@ pub fn json_query(json_str: &str, path: &str) -> Result<Value, DbError> {
     match result {
         None => {
             if mods.strict {
-                Err(DbError::Execution(
-                    "Property cannot be found on the specified JSON path.".into(),
-                ))
+                Err(DbError::Custom {
+                    class: 16,
+                    number: 13608,
+                    message: "Property cannot be found on the specified JSON path.".into(),
+                })
             } else {
                 Ok(Value::Null)
             }
@@ -301,13 +305,13 @@ pub fn is_json(json_str: &str) -> Result<Value, DbError> {
         serde_json::from_str::<JsonValue>(json_str),
         Ok(JsonValue::Object(_) | JsonValue::Array(_))
     );
-    Ok(Value::Bit(is_valid))
+    Ok(Value::Int(i32::from(is_valid)))
 }
 
 pub fn is_json_typed(json_str: &str, json_type: &str) -> Result<Value, DbError> {
     let parsed = match serde_json::from_str::<JsonValue>(json_str) {
         Ok(v) => v,
-        Err(_) => return Ok(Value::Bit(false)),
+        Err(_) => return Ok(Value::Int(0)),
     };
     let matches = match json_type.trim().to_ascii_uppercase().as_str() {
         "VALUE" => true,
@@ -323,7 +327,7 @@ pub fn is_json_typed(json_str: &str, json_type: &str) -> Result<Value, DbError> 
             )));
         }
     };
-    Ok(Value::Bit(matches))
+    Ok(Value::Int(i32::from(matches)))
 }
 
 pub fn json_path_exists(json_str: &str, path: &str) -> Result<Value, DbError> {
@@ -560,26 +564,14 @@ fn json_value_at_path<'a>(json: &'a JsonValue, path: &str) -> Option<&'a JsonVal
         return Some(json);
     }
 
-    let parts: Vec<&str> = path.split('.').collect();
     let mut current = json;
-
-    for part in parts {
+    for part in path.split('.') {
         let (key, index) = parse_path_part(part);
-
+        if !key.is_empty() {
+            current = current.as_object()?.get(&key)?;
+        }
         if let Some(idx) = index {
-            match current {
-                JsonValue::Array(arr) if idx < arr.len() => {
-                    current = &arr[idx];
-                }
-                _ => return None,
-            }
-        } else {
-            match current {
-                JsonValue::Object(map) => {
-                    current = map.get(&key)?;
-                }
-                _ => return None,
-            }
+            current = current.as_array()?.get(idx)?;
         }
     }
 
@@ -840,8 +832,8 @@ mod tests {
 
     #[test]
     fn test_is_json() {
-        assert_eq!(is_json(r#"{"valid": true}"#).unwrap(), Value::Bit(true));
-        assert_eq!(is_json("not json").unwrap(), Value::Bit(false));
+        assert_eq!(is_json(r#"{"valid": true}"#).unwrap(), Value::Int(1));
+        assert_eq!(is_json("not json").unwrap(), Value::Int(0));
     }
 
     #[test]

@@ -193,10 +193,10 @@ fn system_functions_isjson_two_arg_and_version_parity() {
         rows[0][6].to_string_value()
     );
     assert_eq!(rows[0][7], Value::NVarChar("localhost".into()));
-    assert_eq!(rows[0][8], Value::Bit(true));
-    assert_eq!(rows[0][9], Value::Bit(false));
-    assert_eq!(rows[0][10], Value::Bit(true));
-    assert_eq!(rows[0][11], Value::Bit(true));
-    assert_eq!(rows[0][12], Value::Bit(true));
-    assert_eq!(rows[0][13], Value::Bit(false));
+    assert_eq!(rows[0][8], Value::Int(1));
+    assert_eq!(rows[0][9], Value::Int(0));
+    assert_eq!(rows[0][10], Value::Int(1));
+    assert_eq!(rows[0][11], Value::Int(1));
+    assert_eq!(rows[0][12], Value::Int(1));
+    assert_eq!(rows[0][13], Value::Int(0));
 }

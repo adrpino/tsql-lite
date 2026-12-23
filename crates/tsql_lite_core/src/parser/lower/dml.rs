@@ -294,6 +294,7 @@ pub fn lower_select(
                             path: fx.path,
                             root: fx.root,
                             type_directive: fx.type_directive,
+                            xsinil: fx.xsinil,
                         }),
                     for_json: ex.for_json.map(|fj| {
                         executor_ast::statements::query::ForJsonClause {

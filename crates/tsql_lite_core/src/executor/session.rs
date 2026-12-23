@@ -211,6 +211,9 @@ pub struct SessionExtras {
     /// Statement-scoped cache of virtual metadata tables (e.g. `sys.objects`, `sys.all_columns`),
     /// active only during a single query or DML statement so DDL changes are always visible.
     pub(crate) virtual_table_cache: Option<VirtualTableCache>,
+    /// Per-row cache so multiple `NEXT VALUE FOR seq` references in the same SELECT row
+    /// return the same sequence value (SQL Server increments a sequence once per row).
+    pub(crate) row_sequence_cache: Option<Vec<(String, String, i64)>>,
 }
 
 impl SessionExtras {
@@ -226,6 +229,7 @@ impl SessionExtras {
             host_temp_scopes: Vec::new(),
             in_rls_predicate: false,
             virtual_table_cache: None,
+            row_sequence_cache: None,
         }
     }
 
@@ -240,6 +244,7 @@ impl SessionExtras {
         self.row_locks = None;
         self.in_rls_predicate = false;
         self.virtual_table_cache = None;
+        self.row_sequence_cache = None;
     }
 }
 

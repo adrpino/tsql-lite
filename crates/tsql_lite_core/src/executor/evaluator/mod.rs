@@ -768,21 +768,80 @@ fn eval_at_time_zone(dt_val: Value, tz_name: &str) -> Result<Value, DbError> {
     }
 }
 
+fn extract_xml_target_tag(raw: &str) -> &str {
+    let no_idx = raw.split('[').next().unwrap_or(raw).trim();
+    let unwrapped = strip_outer_parens(no_idx).trim();
+    let no_text = unwrapped.strip_suffix("/text()").unwrap_or(unwrapped);
+    no_text.rsplit('/').next().unwrap_or("").trim()
+}
+
+fn replace_xml_element_text(xml: &str, tag: &str, new_val: &str) -> String {
+    let open_prefix = format!("<{}", tag);
+    let close_tag = format!("</{}>", tag);
+    let mut cursor = 0usize;
+    while let Some(rel) = xml[cursor..].find(&open_prefix) {
+        let start = cursor + rel;
+        let after_name = start + open_prefix.len();
+        let next_ch = xml.as_bytes().get(after_name).copied();
+        if !matches!(
+            next_ch,
+            Some(b'>') | Some(b'/') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')
+        ) {
+            cursor = after_name;
+            continue;
+        }
+        let Some(gt_rel) = xml[start..].find('>') else {
+            break;
+        };
+        let gt_idx = start + gt_rel;
+        if xml.as_bytes().get(gt_idx.saturating_sub(1)) == Some(&b'/') {
+            let mut out = String::with_capacity(xml.len() + new_val.len() + tag.len() + 3);
+            out.push_str(&xml[..gt_idx - 1]);
+            out.push('>');
+            out.push_str(new_val);
+            out.push_str(&close_tag);
+            out.push_str(&xml[gt_idx + 1..]);
+            return out;
+        }
+        let Some(close_rel) = xml[gt_idx + 1..].find(&close_tag) else {
+            break;
+        };
+        let close_start = gt_idx + 1 + close_rel;
+        let mut out = String::with_capacity(xml.len() + new_val.len());
+        out.push_str(&xml[..=gt_idx]);
+        out.push_str(new_val);
+        out.push_str(&xml[close_start..]);
+        return out;
+    }
+    xml.to_string()
+}
+
 fn eval_xml_modify(xml: &str, dml: &str, injected: Option<&str>) -> String {
     let trimmed = dml.trim();
     let lower = trimmed.to_ascii_lowercase();
 
-    // Handle `delete (/Root/Child)` or `delete /Root/Child`
+    // Handle `delete (/Root/Child)[1]` or `delete /Root/Child`
     if lower.starts_with("delete ") {
-        let path_part = trimmed["delete ".len()..]
-            .trim()
-            .trim_start_matches('(')
-            .trim_end_matches(')')
-            .trim();
-        let path_clean = path_part.split('[').next().unwrap_or(path_part).trim();
-        let target_tag = path_clean.rsplit('/').next().unwrap_or("").trim();
+        let target_tag = extract_xml_target_tag(&trimmed["delete ".len()..]);
         if !target_tag.is_empty() {
             return remove_xml_elements_by_tag(xml, target_tag);
+        }
+        return xml.to_string();
+    }
+
+    // Handle `replace value of (/Root/Child/text())[1] with "val"` (or `sql:variable(...)`)
+    if lower.starts_with("replace value of ") {
+        if let Some(with_pos) = lower.rfind(" with ") {
+            let target_tag = extract_xml_target_tag(&trimmed["replace value of ".len()..with_pos]);
+            let rhs = trimmed[with_pos + " with ".len()..].trim();
+            let new_val = if let Some(inj) = injected {
+                inj
+            } else {
+                rhs.trim_matches('"').trim_matches('\'')
+            };
+            if !target_tag.is_empty() {
+                return replace_xml_element_text(xml, target_tag, new_val);
+            }
         }
         return xml.to_string();
     }
@@ -805,13 +864,7 @@ fn eval_xml_modify(xml: &str, dml: &str, injected: Option<&str>) -> String {
                 };
                 frag.to_string()
             };
-            let target_part = trimmed[into_pos + " into ".len()..].trim();
-            let target_no_idx = target_part.split('[').next().unwrap_or(target_part).trim();
-            let target_clean = target_no_idx
-                .trim_start_matches('(')
-                .trim_end_matches(')')
-                .trim();
-            let target_tag = target_clean.rsplit('/').next().unwrap_or("").trim();
+            let target_tag = extract_xml_target_tag(&trimmed[into_pos + " into ".len()..]);
             if !target_tag.is_empty() && !fragment.is_empty() {
                 if as_first {
                     let open_prefix = format!("<{}", target_tag);
@@ -876,31 +929,37 @@ fn eval_xml_modify(xml: &str, dml: &str, injected: Option<&str>) -> String {
 fn remove_xml_elements_by_tag(xml: &str, tag: &str) -> String {
     let open_prefix = format!("<{}", tag);
     let close_tag = format!("</{}>", tag);
-    let mut result = xml.to_string();
-    while let Some(start) = result.find(&open_prefix) {
+    let mut out = String::with_capacity(xml.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = xml[cursor..].find(&open_prefix) {
+        let start = cursor + rel;
         let after_name = start + open_prefix.len();
-        let next_ch = result.as_bytes().get(after_name).copied();
+        let next_ch = xml.as_bytes().get(after_name).copied();
         if !matches!(
             next_ch,
             Some(b'>') | Some(b'/') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')
         ) {
-            break;
+            out.push_str(&xml[cursor..after_name]);
+            cursor = after_name;
+            continue;
         }
-        let Some(gt_rel) = result[start..].find('>') else {
+        let Some(gt_rel) = xml[start..].find('>') else {
             break;
         };
         let gt_idx = start + gt_rel;
-        if result.as_bytes().get(gt_idx.saturating_sub(1)) == Some(&b'/') {
-            result.replace_range(start..=gt_idx, "");
+        out.push_str(&xml[cursor..start]);
+        if xml.as_bytes().get(gt_idx.saturating_sub(1)) == Some(&b'/') {
+            cursor = gt_idx + 1;
             continue;
         }
-        let Some(close_rel) = result[gt_idx + 1..].find(&close_tag) else {
-            break;
+        let Some(close_rel) = xml[gt_idx + 1..].find(&close_tag) else {
+            out.push_str(&xml[start..]);
+            return out;
         };
-        let close_end = gt_idx + 1 + close_rel + close_tag.len();
-        result.replace_range(start..close_end, "");
+        cursor = gt_idx + 1 + close_rel + close_tag.len();
     }
-    result
+    out.push_str(&xml[cursor..]);
+    out
 }
 
 fn unescape_xml_entities(s: &str) -> String {
@@ -1283,5 +1342,35 @@ fn parse_xml_value_target_type(sql_type: &str) -> crate::types::DataType {
         "UNIQUEIDENTIFIER" => crate::types::DataType::UniqueIdentifier,
         "VARCHAR" | "CHAR" => crate::types::DataType::VarChar { max_len: u16::MAX },
         _ => crate::types::DataType::NVarChar { max_len: u16::MAX },
+    }
+}
+
+#[cfg(test)]
+mod xml_modify_tests {
+    use super::*;
+
+    #[test]
+    fn extract_target_tag_handles_parens_index_and_text() {
+        assert_eq!(extract_xml_target_tag("(/r/a)[1]"), "a");
+        assert_eq!(extract_xml_target_tag("(/r/a/text())[1]"), "a");
+        assert_eq!(extract_xml_target_tag("/r/b"), "b");
+    }
+
+    #[test]
+    fn remove_xml_elements_skips_prefix_collisions_in_single_pass() {
+        let xml = "<r><ab>keep</ab><a>drop</a><a/><b>2</b></r>";
+        assert_eq!(remove_xml_elements_by_tag(xml, "a"), "<r><ab>keep</ab><b>2</b></r>");
+    }
+
+    #[test]
+    fn replace_xml_element_text_updates_text_and_self_closing() {
+        assert_eq!(
+            eval_xml_modify("<r><a>10</a></r>", "replace value of (/r/a/text())[1] with \"99\"", None),
+            "<r><a>99</a></r>"
+        );
+        assert_eq!(
+            eval_xml_modify("<r><ab>keep</ab><a/></r>", "replace value of (/r/a/text())[1] with \"x\"", None),
+            "<r><ab>keep</ab><a>x</a></r>"
+        );
     }
 }

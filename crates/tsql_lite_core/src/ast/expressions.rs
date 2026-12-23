@@ -86,6 +86,8 @@ pub enum Expr {
     },
     NextValueFor {
         sequence_name: Box<crate::ast::ObjectName>,
+        #[cfg_attr(feature = "checkpoint", serde(default))]
+        over_order_by: Vec<OrderByExpr>,
     },
 }
 

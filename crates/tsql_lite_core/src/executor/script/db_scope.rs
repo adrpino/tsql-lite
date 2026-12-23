@@ -592,7 +592,7 @@ fn qualify_expr(expr: &mut Expr, current_db: &str, catalog: &dyn Catalog) {
                 qualify_expr(&mut o.expr, current_db, catalog);
             }
         }
-        Expr::NextValueFor { sequence_name } => {
+        Expr::NextValueFor { sequence_name, .. } => {
             qualify_object_name(sequence_name, current_db, catalog);
         }
         _ => {}

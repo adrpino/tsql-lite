@@ -16,14 +16,14 @@ fn query(engine: &mut Engine, sql: &str) -> tsql_lite_core::QueryResult {
 fn test_isjson_valid() {
     let mut engine = Engine::new();
     let result = query(&mut engine, "SELECT ISJSON('{}')");
-    assert_eq!(result.rows[0][0], Value::Bit(true));
+    assert_eq!(result.rows[0][0], Value::Int(1));
 }
 
 #[test]
 fn test_isjson_invalid() {
     let mut engine = Engine::new();
     let result = query(&mut engine, "SELECT ISJSON('not json')");
-    assert_eq!(result.rows[0][0], Value::Bit(false));
+    assert_eq!(result.rows[0][0], Value::Int(0));
 }
 
 #[test]

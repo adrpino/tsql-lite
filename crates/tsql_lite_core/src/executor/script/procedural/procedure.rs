@@ -190,11 +190,18 @@ impl<'a> ScriptExecutor<'a> {
             return Ok(res);
         }
 
-        let schema = stmt.name.schema_or_dbo().to_string();
-        let Some(routine) = self.catalog.find_routine(&schema, &stmt.name.name).cloned() else {
+        let mut schema = stmt.name.schema_or_dbo().to_string();
+        let mut proc_name = stmt.name.name.clone();
+        if self.catalog.find_routine(&schema, &proc_name).is_none() {
+            if let Some(syn) = self.catalog.find_synonym(&schema, &proc_name).cloned() {
+                schema = syn.base_object.schema_or_dbo().to_string();
+                proc_name = syn.base_object.name;
+            }
+        }
+        let Some(routine) = self.catalog.find_routine(&schema, &proc_name).cloned() else {
             return Err(DbError::object_not_found(format!(
                 "procedure '{}.{}'",
-                schema, stmt.name.name
+                schema, proc_name
             )));
         };
         let crate::catalog::RoutineDef {

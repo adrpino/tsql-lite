@@ -397,9 +397,11 @@ pub fn lower_data_type(
             Ok(executor_ast::data_types::DataTypeSpec::DateTimeOffset(s))
         }
         ast::DataType::SmallDateTime => Ok(executor_ast::data_types::DataTypeSpec::SmallDateTime),
-        ast::DataType::Image => Ok(executor_ast::data_types::DataTypeSpec::VarBinary(8000)),
-        ast::DataType::Text => Ok(executor_ast::data_types::DataTypeSpec::VarChar(8000)),
-        ast::DataType::NText => Ok(executor_ast::data_types::DataTypeSpec::NVarChar(4000)),
+        ast::DataType::Image => Ok(executor_ast::data_types::DataTypeSpec::VarBinary(
+            u16::MAX,
+        )),
+        ast::DataType::Text => Ok(executor_ast::data_types::DataTypeSpec::VarChar(u16::MAX)),
+        ast::DataType::NText => Ok(executor_ast::data_types::DataTypeSpec::NVarChar(u16::MAX)),
         ast::DataType::Table => Ok(executor_ast::data_types::DataTypeSpec::VarChar(255)),
         ast::DataType::Custom(raw) => {
             let parts: Vec<String> = raw

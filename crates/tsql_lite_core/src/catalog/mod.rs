@@ -58,6 +58,10 @@ pub struct IdentityDef {
     pub seed: i64,
     pub increment: i64,
     pub current: i64,
+    /// Tracks the last value generated on this column (`None` before first insert
+    /// or after `TRUNCATE TABLE`, so `IDENT_CURRENT()` returns `seed`).
+    #[cfg_attr(feature = "checkpoint", serde(default))]
+    pub last_value: Option<i64>,
 }
 
 impl IdentityDef {
@@ -66,12 +70,14 @@ impl IdentityDef {
             seed,
             increment,
             current: seed,
+            last_value: None,
         }
     }
 
     pub fn next_value(&mut self) -> i64 {
         let value = self.current;
         self.current += self.increment;
+        self.last_value = Some(value);
         value
     }
 }

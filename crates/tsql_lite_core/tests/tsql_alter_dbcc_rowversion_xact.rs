@@ -154,7 +154,7 @@ fn dbcc_checkident_reseeds_and_validates_identity_columns() {
     .expect("reseed 100");
     assert_eq!(
         query(&engine, "SELECT IDENT_CURRENT('dbo.Logs');").rows[0][0],
-        Value::BigInt(100)
+        Value::Decimal(100, 0)
     );
     run(&engine, "INSERT INTO dbo.Logs (Msg) VALUES ('d');").expect("insert d");
     assert_eq!(

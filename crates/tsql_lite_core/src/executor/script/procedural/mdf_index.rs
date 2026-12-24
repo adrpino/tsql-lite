@@ -935,6 +935,7 @@ mod tests {
             seed: 10,
             increment: 5,
             current: 25,
+            last_value: Some(20),
         };
         let bytes = encode_identity_idtval(56, &ident, Some(20)).unwrap();
         assert_eq!(

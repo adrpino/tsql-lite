@@ -333,6 +333,17 @@ fn first_from_table_tag(from_clause: Option<&crate::ast::FromNode>) -> Option<&s
     }
 }
 
+fn format_serialized_datetime(val: &crate::types::Value) -> Option<String> {
+    match val {
+        crate::types::Value::DateTime(v)
+        | crate::types::Value::DateTime2(v)
+        | crate::types::Value::SmallDateTime(v) => {
+            Some(v.format("%Y-%m-%dT%H:%M:%S%.f").to_string())
+        }
+        _ => None,
+    }
+}
+
 fn format_for_xml_result(
     result: &QueryResult,
     projection_items: &[crate::ast::SelectItem],
@@ -384,7 +395,7 @@ fn format_for_xml_result(
                 }
                 continue;
             }
-            let text = val.to_string_value();
+            let text = format_serialized_datetime(val).unwrap_or_else(|| val.to_string_value());
             let is_xml_typed = matches!(
                 result.column_types.get(i),
                 Some(crate::types::DataType::Xml)
@@ -511,7 +522,9 @@ fn value_to_for_json(val: &crate::types::Value) -> serde_json::Value {
                     .unwrap_or_else(|_| serde_json::Value::String(raw))
             }
         }
-        other => serde_json::Value::String(other.to_string_value()),
+        other => serde_json::Value::String(
+            format_serialized_datetime(other).unwrap_or_else(|| other.to_string_value()),
+        ),
     }
 }
 

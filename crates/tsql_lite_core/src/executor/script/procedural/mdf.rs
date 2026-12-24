@@ -1421,6 +1421,7 @@ pub fn extract_database_from_page_map(pages: &MdfPageMap) -> Result<ExtractedMdf
                             seed,
                             increment: inc,
                             current,
+                            last_value: if is_unused { None } else { Some(last_val) },
                         })
                     } else {
                         let max_val = rows
@@ -1437,6 +1438,7 @@ pub fn extract_database_from_page_map(pages: &MdfPageMap) -> Result<ExtractedMdf
                             seed: 1,
                             increment: 1,
                             current: max_val.map(|m| m.saturating_add(1)).unwrap_or(1),
+                            last_value: max_val,
                         })
                     }
                 } else {

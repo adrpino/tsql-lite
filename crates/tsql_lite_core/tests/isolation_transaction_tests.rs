@@ -196,13 +196,13 @@ fn test_identity_in_transaction() {
     engine.exec("BEGIN TRANSACTION").unwrap();
     engine.exec("INSERT INTO t (val) VALUES (100)").unwrap();
     let r = engine.query("SELECT SCOPE_IDENTITY()").unwrap();
-    assert_eq!(r.rows[0][0], Value::BigInt(1));
+    assert_eq!(r.rows[0][0], Value::Decimal(1, 0));
 
     engine.exec("ROLLBACK").unwrap();
 
     engine.exec("INSERT INTO t (val) VALUES (200)").unwrap();
     let r = engine.query("SELECT SCOPE_IDENTITY()").unwrap();
-    assert_eq!(r.rows[0][0], Value::BigInt(1));
+    assert_eq!(r.rows[0][0], Value::Decimal(1, 0));
 }
 
 #[test]

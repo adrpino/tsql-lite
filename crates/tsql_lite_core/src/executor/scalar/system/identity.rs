@@ -315,7 +315,7 @@ pub(crate) fn eval_has_perms_by_name(
 pub(crate) fn eval_scope_identity(ctx: &ExecutionContext) -> Value {
     ctx.session
         .current_scope_identity()
-        .map(Value::BigInt)
+        .map(|v| Value::Decimal(v as i128, 0))
         .unwrap_or(Value::Null)
 }
 

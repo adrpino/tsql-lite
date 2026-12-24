@@ -1082,10 +1082,16 @@ fn catalog_metadata_columns_and_variant_property_functions() {
     let sv = query(
         &mut e,
         "SELECT SQL_VARIANT_PROPERTY(CAST(42 AS INT), 'BaseType'),
-                SQL_VARIANT_PROPERTY(CAST(12.34 AS DECIMAL(10, 2)), 'Scale'),
-                XML_SCHEMA_NAMESPACE(N'dbo', N'MissingSchema')",
+                SQL_VARIANT_PROPERTY(CAST(12.34 AS DECIMAL(10, 2)), 'Scale')",
     );
     assert_eq!(sv.rows[0][0].to_string_value(), "int");
     assert_eq!(sv.rows[0][1].to_integer_i64(), Some(2));
-    assert!(sv.rows[0][2].is_null());
+
+    let err = e
+        .execute_batch(
+            tsql_lite_core::parse_batch("SELECT XML_SCHEMA_NAMESPACE(N'dbo', N'MissingSchema')")
+                .unwrap(),
+        )
+        .unwrap_err();
+    assert_eq!(err.number(), 6314);
 }

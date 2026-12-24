@@ -292,6 +292,8 @@ impl DbError {
                     10713
                 } else if s.contains("The ORDER BY clause is invalid in views, inline functions, derived tables, subqueries, and common table expressions") {
                     1033
+                } else if s.contains("Only one expression can be specified in the select list when the subquery is not introduced with EXISTS.") {
+                    116
                 } else if s.contains("A SELECT statement that assigns a value to a variable must not be combined with data-retrieval operations.") {
                     141
                 } else if s.contains("Length or precision specification 0 is invalid.") {

@@ -759,6 +759,11 @@ const BUILTIN_NULL_MATRIX: &[(&str, NullSpec)] = &[
     ("__METHOD_STDISTANCE", NullSpec::Exempt),
     ("__METHOD_STASTEXT", NullSpec::Exempt),
     ("__METHOD_STAREA", NullSpec::Exempt),
+    ("__METHOD_STLENGTH", NullSpec::Exempt),
+    ("__METHOD_STCONTAINS", NullSpec::Exempt),
+    ("__METHOD_STWITHIN", NullSpec::Exempt),
+    ("__METHOD_STINTERSECTS", NullSpec::Exempt),
+    ("__METHOD_STBUFFER", NullSpec::Exempt),
     ("__METHOD_LAT", NullSpec::Exempt),
     ("__METHOD_LONG", NullSpec::Exempt),
     ("__METHOD_STX", NullSpec::Exempt),
@@ -3222,8 +3227,8 @@ fn matrix_14_negative_grammar_ddl_and_bind_rules() {
                 .execute_batch(parse_batch(setup).unwrap())
                 .expect("setup failed");
         }
-        let err = engine
-            .execute_batch(parse_batch(sql).unwrap())
+        let err = parse_batch(sql)
+            .and_then(|stmts| engine.execute_batch(stmts))
             .unwrap_err();
         assert_eq!(
             err.number(),

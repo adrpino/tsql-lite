@@ -70,6 +70,11 @@ const SYSTEM_FUNCTIONS: &[BuiltinScalarFunction] = &[
     builtin!("__METHOD_STDISTANCE" => tsql_subsystems::eval_spatial_distance),
     builtin!("__METHOD_STASTEXT" => tsql_subsystems::eval_spatial_as_text),
     builtin!("__METHOD_STAREA" => tsql_subsystems::eval_spatial_area),
+    builtin!("__METHOD_STLENGTH" => tsql_subsystems::eval_spatial_length),
+    builtin!("__METHOD_STCONTAINS" => tsql_subsystems::eval_spatial_contains),
+    builtin!("__METHOD_STWITHIN" => tsql_subsystems::eval_spatial_within),
+    builtin!("__METHOD_STINTERSECTS" => tsql_subsystems::eval_spatial_intersects),
+    builtin!("__METHOD_STBUFFER" => tsql_subsystems::eval_spatial_buffer),
     builtin!("__METHOD_LAT" => |args, row, ctx, catalog, storage, clock| {
         tsql_subsystems::eval_spatial_prop("LAT", args, row, ctx, catalog, storage, clock)
     }),
@@ -285,7 +290,13 @@ const SYSTEM_FUNCTIONS: &[BuiltinScalarFunction] = &[
             crate::types::Value::Int(_) => "int",
             crate::types::Value::BigInt(_) => "bigint",
             crate::types::Value::Float(_) => "float",
-            crate::types::Value::Decimal(_, _) => "decimal",
+            crate::types::Value::Decimal(_, _) => {
+                if matches!(&args[0], Expr::FunctionCall { name, .. } if name.eq_ignore_ascii_case("SCOPE_IDENTITY")) {
+                    "numeric"
+                } else {
+                    "decimal"
+                }
+            }
             crate::types::Value::Money(_) => "money",
             crate::types::Value::SmallMoney(_) => "smallmoney",
             crate::types::Value::Char(_) => "char",
@@ -330,13 +341,22 @@ const SYSTEM_FUNCTIONS: &[BuiltinScalarFunction] = &[
             _ => Ok(crate::types::Value::Null),
         }
     }),
-    builtin!("XML_SCHEMA_NAMESPACE" => |args, _row, _ctx, _catalog, _storage, _clock| {
+    builtin!("XML_SCHEMA_NAMESPACE" => |args, row, ctx, catalog, storage, clock| {
         if args.len() < 2 || args.len() > 3 {
             return Err(crate::error::DbError::Execution(
                 "XML_SCHEMA_NAMESPACE expects 2 or 3 arguments".into(),
             ));
         }
-        Ok(crate::types::Value::Null)
+        let coll = crate::executor::evaluator::eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
+        if coll.is_null() {
+            return Ok(crate::types::Value::Null);
+        }
+        let coll_name = coll.to_string_value();
+        Err(crate::error::DbError::Custom {
+            class: 16,
+            number: 6314,
+            message: format!("Collection specified does not exist in metadata : '{coll_name}'"),
+        })
     }),
     builtin!("ORIGINAL_DB_NAME" => |args, _row, ctx, _catalog, _storage, _clock| {
         tsql_metadata::eval_original_db_name(args, ctx)

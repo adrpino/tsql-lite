@@ -10,6 +10,52 @@ use crate::executor::window::WindowExecutor;
 use super::super::QueryExecutor;
 use super::analysis::PipelineState;
 
+pub(crate) fn execute_grouped_items(
+    executor: &QueryExecutor<'_>,
+    query: &RelationalQuery,
+    projection_items: Vec<crate::ast::SelectItem>,
+    source_rows: Vec<JoinedRow>,
+    source_shape: Option<&JoinedRow>,
+    ctx: &mut ExecutionContext,
+    has_window: bool,
+) -> Result<result::QueryResult, DbError> {
+    let group_executor = GroupExecutor {
+        catalog: executor.catalog,
+        storage: executor.storage,
+        clock: executor.clock,
+    };
+    if !query.filter.grouping_sets.is_empty() {
+        return group_executor.execute_grouping_sets_select(
+            projection_items,
+            source_rows,
+            source_shape,
+            &query.filter.group_by,
+            &query.filter.grouping_sets,
+            query.filter.having.as_deref(),
+            ctx,
+        );
+    }
+    if has_window {
+        let surviving_groups = group_executor.collect_surviving_groups(
+            source_rows,
+            &query.filter.group_by,
+            query.filter.having.as_deref(),
+            ctx,
+        )?;
+        let window_executor =
+            WindowExecutor::new(executor.catalog, executor.storage, executor.clock);
+        return window_executor.execute_grouped(&projection_items, surviving_groups, ctx);
+    }
+    group_executor.execute_grouped_select(
+        projection_items,
+        source_rows,
+        source_shape,
+        query.filter.group_by.to_vec(),
+        query.filter.having.as_deref().cloned(),
+        ctx,
+    )
+}
+
 pub(crate) fn execute_projection_stage(
     executor: &QueryExecutor<'_>,
     query: &RelationalQuery,
@@ -23,40 +69,14 @@ pub(crate) fn execute_projection_stage(
         || state.has_aggregate
         || query.filter.having.is_some()
     {
-        let group_executor = GroupExecutor {
-            catalog: executor.catalog,
-            storage: executor.storage,
-            clock: executor.clock,
-        };
-        if !query.filter.grouping_sets.is_empty() {
-            return group_executor.execute_grouping_sets_select(
-                query.projection.items.to_vec(),
-                source_rows,
-                source_shape,
-                &query.filter.group_by,
-                &query.filter.grouping_sets,
-                query.filter.having.as_deref(),
-                ctx,
-            );
-        }
-        if state.has_window {
-            let surviving_groups = group_executor.collect_surviving_groups(
-                source_rows,
-                &query.filter.group_by,
-                query.filter.having.as_deref(),
-                ctx,
-            )?;
-            let window_executor =
-                WindowExecutor::new(executor.catalog, executor.storage, executor.clock);
-            return window_executor.execute_grouped(&query.projection.items, surviving_groups, ctx);
-        }
-        group_executor.execute_grouped_select(
+        execute_grouped_items(
+            executor,
+            query,
             query.projection.items.to_vec(),
             source_rows,
             source_shape,
-            query.filter.group_by.to_vec(),
-            query.filter.having.as_deref().cloned(),
             ctx,
+            state.has_window,
         )
     } else if state.has_window {
         let window_executor =

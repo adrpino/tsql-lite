@@ -147,6 +147,8 @@ const SYSTEM_FUNCTIONS: &[BuiltinScalarFunction] = &[
     builtin!("__METHOD_STWITHIN" => tsql_subsystems::eval_spatial_within),
     builtin!("__METHOD_STINTERSECTS" => tsql_subsystems::eval_spatial_intersects),
     builtin!("__METHOD_STBUFFER" => tsql_subsystems::eval_spatial_buffer),
+    builtin!("__METHOD_STISVALID" => tsql_subsystems::eval_spatial_is_valid),
+    builtin!("__METHOD_STUNION" => tsql_subsystems::eval_spatial_union),
     builtin!("__METHOD_LAT" => |args, row, ctx, catalog, storage, clock| {
         tsql_subsystems::eval_spatial_prop("LAT", args, row, ctx, catalog, storage, clock)
     }),

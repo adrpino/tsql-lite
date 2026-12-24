@@ -8,6 +8,8 @@ pub(crate) struct CollationFlags {
     pub case_sensitive: bool,
     pub accent_sensitive: bool,
     pub binary: bool,
+    pub phonebook: bool,
+    pub turkish: bool,
 }
 
 impl Default for CollationFlags {
@@ -17,6 +19,8 @@ impl Default for CollationFlags {
             case_sensitive: false,
             accent_sensitive: true,
             binary: false,
+            phonebook: false,
+            turkish: false,
         }
     }
 }
@@ -29,14 +33,20 @@ impl CollationFlags {
                 case_sensitive: true,
                 accent_sensitive: true,
                 binary: true,
+                phonebook: false,
+                turkish: false,
             };
         }
         let case_sensitive = upper.contains("_CS_") || upper.ends_with("_CS");
         let accent_sensitive = !(upper.contains("_AI_") || upper.ends_with("_AI"));
+        let phonebook = upper.contains("PHONEBOOK");
+        let turkish = upper.contains("TURKISH");
         Self {
             case_sensitive,
             accent_sensitive,
             binary: false,
+            phonebook,
+            turkish,
         }
     }
 }
@@ -101,11 +111,14 @@ pub(crate) fn strip_latin_accent(c: char) -> char {
     }
 }
 
-fn expand_latin_digraph(ch: char) -> Option<&'static str> {
+fn expand_latin_digraph(ch: char, phonebook: bool) -> Option<&'static str> {
     match ch {
         'ß' | 'ẞ' => Some("ss"),
         'æ' | 'Æ' => Some("ae"),
         'œ' | 'Œ' => Some("oe"),
+        'ä' | 'Ä' if phonebook => Some("ae"),
+        'ö' | 'Ö' if phonebook => Some("oe"),
+        'ü' | 'Ü' if phonebook => Some("ue"),
         _ => None,
     }
 }
@@ -116,7 +129,7 @@ pub(crate) fn fold_str(s: &str, flags: CollationFlags, trim_trailing_spaces: boo
     } else {
         s
     };
-    if base.is_ascii() {
+    if base.is_ascii() && !flags.turkish {
         return if flags.case_sensitive {
             base.to_string()
         } else {
@@ -129,7 +142,17 @@ pub(crate) fn fold_str(s: &str, flags: CollationFlags, trim_trailing_spaces: boo
             continue;
         }
         if !flags.case_sensitive {
-            if let Some(exp) = expand_latin_digraph(ch) {
+            if flags.turkish {
+                if ch == 'İ' {
+                    out.push('i');
+                    continue;
+                }
+                if ch == 'I' {
+                    out.push('ı');
+                    continue;
+                }
+            }
+            if let Some(exp) = expand_latin_digraph(ch, flags.phonebook) {
                 out.push_str(exp);
                 continue;
             }
@@ -231,6 +254,20 @@ mod tests {
                 bin
             ),
             Ordering::Equal
+        );
+        let de_pb = CollationFlags::parse_collation_name("German_PhoneBook_CI_AS");
+        assert_eq!(
+            compare_values_with_collation(
+                &Value::NVarChar("ä".into()),
+                &Value::NVarChar("ae".into()),
+                de_pb
+            ),
+            Ordering::Equal
+        );
+        let tr = CollationFlags::parse_collation_name("Turkish_CI_AS");
+        assert_eq!(
+            fold_str("İI", tr, false),
+            "iı"
         );
     }
 }

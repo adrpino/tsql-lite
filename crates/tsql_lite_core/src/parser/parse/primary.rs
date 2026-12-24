@@ -431,6 +431,8 @@ fn map_instance_method_name(method: &str) -> Option<&'static str> {
         "STWITHIN" => Some("__METHOD_STWITHIN"),
         "STINTERSECTS" => Some("__METHOD_STINTERSECTS"),
         "STBUFFER" => Some("__METHOD_STBUFFER"),
+        "STISVALID" => Some("__METHOD_STISVALID"),
+        "STUNION" => Some("__METHOD_STUNION"),
         "TOSTRING" => Some("__METHOD_TOSTRING"),
         "GETLEVEL" => Some("__METHOD_GETLEVEL"),
         "ISDESCENDANTOF" => Some("__METHOD_ISDESCENDANTOF"),

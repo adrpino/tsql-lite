@@ -34,8 +34,8 @@ impl<'a> QueryExecutor<'a> {
     ) -> Result<QueryResult, DbError> {
         let set_op = query.set_op.take();
         let has_into = query.into_table.is_some();
-        let for_xml = query.for_xml.take();
-        let for_json = query.for_json.take();
+        let mut for_xml = query.for_xml.take();
+        let mut for_json = query.for_json.take();
 
         let mut result = select::execute_select_internal(self, &query, ctx)?;
 
@@ -55,6 +55,18 @@ impl<'a> QueryExecutor<'a> {
                 let is_tail = op.right.set_op.is_none();
                 let mut right_query = RelationalQuery::from_ref(&op.right);
                 right_query.set_op = None;
+                if is_tail {
+                    if let Some(tail_fx) = right_query.for_xml.take() {
+                        if for_xml.is_none() {
+                            for_xml = Some(tail_fx);
+                        }
+                    }
+                    if let Some(tail_fj) = right_query.for_json.take() {
+                        if for_json.is_none() {
+                            for_json = Some(tail_fj);
+                        }
+                    }
+                }
                 if is_tail
                     && right_query.pagination.top.is_none()
                     && (!right_query.sort.order_by.is_empty()
@@ -344,7 +356,125 @@ fn format_serialized_datetime(val: &crate::types::Value) -> Option<String> {
     }
 }
 
-fn format_for_xml_result(
+fn format_for_xml_explicit(result: &QueryResult) -> String {
+    let mut xml = String::new();
+    // Each column (after Tag, Parent) has shape `Element!Tag[!Attr[!directive]]`.
+    struct ExplicitCol {
+        col_idx: usize,
+        element: String,
+        tag: i64,
+        attr: Option<String>,
+        is_element: bool,
+    }
+    let mut specs = Vec::new();
+    for (i, name) in result.columns.iter().enumerate() {
+        let mut parts = name.split('!');
+        let Some(elem) = parts.next() else {
+            continue;
+        };
+        let Some(tag_str) = parts.next() else {
+            continue;
+        };
+        let Ok(tag) = tag_str.parse::<i64>() else {
+            continue;
+        };
+        let attr = parts.next().map(ToString::to_string);
+        let is_element = parts
+            .next()
+            .is_some_and(|d| d.eq_ignore_ascii_case("element"));
+        specs.push(ExplicitCol {
+            col_idx: i,
+            element: elem.to_string(),
+            tag,
+            attr,
+            is_element,
+        });
+    }
+
+    // Stack of currently open (tag_id, element_name, has_child_or_body).
+    let mut stack: Vec<(i64, String, bool)> = Vec::new();
+    for row in &result.rows {
+        let tag = row.first().and_then(|v| v.to_integer_i64()).unwrap_or(1);
+        let parent = row.get(1).and_then(|v| v.to_integer_i64()).unwrap_or(0);
+
+        while let Some((open_tag, open_name, opened)) = stack.last() {
+            if *open_tag == parent && parent != 0 {
+                break;
+            }
+            if *opened {
+                xml.push_str("</");
+                xml.push_str(open_name);
+                xml.push('>');
+            } else {
+                xml.push_str("/>");
+            }
+            stack.pop();
+        }
+        if let Some(last) = stack.last_mut() {
+            if !last.2 {
+                xml.push('>');
+                last.2 = true;
+            }
+        }
+
+        let elem_name = specs
+            .iter()
+            .find(|s| s.tag == tag)
+            .map(|s| s.element.as_str())
+            .unwrap_or("row");
+        xml.push('<');
+        xml.push_str(elem_name);
+        let mut children = Vec::new();
+        for spec in specs.iter().filter(|s| s.tag == tag) {
+            let Some(val) = row.get(spec.col_idx) else {
+                continue;
+            };
+            if matches!(val, crate::types::Value::Null) {
+                continue;
+            }
+            let text = format_serialized_datetime(val).unwrap_or_else(|| val.to_string_value());
+            match &spec.attr {
+                Some(attr) if !spec.is_element => {
+                    let escaped = text
+                        .replace('&', "&amp;")
+                        .replace('"', "&quot;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;");
+                    xml.push(' ');
+                    xml.push_str(attr);
+                    xml.push_str("=\"");
+                    xml.push_str(&escaped);
+                    xml.push('"');
+                }
+                Some(attr) => {
+                    children.push(format!("<{attr}>{}</{attr}>", xml_escape_text(&text)));
+                }
+                None => children.push(xml_escape_text(&text)),
+            }
+        }
+        if !children.is_empty() {
+            xml.push('>');
+            for c in &children {
+                xml.push_str(c);
+            }
+            stack.push((tag, elem_name.to_string(), true));
+        } else {
+            stack.push((tag, elem_name.to_string(), false));
+        }
+    }
+    while let Some((_, open_name, opened)) = stack.pop() {
+        if opened {
+            xml.push_str("</");
+            xml.push_str(&open_name);
+            xml.push('>');
+        } else {
+            xml.push_str("/>");
+        }
+    }
+    xml
+}
+
+pub(crate) fn format_for_xml_result(
     result: &QueryResult,
     projection_items: &[crate::ast::SelectItem],
     from_clause: Option<&crate::ast::FromNode>,
@@ -362,6 +492,20 @@ fn format_for_xml_result(
             column_types: vec![out_type],
             column_nullabilities: vec![true],
             rows: Vec::new(),
+            ..Default::default()
+        };
+    }
+
+    if for_xml.mode.eq_ignore_ascii_case("EXPLICIT") {
+        let mut xml = format_for_xml_explicit(result);
+        if let Some(ref root) = for_xml.root {
+            xml = format!("<{root}>{xml}</{root}>");
+        }
+        return QueryResult {
+            columns: vec![xml_col],
+            column_types: vec![out_type],
+            column_nullabilities: vec![true],
+            rows: vec![vec![crate::types::Value::VarChar(xml)]],
             ..Default::default()
         };
     }
@@ -634,7 +778,7 @@ impl<'a> OrderedJson<'a> {
     }
 }
 
-fn format_for_json_result(
+pub(crate) fn format_for_json_result(
     result: &QueryResult,
     projection: &[crate::ast::SelectItem],
     for_json: &crate::ast::ForJsonClause,
@@ -746,5 +890,36 @@ mod tests {
         assert!(out.starts_with(r#"{"k00":0,"k01":1,"k02":999,"k03":3"#));
         assert!(out.ends_with(r#""k15":15}"#));
         assert!(matches!(obj, OrderedJson::Obj { index: Some(_), .. }));
+    }
+
+    #[test]
+    fn for_xml_explicit_renders_attributes_and_nesting() {
+        let qr = QueryResult {
+            columns: vec![
+                "Tag".into(),
+                "Parent".into(),
+                "Row!1!val".into(),
+                "Child!2!id".into(),
+            ],
+            rows: vec![
+                vec![
+                    crate::types::Value::Int(1),
+                    crate::types::Value::Null,
+                    crate::types::Value::VarChar("hi".into()),
+                    crate::types::Value::Null,
+                ],
+                vec![
+                    crate::types::Value::Int(2),
+                    crate::types::Value::Int(1),
+                    crate::types::Value::Null,
+                    crate::types::Value::Int(7),
+                ],
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            format_for_xml_explicit(&qr),
+            "<Row val=\"hi\"><Child id=\"7\"/></Row>"
+        );
     }
 }

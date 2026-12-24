@@ -4836,3 +4836,74 @@ fn adversarial_ddl_trigger_instead_of_differential() {
         "tsql_lite_ddl",
     ));
 }
+
+// ── Family 18: Verified 7 items (v0.3.71) ────────────────────────────────
+
+const VERIFIED_7_V0371_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "declare_varbinary_truncates_on_fixed_limit",
+        sql: "DECLARE @vb VARBINARY(2) = 0x01020304;
+              SELECT CONVERT(VARCHAR(20), @vb, 1), DATALENGTH(@vb);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "raiserror_star_width_and_precision",
+        sql: "BEGIN TRY
+                  RAISERROR(N'[%*.*s]', 16, 1, 6, 3, N'abcdef');
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER(), ERROR_MESSAGE();
+              END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "spatial_multipolygon_isvalid_union",
+        sql: "DECLARE @mp GEOMETRY = GEOMETRY::STGeomFromText('MULTIPOLYGON(((0 0, 1 0, 1 1, 0 1, 0 0)), ((2 0, 3 0, 3 1, 2 1, 2 0)))', 0);
+              DECLARE @a GEOMETRY = GEOMETRY::STGeomFromText('POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))', 0);
+              DECLARE @b GEOMETRY = GEOMETRY::STGeomFromText('POLYGON((1 0, 3 0, 3 2, 1 2, 1 0))', 0);
+              SELECT @mp.STArea(), @mp.STIsValid(), @a.STUnion(@b).STArea();",
+        ordered: true,
+    },
+    MegaCase {
+        name: "for_xml_explicit_single_row_attr",
+        sql: "SELECT 1 AS Tag, NULL AS Parent, 'hi' AS [Row!1!val] FOR XML EXPLICIT;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "for_xml_explicit_nested_parent_child",
+        sql: "SELECT 1 AS Tag, NULL AS Parent, 'p' AS [P!1!name], NULL AS [C!2!id]
+              UNION ALL
+              SELECT 2 AS Tag, 1 AS Parent, NULL, 7
+              FOR XML EXPLICIT;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "collation_greek_cyrillic_german_phonebook",
+        sql: "SELECT CASE WHEN N'α' COLLATE Greek_CI_AS = N'Α' COLLATE Greek_CI_AS THEN 1 ELSE 0 END,
+                     CASE WHEN N'я' COLLATE Cyrillic_General_CI_AS = N'Я' COLLATE Cyrillic_General_CI_AS THEN 1 ELSE 0 END,
+                     CASE WHEN N'ß' COLLATE German_PhoneBook_CI_AS = N'ss' COLLATE German_PhoneBook_CI_AS THEN 1 ELSE 0 END;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "legacy_lob_image_text_ntext_full_40kb",
+        sql: "CREATE TABLE lob_t (i IMAGE, t TEXT, nt NTEXT);
+              INSERT INTO lob_t VALUES (
+                  CAST(REPLICATE(CAST('A' AS VARCHAR(MAX)), 40000) AS VARBINARY(MAX)),
+                  REPLICATE(CAST('B' AS VARCHAR(MAX)), 40000),
+                  REPLICATE(CAST(N'C' AS NVARCHAR(MAX)), 40000)
+              );
+              SELECT DATALENGTH(i), DATALENGTH(t), DATALENGTH(nt) FROM lob_t;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_verified_7_v0371_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "VERIFIED 7 ITEMS (v0.3.71) MATRIX",
+        VERIFIED_7_V0371_CASES,
+        "tsql_lite_v71",
+    ));
+}

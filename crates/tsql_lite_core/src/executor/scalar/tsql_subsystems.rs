@@ -654,6 +654,207 @@ fn decode_spatial_circle(raw: &str) -> Option<(i32, f64, f64, f64)> {
     Some((srid, cx, cy, r))
 }
 
+fn parse_wkt_multipolygon(wkt: &str) -> Result<Vec<Vec<(f64, f64)>>, DbError> {
+    let trimmed = wkt.trim();
+    if trimmed.len() < 12 || !trimmed[..12].eq_ignore_ascii_case("MULTIPOLYGON") {
+        return Err(DbError::Execution(format!(
+            "Unsupported WKT geometry: '{}'",
+            wkt
+        )));
+    }
+    let outer = trimmed[12..]
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or_else(|| DbError::Execution(format!("Unsupported WKT geometry: '{}'", wkt)))?;
+    let mut rings = Vec::new();
+    let mut depth = 0i32;
+    let mut start = None;
+    for (idx, ch) in outer.char_indices() {
+        match ch {
+            '(' => {
+                if depth == 0 {
+                    start = Some(idx);
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(s) = start.take() {
+                        let inner = outer[s + 1..idx]
+                            .trim()
+                            .strip_prefix('(')
+                            .and_then(|b| b.strip_suffix(')'))
+                            .ok_or_else(|| {
+                                DbError::Execution(format!("Invalid WKT MULTIPOLYGON: '{}'", wkt))
+                            })?;
+                        let ring = parse_wkt_coord_list(inner, wkt)?;
+                        if ring.len() < 4 {
+                            return Err(DbError::Execution(format!(
+                                "Invalid WKT POLYGON ring: '{}'",
+                                wkt
+                            )));
+                        }
+                        rings.push(ring);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if rings.is_empty() {
+        return Err(DbError::Execution(format!(
+            "Invalid WKT MULTIPOLYGON: '{}'",
+            wkt
+        )));
+    }
+    Ok(rings)
+}
+
+fn encode_spatial_multipolygon(is_geography: bool, srid: i32, rings: &[Vec<(f64, f64)>]) -> String {
+    let tag = if is_geography {
+        "GEOGMPOLY"
+    } else {
+        "GEOMMPOLY"
+    };
+    let mut out = String::with_capacity(20 + rings.len() * 32);
+    let _ = write!(out, "__{}:{}:", tag, srid);
+    for (ri, ring) in rings.iter().enumerate() {
+        if ri > 0 {
+            out.push(';');
+        }
+        for (pi, (x, y)) in ring.iter().enumerate() {
+            if pi > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{x} {y}");
+        }
+    }
+    out
+}
+
+struct SpatialMultiPolygon {
+    is_geography: bool,
+    rings: Vec<Vec<(f64, f64)>>,
+}
+
+fn decode_spatial_multipolygon(raw: &str) -> Option<SpatialMultiPolygon> {
+    let rest = raw.strip_prefix("__")?;
+    let mut parts = rest.splitn(3, ':');
+    let is_geography = match parts.next()? {
+        "GEOGMPOLY" => true,
+        "GEOMMPOLY" => false,
+        _ => return None,
+    };
+    let _srid = parts.next()?.parse::<i32>().ok()?;
+    let mut rings = Vec::new();
+    for ring_raw in parts.next()?.split(';') {
+        let mut ring = Vec::new();
+        for pair in ring_raw.split(',') {
+            let mut xy = pair.split_whitespace();
+            let x = xy.next()?.parse::<f64>().ok()?;
+            let y = xy.next()?.parse::<f64>().ok()?;
+            ring.push((x, y));
+        }
+        rings.push(ring);
+    }
+    Some(SpatialMultiPolygon {
+        is_geography,
+        rings,
+    })
+}
+
+fn signed_polygon_area(ring: &[(f64, f64)]) -> f64 {
+    ring.windows(2)
+        .map(|p| p[0].0 * p[1].1 - p[1].0 * p[0].1)
+        .sum::<f64>()
+        * 0.5
+}
+
+fn clip_polygon_halfplane(
+    subject: &[(f64, f64)],
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+) -> Vec<(f64, f64)> {
+    if subject.is_empty() {
+        return Vec::new();
+    }
+    let inside = |px: f64, py: f64| (bx - ax) * (py - ay) - (by - ay) * (px - ax) >= -1e-12;
+    let intersect = |x1: f64, y1: f64, x2: f64, y2: f64| {
+        let dx1 = x2 - x1;
+        let dy1 = y2 - y1;
+        let dx2 = bx - ax;
+        let dy2 = by - ay;
+        let denom = dx1 * dy2 - dy1 * dx2;
+        if denom.abs() < 1e-15 {
+            return (x1, y1);
+        }
+        let t = ((ax - x1) * dy2 - (ay - y1) * dx2) / denom;
+        (x1 + t * dx1, y1 + t * dy1)
+    };
+    let mut output = Vec::with_capacity(subject.len() + 2);
+    let mut prev = *subject.last().unwrap();
+    let mut prev_in = inside(prev.0, prev.1);
+    for &curr in subject {
+        let curr_in = inside(curr.0, curr.1);
+        if curr_in {
+            if !prev_in {
+                output.push(intersect(prev.0, prev.1, curr.0, curr.1));
+            }
+            output.push(curr);
+        } else if prev_in {
+            output.push(intersect(prev.0, prev.1, curr.0, curr.1));
+        }
+        prev = curr;
+        prev_in = curr_in;
+    }
+    output
+}
+
+/// Exact convex polygon intersection area via Sutherland-Hodgman clipping.
+fn convex_intersection_area(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
+    let mut subj: Vec<(f64, f64)> = if a.first() == a.last() && a.len() > 1 {
+        a[..a.len() - 1].to_vec()
+    } else {
+        a.to_vec()
+    };
+    if signed_polygon_area(a) < 0.0 {
+        subj.reverse();
+    }
+    let mut clip: Vec<(f64, f64)> = if b.first() == b.last() && b.len() > 1 {
+        b[..b.len() - 1].to_vec()
+    } else {
+        b.to_vec()
+    };
+    if signed_polygon_area(b) < 0.0 {
+        clip.reverse();
+    }
+    for i in 0..clip.len() {
+        let (ax, ay) = clip[i];
+        let (bx, by) = clip[(i + 1) % clip.len()];
+        subj = clip_polygon_halfplane(&subj, ax, ay, bx, by);
+        if subj.is_empty() {
+            return 0.0;
+        }
+    }
+    if subj.len() < 3 {
+        return 0.0;
+    }
+    subj.push(subj[0]);
+    polygon_shoelace_area(&subj)
+}
+
+fn encode_spatial_area_value(area: f64) -> String {
+    format!("__GEOMAREA:{area}")
+}
+
+fn decode_spatial_area_value(raw: &str) -> Option<f64> {
+    raw.strip_prefix("__GEOMAREA:")?.parse::<f64>().ok()
+}
+
 pub(crate) fn eval_spatial_from_text(
     is_geography: bool,
     args: &[Expr],
@@ -676,6 +877,14 @@ pub(crate) fn eval_spatial_from_text(
     let srid = srid_v.to_integer_i64().unwrap_or(0) as i32;
     let wkt = wkt_v.to_string_value();
     let trimmed = wkt.trim();
+    if trimmed.len() >= 12 && trimmed[..12].eq_ignore_ascii_case("MULTIPOLYGON") {
+        let rings = parse_wkt_multipolygon(trimmed)?;
+        return Ok(Value::NVarChar(encode_spatial_multipolygon(
+            is_geography,
+            srid,
+            &rings,
+        )));
+    }
     if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("POLYGON") {
         let ring = parse_wkt_polygon_ring(trimmed)?;
         return Ok(Value::NVarChar(encode_spatial_polygon(
@@ -709,6 +918,23 @@ pub(crate) fn eval_spatial_area(
         return Ok(Value::Null);
     }
     let raw = v.to_string_value();
+    if let Some(area) = decode_spatial_area_value(&raw) {
+        return Ok(Value::Float(area.to_bits()));
+    }
+    if let Some(mp) = decode_spatial_multipolygon(&raw) {
+        let total: f64 = mp
+            .rings
+            .iter()
+            .map(|r| {
+                if mp.is_geography {
+                    geography_polygon_area(r)
+                } else {
+                    polygon_shoelace_area(r)
+                }
+            })
+            .sum();
+        return Ok(Value::Float(total.to_bits()));
+    }
     if let Some(poly) = decode_spatial_polygon(&raw) {
         let area = if poly.is_geography {
             geography_polygon_area(&poly.ring)
@@ -871,6 +1097,59 @@ pub(crate) fn eval_spatial_buffer(
     Ok(Value::NVarChar(encode_spatial_circle(
         pt.srid, pt.a, pt.b, r,
     )))
+}
+
+pub(crate) fn eval_spatial_is_valid(
+    args: &[Expr],
+    row: &[ContextTable],
+    ctx: &mut ExecutionContext<'_>,
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+) -> Result<Value, DbError> {
+    let v = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+    if v.is_null() {
+        return Ok(Value::Null);
+    }
+    let raw = v.to_string_value();
+    let valid = SpatialPoint::decode(&raw).is_some()
+        || decode_spatial_linestring(&raw).is_some()
+        || decode_spatial_polygon(&raw).is_some()
+        || decode_spatial_multipolygon(&raw).is_some()
+        || decode_spatial_circle(&raw).is_some()
+        || decode_spatial_area_value(&raw).is_some();
+    Ok(Value::Bit(valid))
+}
+
+pub(crate) fn eval_spatial_union(
+    args: &[Expr],
+    row: &[ContextTable],
+    ctx: &mut ExecutionContext<'_>,
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+) -> Result<Value, DbError> {
+    if args.len() != 2 {
+        return Err(DbError::Execution("STUnion expects 1 argument".into()));
+    }
+    let v1 = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+    let v2 = eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
+    if v1.is_null() || v2.is_null() {
+        return Ok(Value::Null);
+    }
+    let r1 = v1.to_string_value();
+    let r2 = v2.to_string_value();
+    if let (Some(p1), Some(p2)) = (decode_spatial_polygon(&r1), decode_spatial_polygon(&r2)) {
+        let a1 = polygon_shoelace_area(&p1.ring);
+        let a2 = polygon_shoelace_area(&p2.ring);
+        let inter = convex_intersection_area(&p1.ring, &p2.ring);
+        return Ok(Value::NVarChar(encode_spatial_area_value(
+            (a1 + a2 - inter).max(0.0),
+        )));
+    }
+    Err(DbError::Execution(
+        "STUnion currently supports polygon pairs".into(),
+    ))
 }
 
 pub(crate) fn eval_spatial_distance(
@@ -1193,5 +1472,21 @@ mod tests {
         let area = geography_polygon_area(&ring);
         // SQL Server 2019 WGS84 exact area is ~12_308_776_256 m^2; spherical authalic is ~12_364_000_000 m^2.
         assert!((area - 12_308_776_256.0).abs() / 12_308_776_256.0 < 0.005);
+    }
+
+    #[test]
+    fn multipolygon_and_convex_union_area_match_sql_server() {
+        let rings = parse_wkt_multipolygon(
+            "MULTIPOLYGON(((0 0, 1 0, 1 1, 0 1, 0 0)), ((2 0, 3 0, 3 1, 2 1, 2 0)))",
+        )
+        .unwrap();
+        assert_eq!(rings.len(), 2);
+        let mp_area: f64 = rings.iter().map(|r| polygon_shoelace_area(r)).sum();
+        assert_eq!(mp_area, 2.0);
+        let a = parse_wkt_polygon_ring("POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))").unwrap();
+        let b = parse_wkt_polygon_ring("POLYGON((1 0, 3 0, 3 2, 1 2, 1 0))").unwrap();
+        let union_area =
+            polygon_shoelace_area(&a) + polygon_shoelace_area(&b) - convex_intersection_area(&a, &b);
+        assert_eq!(union_area, 6.0);
     }
 }

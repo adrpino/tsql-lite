@@ -64,6 +64,7 @@ impl<'a> ScriptExecutor<'a> {
                     | crate::types::DataType::DateTimeOffset
                     | crate::types::DataType::Time
                     | crate::types::DataType::Binary { .. }
+                    | crate::types::DataType::VarBinary { .. }
                     | crate::types::DataType::Char { .. }
                     | crate::types::DataType::NChar { .. }
             ) && !raw.is_null()

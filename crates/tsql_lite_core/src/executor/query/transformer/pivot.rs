@@ -147,7 +147,14 @@ pub(crate) fn execute_pivot(
                 .collect();
 
             if matching_rows.is_empty() {
-                row_values.push(Value::Null);
+                let empty_val = if spec.aggregate_func.eq_ignore_ascii_case("COUNT") {
+                    Value::Int(0)
+                } else if spec.aggregate_func.eq_ignore_ascii_case("COUNT_BIG") {
+                    Value::BigInt(0)
+                } else {
+                    Value::Null
+                };
+                row_values.push(empty_val);
                 continue;
             }
 

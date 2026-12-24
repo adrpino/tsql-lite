@@ -49,6 +49,54 @@ fn decimal_variant_base_type(expr: &Expr) -> &'static str {
     }
 }
 
+fn sql_variant_max_length(val: &Value, expr: &Expr) -> i32 {
+    match val {
+        Value::Bit(_) | Value::TinyInt(_) => 1,
+        Value::SmallInt(_) => 2,
+        Value::Int(_) | Value::SmallMoney(_) => 4,
+        Value::BigInt(_) | Value::Float(_) | Value::Money(_) | Value::DateTime(_) => 8,
+        Value::SmallDateTime(_) => 4,
+        Value::Date(_) => 3,
+        Value::Time(_) => 5,
+        Value::DateTime2(_) => 8,
+        Value::DateTimeOffset(_) => 10,
+        Value::UniqueIdentifier(_) => 16,
+        Value::Decimal(_, _) => 17,
+        Value::Binary(b) | Value::VarBinary(b) => b.len() as i32,
+        Value::Char(s) | Value::VarChar(s) => match expr {
+            Expr::Cast { target, .. }
+            | Expr::TryCast { target, .. }
+            | Expr::Convert { target, .. }
+            | Expr::TryConvert { target, .. } => match target {
+                crate::ast::DataTypeSpec::Char(n)
+                | crate::ast::DataTypeSpec::VarChar(n)
+                    if *n > 0 && *n != u16::MAX =>
+                {
+                    *n as i32
+                }
+                _ => s.len() as i32,
+            },
+            _ => s.len() as i32,
+        },
+        Value::NChar(s) | Value::NVarChar(s) => match expr {
+            Expr::Cast { target, .. }
+            | Expr::TryCast { target, .. }
+            | Expr::Convert { target, .. }
+            | Expr::TryConvert { target, .. } => match target {
+                crate::ast::DataTypeSpec::NChar(n)
+                | crate::ast::DataTypeSpec::NVarChar(n)
+                    if *n > 0 && *n != u16::MAX =>
+                {
+                    (*n as i32) * 2
+                }
+                _ => (s.encode_utf16().count() * 2) as i32,
+            },
+            _ => (s.encode_utf16().count() * 2) as i32,
+        },
+        _ => val.to_string_value().len() as i32,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BuiltinScalarFunction {
     name: &'static str,
@@ -297,9 +345,13 @@ const SYSTEM_FUNCTIONS: &[BuiltinScalarFunction] = &[
                 "SQL_VARIANT_PROPERTY expects 2 arguments".into(),
             ));
         }
-        let val = crate::executor::evaluator::eval_expr(
+        let raw_val = crate::executor::evaluator::eval_expr(
             &args[0], row, ctx, catalog, storage, clock,
         )?;
+        let val = match raw_val {
+            crate::types::Value::SqlVariant(inner) => *inner,
+            other => other,
+        };
         let prop = crate::executor::evaluator::eval_expr(
             &args[1], row, ctx, catalog, storage, clock,
         )?;
@@ -353,7 +405,7 @@ const SYSTEM_FUNCTIONS: &[BuiltinScalarFunction] = &[
                 }
                 _ => Ok(crate::types::Value::Int(0)),
             },
-            "maxlength" => Ok(crate::types::Value::Int(val.to_string_value().len() as i32)),
+            "maxlength" => Ok(crate::types::Value::Int(sql_variant_max_length(&val, &args[0]))),
             "collation" => Ok(crate::types::Value::NVarChar(
                 "SQL_Latin1_General_CP1_CI_AS".to_string(),
             )),

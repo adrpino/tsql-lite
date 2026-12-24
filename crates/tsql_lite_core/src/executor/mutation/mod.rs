@@ -118,7 +118,30 @@ impl<'a> MutationExecutor<'a> {
             .into_iter()
             .cloned()
             .collect();
+        self.run_trigger_list(
+            table,
+            triggers,
+            event,
+            is_instead_of,
+            inserted_rows,
+            deleted_rows,
+            updated_col_names,
+            ctx,
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_trigger_list(
+        &mut self,
+        table: &crate::catalog::TableDef,
+        triggers: Vec<crate::catalog::TriggerDef>,
+        event: crate::ast::TriggerEvent,
+        is_instead_of: bool,
+        inserted_rows: &[crate::storage::StoredRow],
+        deleted_rows: &[crate::storage::StoredRow],
+        updated_col_names: Option<&[String]>,
+        ctx: &mut super::context::ExecutionContext<'_>,
+    ) -> Result<(), crate::error::DbError> {
         for trigger in triggers {
             if trigger.enabled
                 && trigger.events.contains(&event)

@@ -2501,12 +2501,8 @@ async fn run_mega_matrix(title: &str, cases: &[MegaCase], db_prefix: &str) {
         let _ = run_sqlserver_batch_detailed(&mut client, &drop_sql).await;
 
         match (ss_res, tl_res) {
-            (Ok(mut s), Ok(mut t)) => {
-                if !c.ordered {
-                    s.sort_by_key(|r| format!("{r:?}"));
-                    t.sort_by_key(|r| format!("{r:?}"));
-                }
-                if s == t {
+            (Ok(s), Ok(t)) => {
+                if exact_rows_equal(&s, &t, c.ordered) {
                     pass += 1;
                 } else {
                     fails.push(format!(
@@ -4374,5 +4370,469 @@ fn adversarial_verified_gaps_v0368_differential() {
         "VERIFIED PARITY GAPS (v0.3.68) MATRIX",
         VERIFIED_GAPS_CASES,
         "tsql_lite_vg68",
+    ));
+}
+
+// ── Family 13: PIVOT / UNPIVOT edge cases ────────────────────────────────
+
+const PIVOT_UNPIVOT_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "pivot_sum_basic_with_nulls_and_missing",
+        sql: "CREATE TABLE pv1 (dept VARCHAR(10), q VARCHAR(4), amt INT NULL);
+              INSERT INTO pv1 VALUES ('A','Q1',10),('A','Q1',20),('A','Q2',NULL),('B','Q1',5);
+              SELECT dept, Q1, Q2, Q3
+              FROM (SELECT dept, q, amt FROM pv1) s
+              PIVOT (SUM(amt) FOR q IN (Q1, Q2, Q3)) p
+              ORDER BY dept;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "pivot_count_ignores_nulls",
+        sql: "CREATE TABLE pv2 (grp VARCHAR(10), k VARCHAR(4), v INT NULL);
+              INSERT INTO pv2 VALUES ('X','A',1),('X','A',NULL),('X','B',NULL),('Y','A',5);
+              SELECT grp, A, B
+              FROM (SELECT grp, k, v FROM pv2) s
+              PIVOT (COUNT(v) FOR k IN (A, B)) p
+              ORDER BY grp;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "pivot_max_strings",
+        sql: "CREATE TABLE pv3 (id INT, tag VARCHAR(5), lbl VARCHAR(10) NULL);
+              INSERT INTO pv3 VALUES (1,'a','foo'),(1,'a','zoo'),(1,'b','bar'),(2,'b',NULL);
+              SELECT id, a, b
+              FROM (SELECT id, tag, lbl FROM pv3) s
+              PIVOT (MAX(lbl) FOR tag IN (a, b)) p
+              ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "pivot_empty_source",
+        sql: "CREATE TABLE pv4 (dept VARCHAR(10), q VARCHAR(4), amt INT);
+              SELECT dept, Q1, Q2
+              FROM (SELECT dept, q, amt FROM pv4) s
+              PIVOT (SUM(amt) FOR q IN (Q1, Q2)) p;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "unpivot_drops_null_values",
+        sql: "CREATE TABLE up1 (id INT, q1 INT NULL, q2 INT NULL, q3 INT NULL);
+              INSERT INTO up1 VALUES (1, 10, NULL, 30), (2, NULL, NULL, NULL), (3, 5, 6, 7);
+              SELECT id, qtr, val
+              FROM up1
+              UNPIVOT (val FOR qtr IN (q1, q2, q3)) u
+              ORDER BY id, qtr;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "pivot_then_unpivot_roundtrip",
+        sql: "CREATE TABLE pu1 (k VARCHAR(5), c VARCHAR(5), v INT);
+              INSERT INTO pu1 VALUES ('r1','x',10),('r1','y',20),('r2','x',30);
+              WITH p AS (
+                  SELECT k, x, y FROM pu1 PIVOT (SUM(v) FOR c IN (x, y)) pt
+              )
+              SELECT k, c, v FROM p UNPIVOT (v FOR c IN (x, y)) ut ORDER BY k, c;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "pivot_coalesce_outer_projection",
+        sql: "CREATE TABLE pv5 (dept VARCHAR(10), q VARCHAR(4), amt INT);
+              INSERT INTO pv5 VALUES ('A','Q1',10),('B','Q2',25);
+              SELECT dept, ISNULL(Q1, 0) AS q1, ISNULL(Q2, 0) AS q2
+              FROM pv5
+              PIVOT (SUM(amt) FOR q IN (Q1, Q2)) p
+              ORDER BY dept;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "pivot_numeric_column_values_bracketed",
+        sql: "CREATE TABLE pv6 (grp VARCHAR(5), yr INT, amt INT);
+              INSERT INTO pv6 VALUES ('A',2024,10),('A',2025,20),('B',2024,30);
+              SELECT grp, [2024], [2025]
+              FROM pv6
+              PIVOT (SUM(amt) FOR yr IN ([2024], [2025])) p
+              ORDER BY grp;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_pivot_unpivot_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "PIVOT / UNPIVOT MATRIX",
+        PIVOT_UNPIVOT_CASES,
+        "tsql_lite_piv",
+    ));
+}
+
+// ── Family 14: MERGE corner cases ────────────────────────────────────────
+
+const MERGE_EDGE_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "merge_full_upsert_delete_with_output_action",
+        sql: "CREATE TABLE mt1 (id INT PRIMARY KEY, v INT);
+              CREATE TABLE ms1 (id INT PRIMARY KEY, v INT);
+              INSERT INTO mt1 VALUES (1, 10), (2, 20), (3, 30);
+              INSERT INTO ms1 VALUES (2, 200), (4, 400);
+              DECLARE @log TABLE (act VARCHAR(10), id INT, old_v INT NULL, new_v INT NULL);
+              MERGE mt1 AS t
+              USING ms1 AS s ON t.id = s.id
+              WHEN MATCHED THEN UPDATE SET t.v = s.v
+              WHEN NOT MATCHED BY TARGET THEN INSERT (id, v) VALUES (s.id, s.v)
+              WHEN NOT MATCHED BY SOURCE THEN DELETE
+              OUTPUT $action, COALESCE(inserted.id, deleted.id), deleted.v, inserted.v INTO @log;
+              SELECT act, id, old_v, new_v FROM @log ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "merge_matched_and_guard_branches",
+        sql: "CREATE TABLE mt2 (id INT PRIMARY KEY, v INT, active BIT);
+              INSERT INTO mt2 VALUES (1, 10, 1), (2, 20, 0), (3, 30, 1);
+              MERGE mt2 AS t
+              USING (VALUES (1, 100), (2, 200), (3, 0)) AS s(id, v)
+              ON t.id = s.id
+              WHEN MATCHED AND s.v = 0 THEN DELETE
+              WHEN MATCHED AND t.active = 1 THEN UPDATE SET t.v = s.v;
+              SELECT id, v, active FROM mt2 ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "merge_into_empty_target_and_rowcount",
+        sql: "CREATE TABLE mt3 (id INT PRIMARY KEY, v INT);
+              MERGE mt3 AS t
+              USING (VALUES (1, 10), (2, 20)) AS s(id, v)
+              ON t.id = s.id
+              WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v);
+              DECLARE @rc INT = @@ROWCOUNT;
+              SELECT @rc, COUNT(*) FROM mt3;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "merge_duplicate_target_match_error_8672",
+        sql: "CREATE TABLE mt4 (id INT PRIMARY KEY, v INT);
+              CREATE TABLE ms4 (id INT, v INT);
+              INSERT INTO mt4 VALUES (1, 10);
+              INSERT INTO ms4 VALUES (1, 20), (1, 30);
+              MERGE mt4 AS t
+              USING ms4 AS s ON t.id = s.id
+              WHEN MATCHED THEN UPDATE SET t.v = s.v;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "merge_not_matched_by_source_and_guard",
+        sql: "CREATE TABLE mt5 (id INT PRIMARY KEY, v INT, flag VARCHAR(10));
+              INSERT INTO mt5 VALUES (1, 10, 'keep'), (2, 20, 'drop'), (3, 30, 'keep');
+              MERGE mt5 AS t
+              USING (VALUES (1, 99)) AS s(id, v)
+              ON t.id = s.id
+              WHEN MATCHED THEN UPDATE SET t.v = s.v
+              WHEN NOT MATCHED BY SOURCE AND t.flag = 'drop' THEN DELETE
+              WHEN NOT MATCHED BY SOURCE AND t.flag = 'keep' THEN UPDATE SET t.v = -t.v;
+              SELECT id, v, flag FROM mt5 ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "merge_missing_semicolon_error_10713",
+        sql: "CREATE TABLE mt6 (id INT PRIMARY KEY, v INT);
+              MERGE mt6 AS t USING (VALUES (1, 1)) AS s(id, v) ON t.id = s.id
+              WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+              SELECT * FROM mt6;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "merge_self_table_source_and_target",
+        sql: "CREATE TABLE mt7 (id INT PRIMARY KEY, v INT);
+              INSERT INTO mt7 VALUES (1, 10), (2, 20);
+              MERGE mt7 AS t
+              USING (SELECT id, v + 5 AS nv FROM mt7) AS s ON t.id = s.id
+              WHEN MATCHED THEN UPDATE SET t.v = s.nv;
+              SELECT id, v FROM mt7 ORDER BY id;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_merge_edge_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "MERGE EDGE CASES MATRIX",
+        MERGE_EDGE_CASES,
+        "tsql_lite_mrg",
+    ));
+}
+
+// ── Family 15: AT TIME ZONE / DATETIMEOFFSET / DST ───────────────────────
+
+const TIMEZONE_DST_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "at_time_zone_utc_to_eastern_winter_and_summer",
+        sql: "SELECT CONVERT(VARCHAR(40), CAST('2026-01-15 12:00:00' AS DATETIME2) AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time', 127),
+                     CONVERT(VARCHAR(40), CAST('2026-07-15 12:00:00' AS DATETIME2) AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time', 127);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "at_time_zone_pacific_spring_forward_dst",
+        sql: "SELECT CONVERT(VARCHAR(40), CAST('2026-03-08 09:59:00' AS DATETIME2) AT TIME ZONE 'UTC' AT TIME ZONE 'Pacific Standard Time', 127),
+                     CONVERT(VARCHAR(40), CAST('2026-03-08 10:00:00' AS DATETIME2) AT TIME ZONE 'UTC' AT TIME ZONE 'Pacific Standard Time', 127);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "at_time_zone_eastern_fall_back_dst",
+        sql: "SELECT CONVERT(VARCHAR(40), CAST('2026-11-01 05:30:00' AS DATETIME2) AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time', 127),
+                     CONVERT(VARCHAR(40), CAST('2026-11-01 06:30:00' AS DATETIME2) AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time', 127);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "switchoffset_and_todatetimeoffset",
+        sql: "DECLARE @d DATETIME2 = '2026-06-01 10:00:00';
+              DECLARE @dto DATETIMEOFFSET = TODATETIMEOFFSET(@d, '+02:00');
+              SELECT CONVERT(VARCHAR(40), @dto, 127),
+                     CONVERT(VARCHAR(40), SWITCHOFFSET(@dto, '-05:00'), 127);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "datetimeoffset_datediff_and_comparison",
+        sql: "DECLARE @a DATETIMEOFFSET = '2026-06-01 12:00:00 +00:00';
+              DECLARE @b DATETIMEOFFSET = '2026-06-01 08:00:00 -04:00';
+              DECLARE @c DATETIMEOFFSET = '2026-06-01 10:00:00 -04:00';
+              SELECT CASE WHEN @a = @b THEN 1 ELSE 0 END,
+                     CASE WHEN @a < @c THEN 1 ELSE 0 END,
+                     DATEDIFF(hour, @b, @c);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "datetimeoffset_datepart_tzoffset",
+        sql: "DECLARE @a DATETIMEOFFSET = '2026-06-01 12:00:00 -05:30';
+              SELECT DATEPART(TZOFFSET, @a), DATEPART(hour, @a);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "at_time_zone_invalid_name_error",
+        sql: "SELECT CAST('2026-01-01' AS DATETIME2) AT TIME ZONE 'No Such Zone';",
+        ordered: true,
+    },
+    MegaCase {
+        name: "datetimeoffset_from_parts",
+        sql: "SELECT CONVERT(VARCHAR(40), DATETIMEOFFSETFROMPARTS(2026, 3, 9, 14, 5, 6, 0, -4, 0, 0), 127);",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_timezone_dst_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "AT TIME ZONE / DST / DATETIMEOFFSET MATRIX",
+        TIMEZONE_DST_CASES,
+        "tsql_lite_tz",
+    ));
+}
+
+// ── Family 16: Binary / Money / Real / SQL_VARIANT / Padding / 2628 ──────
+
+const BINARY_MONEY_VARIANT_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "binary_fixed_padding_and_datalength",
+        sql: "DECLARE @b BINARY(4) = 0xAB;
+              DECLARE @vb VARBINARY(4) = 0xAB;
+              SELECT CONVERT(VARCHAR(20), @b, 1), DATALENGTH(@b),
+                     CONVERT(VARCHAR(20), @vb, 1), DATALENGTH(@vb);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "convert_hex_styles_1_and_2",
+        sql: "SELECT CONVERT(VARCHAR(20), 0x0A1BFF, 1),
+                     CONVERT(VARCHAR(20), 0x0A1BFF, 2),
+                     CONVERT(VARBINARY(10), '0x0A1BFF', 1),
+                     CONVERT(VARBINARY(10), '0A1BFF', 2);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "money_smallmoney_arithmetic_and_round",
+        sql: "DECLARE @m1 MONEY = 10.5555, @m2 MONEY = 2.0000;
+              DECLARE @sm SMALLMONEY = 100.25;
+              SELECT @m1 + @m2, @m1 - @sm, CAST(@m1 AS DECIMAL(10,2)), ROUND(@m1, 2);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "real_float_special_comparisons",
+        sql: "DECLARE @r REAL = 1.5, @f FLOAT = 1.5;
+              SELECT CASE WHEN @r = @f THEN 1 ELSE 0 END,
+                     ROUND(CAST(1.2345 AS FLOAT), 2),
+                     SQRT(CAST(9 AS REAL));",
+        ordered: true,
+    },
+    MegaCase {
+        name: "sql_variant_mixed_column_properties",
+        sql: "CREATE TABLE svt (id INT PRIMARY KEY, v SQL_VARIANT);
+              INSERT INTO svt VALUES (1, CAST(42 AS INT));
+              INSERT INTO svt VALUES (2, CAST('hi' AS VARCHAR(10)));
+              INSERT INTO svt VALUES (3, CAST(1.25 AS DECIMAL(8,2)));
+              SELECT id,
+                     SQL_VARIANT_PROPERTY(v, 'BaseType'),
+                     SQL_VARIANT_PROPERTY(v, 'Scale')
+              FROM svt ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "sql_variant_property_maxlength",
+        sql: "SELECT SQL_VARIANT_PROPERTY(CAST(42 AS INT), 'MaxLength'),
+                     SQL_VARIANT_PROPERTY(CAST(42 AS BIGINT), 'MaxLength'),
+                     SQL_VARIANT_PROPERTY(CAST(1 AS BIT), 'MaxLength'),
+                     SQL_VARIANT_PROPERTY(CAST('abc' AS VARCHAR(10)), 'MaxLength');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "len_with_trailing_tab_vs_space",
+        sql: "SELECT LEN('ab   '), LEN('ab' + CHAR(9)), DATALENGTH('ab' + CHAR(9)), LEN(N'ab   '), DATALENGTH(N'ab   ');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "string_truncation_msg_2628",
+        sql: "CREATE TABLE tr1 (s VARCHAR(3));
+              INSERT INTO tr1 VALUES ('abcdef');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "binary_truncation_msg_2628",
+        sql: "CREATE TABLE tr2 (b VARBINARY(2));
+              INSERT INTO tr2 VALUES (0x01020304);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "char_vs_varchar_equality_and_trailing_space_like",
+        sql: "DECLARE @c CHAR(5) = 'ab';
+              DECLARE @v VARCHAR(10) = 'ab';
+              SELECT CASE WHEN @c = @v THEN 1 ELSE 0 END,
+                     CASE WHEN @c LIKE 'ab' THEN 1 ELSE 0 END,
+                     CASE WHEN @c LIKE 'ab   ' THEN 1 ELSE 0 END;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_binary_money_variant_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "BINARY / MONEY / REAL / SQL_VARIANT / 2628 MATRIX",
+        BINARY_MONEY_VARIANT_CASES,
+        "tsql_lite_bmv",
+    ));
+}
+
+// ── Family 17: DDL triggers, INSTEAD OF, ALTER SCHEMA, WITH RESULT SETS ──
+
+const DDL_TRIGGER_INSTEAD_OF_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "ddl_trigger_captures_eventdata_create_table",
+        sql: "CREATE TABLE ddl_log (ev VARCHAR(50), obj VARCHAR(50));
+              GO
+              CREATE TRIGGER tr_ddl_log ON DATABASE FOR CREATE_TABLE AS
+              BEGIN
+                  DECLARE @x XML = EVENTDATA();
+                  INSERT INTO dbo.ddl_log (ev, obj)
+                  VALUES (
+                      @x.value('(/EVENT_INSTANCE/EventType)[1]', 'VARCHAR(50)'),
+                      @x.value('(/EVENT_INSTANCE/ObjectName)[1]', 'VARCHAR(50)')
+                  );
+              END;
+              GO
+              CREATE TABLE sample_tbl (id INT);
+              GO
+              SELECT ev, obj FROM dbo.ddl_log;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "ddl_trigger_rollback_blocks_create_table",
+        sql: "CREATE TRIGGER tr_ddl_block ON DATABASE FOR CREATE_TABLE AS
+              BEGIN
+                  IF EVENTDATA().value('(/EVENT_INSTANCE/ObjectName)[1]', 'VARCHAR(50)') = 'forbidden_tbl'
+                      ROLLBACK;
+              END;
+              GO
+              BEGIN TRY
+                  CREATE TABLE forbidden_tbl (id INT);
+              END TRY
+              BEGIN CATCH
+              END CATCH;
+              SELECT CASE WHEN OBJECT_ID('dbo.forbidden_tbl') IS NULL THEN 0 ELSE 1 END;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "instead_of_insert_trigger_on_view",
+        sql: "CREATE TABLE io_base (id INT PRIMARY KEY, lbl VARCHAR(20));
+              GO
+              CREATE VIEW v_io AS SELECT id, lbl FROM io_base;
+              GO
+              CREATE TRIGGER tr_io_ins ON v_io INSTEAD OF INSERT AS
+              BEGIN
+                  INSERT INTO io_base (id, lbl) SELECT id, UPPER(lbl) FROM inserted;
+              END;
+              GO
+              INSERT INTO v_io VALUES (1, 'hello'), (2, 'world');
+              SELECT id, lbl FROM io_base ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "instead_of_delete_trigger_soft_deletes",
+        sql: "CREATE TABLE io_soft (id INT PRIMARY KEY, is_deleted BIT NOT NULL DEFAULT 0);
+              INSERT INTO io_soft VALUES (1, 0), (2, 0);
+              GO
+              CREATE TRIGGER tr_io_del ON io_soft INSTEAD OF DELETE AS
+              BEGIN
+                  UPDATE io_soft SET is_deleted = 1 WHERE id IN (SELECT id FROM deleted);
+              END;
+              GO
+              DELETE FROM io_soft WHERE id = 1;
+              SELECT id, is_deleted FROM io_soft ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alter_schema_transfer_table",
+        sql: "CREATE SCHEMA s_alt;
+              GO
+              CREATE TABLE dbo.mv_tbl (id INT PRIMARY KEY, v INT);
+              INSERT INTO dbo.mv_tbl VALUES (1, 42);
+              ALTER SCHEMA s_alt TRANSFER dbo.mv_tbl;
+              SELECT id, v FROM s_alt.mv_tbl;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "exec_with_result_sets_rename_and_cast",
+        sql: "CREATE PROCEDURE dbo.usp_rs AS SELECT 1 AS a, 'ok' AS b;
+              GO
+              EXEC dbo.usp_rs WITH RESULT SETS ((id BIGINT, status VARCHAR(10)));",
+        ordered: true,
+    },
+    MegaCase {
+        name: "sp_describe_first_result_set_basic",
+        sql: "CREATE TABLE drs_t (id INT NOT NULL, name NVARCHAR(20) NULL);
+              SELECT name, is_nullable, system_type_name
+              FROM sys.dm_exec_describe_first_result_set(N'SELECT id, name FROM dbo.drs_t', NULL, 0)
+              ORDER BY column_ordinal;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "exec_at_with_result_sets_none_empty",
+        sql: "CREATE PROCEDURE dbo.usp_none AS DECLARE @x INT = 1;
+              GO
+              EXEC dbo.usp_none WITH RESULT SETS NONE;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_ddl_trigger_instead_of_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "DDL TRIGGER / INSTEAD OF / SCHEMA TRANSFER / RESULT SETS MATRIX",
+        DDL_TRIGGER_INSTEAD_OF_CASES,
+        "tsql_lite_ddl",
     ));
 }

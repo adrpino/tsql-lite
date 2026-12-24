@@ -53,6 +53,10 @@ pub(super) fn bind_builtin_tvf(
         return bind_dm_os_volume_stats(catalog, storage, clock, tref, ctx, name);
     }
 
+    if upper.starts_with("DM_EXEC_DESCRIBE_FIRST_RESULT_SET(") {
+        return bind_dm_exec_describe_first_result_set(catalog, storage, clock, tref, ctx, name);
+    }
+
     if upper.starts_with("GENERATE_SERIES(") {
         return bind_generate_series(catalog, storage, clock, tref, ctx, name);
     }
@@ -1114,6 +1118,158 @@ fn make_tvf_col(id: u32, name: &str, data_type: crate::types::DataType, nullable
         is_clustered: false,
         ansi_padding_on: true,
         is_rowversion: false,
+    }
+}
+
+fn bind_dm_exec_describe_first_result_set(
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+    tref: &TableRef,
+    ctx: &mut ExecutionContext,
+    raw_name: &str,
+) -> Result<Option<BoundTable>, DbError> {
+    let open_idx = raw_name.find('(').ok_or_else(|| {
+        DbError::Parse(
+            "sys.dm_exec_describe_first_result_set requires (@tsql, @params, @include_browse_information)"
+                .into(),
+        )
+    })?;
+    let inner = raw_name[open_idx + 1..]
+        .strip_suffix(')')
+        .ok_or_else(|| {
+            DbError::Parse(
+                "sys.dm_exec_describe_first_result_set requires (@tsql, @params, @include_browse_information)"
+                    .into(),
+            )
+        })?;
+    let parts = crate::parser::utils::split_csv_top_level(inner);
+    if parts.is_empty() {
+        return Err(DbError::Parse(
+            "sys.dm_exec_describe_first_result_set requires @tsql".into(),
+        ));
+    }
+    let tsql_expr = parse_expr_subquery_aware(&parts[0])?;
+    let tsql_val = eval_expr(&tsql_expr, &[], ctx, catalog, storage, clock)?;
+    let tsql = tsql_val.to_string_value();
+
+    let batch = crate::parser::parse_batch(&tsql)?;
+    let Some(stmt) = batch.into_iter().next() else {
+        return Err(DbError::Execution(
+            "dm_exec_describe_first_result_set: @tsql cannot be empty".into(),
+        ));
+    };
+    let res = match stmt {
+        crate::ast::Statement::Dml(crate::ast::DmlStatement::Select(sel)) => {
+            let qe = crate::executor::query::QueryExecutor {
+                catalog,
+                storage,
+                clock,
+            };
+            qe.execute_select(
+                crate::executor::query::plan::RelationalQuery::from_ref(&sel),
+                ctx,
+            )?
+        }
+        _ => {
+            return Err(DbError::Execution(
+                "dm_exec_describe_first_result_set: query must be a SELECT".into(),
+            ));
+        }
+    };
+
+    let columns = vec![
+        make_tvf_col(1, "column_ordinal", crate::types::DataType::Int, false),
+        make_tvf_col(2, "name", crate::types::DataType::NVarChar { max_len: 128 }, true),
+        make_tvf_col(3, "is_nullable", crate::types::DataType::Bit, false),
+        make_tvf_col(4, "system_type_id", crate::types::DataType::Int, false),
+        make_tvf_col(5, "system_type_name", crate::types::DataType::NVarChar { max_len: 256 }, true),
+        make_tvf_col(6, "max_length", crate::types::DataType::SmallInt, false),
+        make_tvf_col(7, "precision", crate::types::DataType::TinyInt, false),
+        make_tvf_col(8, "scale", crate::types::DataType::TinyInt, false),
+    ];
+
+    let mut rows = Vec::with_capacity(res.columns.len());
+    for (i, col_name) in res.columns.iter().enumerate() {
+        let dt = res
+            .column_types
+            .get(i)
+            .cloned()
+            .unwrap_or(crate::types::DataType::Int);
+        let is_nullable = res.column_nullabilities.get(i).copied().unwrap_or(true);
+        let sys_id = crate::executor::metadata::system_type_id(&dt);
+        let sys_name = format_describe_type_name(&dt);
+        let max_len = crate::executor::metadata::type_max_length(&dt);
+        let (prec, scale) = match dt {
+            crate::types::DataType::Decimal { precision, scale } => (precision, scale),
+            _ => (0u8, 0u8),
+        };
+        rows.push(std::sync::Arc::new(StoredRow {
+            values: vec![
+                Value::Int((i + 1) as i32),
+                Value::NVarChar(col_name.clone()),
+                Value::Bit(is_nullable),
+                Value::Int(sys_id),
+                Value::NVarChar(sys_name),
+                Value::SmallInt(max_len),
+                Value::TinyInt(prec),
+                Value::TinyInt(scale),
+            ],
+            deleted: false,
+        }));
+    }
+
+    let alias = tref
+        .alias
+        .clone()
+        .unwrap_or_else(|| "dm_exec_describe_first_result_set".to_string());
+    let table_def = std::sync::Arc::new(TableDef {
+        id: 0,
+        schema_id: 1,
+        schema_name: "sys".to_string(),
+        name: "dm_exec_describe_first_result_set".to_string(),
+        columns,
+        check_constraints: Vec::new(),
+        foreign_keys: Vec::new(),
+        unique_constraints: Vec::new(),
+    });
+    Ok(Some(BoundTable {
+        table: table_def,
+        alias: std::sync::Arc::from(alias.as_str()),
+        virtual_rows: Some(std::sync::Arc::new(rows)),
+    }))
+}
+
+fn format_describe_type_name(dt: &crate::types::DataType) -> String {
+    match dt {
+        crate::types::DataType::NVarChar { max_len } => {
+            if *max_len == 0 || *max_len == u16::MAX {
+                "nvarchar(max)".to_string()
+            } else {
+                format!("nvarchar({max_len})")
+            }
+        }
+        crate::types::DataType::VarChar { max_len } => {
+            if *max_len == 0 || *max_len == u16::MAX {
+                "varchar(max)".to_string()
+            } else {
+                format!("varchar({max_len})")
+            }
+        }
+        crate::types::DataType::Char { len } => format!("char({len})"),
+        crate::types::DataType::NChar { len } => format!("nchar({len})"),
+        crate::types::DataType::Binary { len } => format!("binary({len})"),
+        crate::types::DataType::VarBinary { max_len } => {
+            if *max_len == 0 || *max_len == u16::MAX {
+                "varbinary(max)".to_string()
+            } else {
+                format!("varbinary({max_len})")
+            }
+        }
+        crate::types::DataType::Decimal { precision, scale } => {
+            format!("decimal({precision},{scale})")
+        }
+        other => crate::executor::metadata::type_name(other),
     }
 }
 

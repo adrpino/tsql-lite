@@ -60,6 +60,8 @@ impl<'a> MutationExecutor<'a> {
 
         let mut view_check_predicates = Vec::new();
         let mut mapped_columns: Option<Option<Vec<String>>> = None;
+        let orig_schema = schema.clone();
+        let orig_name = table_name.clone();
         let table = if let Some(t) = self.catalog.find_table(&schema, &table_name) {
             t.clone()
         } else if let Some(view_target) =
@@ -84,14 +86,29 @@ impl<'a> MutationExecutor<'a> {
 
         let table_id = table.id;
 
-        // Check for INSTEAD OF INSERT trigger
+        // Check for INSTEAD OF INSERT trigger (check the view itself first when inserting into a view).
         let instead_of_triggers = if ctx.frame.skip_instead_of {
             vec![]
         } else {
-            self.find_triggers(&table, crate::ast::TriggerEvent::Insert)
+            let mut found = self
+                .catalog
+                .find_triggers_for_table(&orig_schema, &orig_name)
                 .into_iter()
-                .filter(|t| t.is_instead_of)
-                .collect::<Vec<_>>()
+                .filter(|t| {
+                    t.enabled
+                        && t.events.contains(&crate::ast::TriggerEvent::Insert)
+                        && t.is_instead_of
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if found.is_empty() {
+                found = self
+                    .find_triggers(&table, crate::ast::TriggerEvent::Insert)
+                    .into_iter()
+                    .filter(|t| t.is_instead_of)
+                    .collect::<Vec<_>>();
+            }
+            found
         };
 
         let columns_ref = mapped_columns.as_ref().unwrap_or(&stmt.columns);
@@ -142,12 +159,14 @@ impl<'a> MutationExecutor<'a> {
 
         if !instead_of_triggers.is_empty() {
             ctx.set_last_rowcount(inserted_count);
-            self.execute_triggers(
+            self.run_trigger_list(
                 &table,
+                instead_of_triggers,
                 crate::ast::TriggerEvent::Insert,
                 true,
                 &rows,
                 &[],
+                None,
                 ctx,
             )?;
 
@@ -273,6 +292,12 @@ impl<'a> MutationExecutor<'a> {
                 )));
             }
             if !value.is_null() {
+                if matches!(
+                    value,
+                    Value::Binary(_) | Value::VarBinary(_)
+                ) {
+                    enforce_string_length(&col.data_type, &value, &col.name)?;
+                }
                 value = crate::executor::value_ops::coerce_value_to_type_with_dateformat(
                     value,
                     &col.data_type,
@@ -296,9 +321,9 @@ impl<'a> MutationExecutor<'a> {
         });
         if needs_defaults_or_computed {
             self.apply_missing_values(table, &mut temp_row.values, ctx)?;
-            for (col, value) in table.columns.iter().zip(temp_row.values.iter_mut()) {
-                enforce_string_length(&col.data_type, value, &col.name)?;
-            }
+        }
+        for (col, value) in table.columns.iter().zip(temp_row.values.iter_mut()) {
+            enforce_string_length(&col.data_type, value, &col.name)?;
         }
         Ok(temp_row)
     }
@@ -338,14 +363,36 @@ impl<'a> MutationExecutor<'a> {
                     col.name
                 )));
             }
-            let value = eval_expr_to_type_constant(
-                expr,
-                &col.data_type,
-                ctx,
-                self.catalog,
-                self.storage,
-                self.clock,
-            )?;
+            let value = if matches!(
+                col.data_type,
+                crate::types::DataType::Binary { .. } | crate::types::DataType::VarBinary { .. }
+            ) {
+                let raw = super::super::evaluator::eval_expr(
+                    expr,
+                    &[],
+                    ctx,
+                    self.catalog,
+                    self.storage,
+                    self.clock,
+                )?;
+                if !raw.is_null() {
+                    enforce_string_length(&col.data_type, &raw, &col.name)?;
+                }
+                crate::executor::value_ops::coerce_value_to_type_with_dateformat(
+                    raw,
+                    &col.data_type,
+                    &ctx.options.dateformat,
+                )?
+            } else {
+                eval_expr_to_type_constant(
+                    expr,
+                    &col.data_type,
+                    ctx,
+                    self.catalog,
+                    self.storage,
+                    self.clock,
+                )?
+            };
             let mut value = value;
             apply_ansi_padding(&mut value, &col.data_type, col.ansi_padding_on);
             enforce_string_length(&col.data_type, &value, &col.name)?;

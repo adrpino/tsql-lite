@@ -26,10 +26,14 @@ pub(crate) fn enforce_string_length(
         };
         if let Some(actual_len) = actual_len {
             if actual_len > max {
-                return Err(DbError::Execution(format!(
-                    "String or binary data would be truncated for column '{}'",
-                    col_name
-                )));
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 2628,
+                    message: format!(
+                        "String or binary data would be truncated in column '{}'.",
+                        col_name
+                    ),
+                });
             }
         }
     }

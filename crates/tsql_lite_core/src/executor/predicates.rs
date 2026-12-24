@@ -173,8 +173,9 @@ pub(crate) fn eval_like(
         return Ok(Value::Null);
     }
 
-    let s = val.to_string_value();
-    let s = s.trim_end_matches(' ');
+    let is_fixed_char = matches!(val, Value::Char(_) | Value::NChar(_));
+    let raw_s = val.to_string_value();
+    let trimmed_s = raw_s.trim_end_matches(' ');
     let p = pat.to_string_value();
     let esc = match escape {
         Some(e) => {
@@ -189,7 +190,10 @@ pub(crate) fn eval_like(
     let col_flags = super::collation::expr_collation(like_expr)
         .or_else(|| super::collation::expr_collation(pattern))
         .unwrap_or_default();
-    let matched = like_match(s, &p, esc.as_deref(), col_flags);
+    let matched = like_match(trimmed_s, &p, esc.as_deref(), col_flags)
+        || (is_fixed_char
+            && trimmed_s.len() != raw_s.len()
+            && like_match(&raw_s, &p, esc.as_deref(), col_flags));
     Ok(Value::Bit(if negated { !matched } else { matched }))
 }
 

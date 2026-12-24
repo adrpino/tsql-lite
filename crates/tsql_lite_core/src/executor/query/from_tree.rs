@@ -428,6 +428,64 @@ pub(crate) fn enforce_query_governor_cost_limit(
     Ok(())
 }
 
+fn apply_table_transforms(
+    executor: &QueryExecutor<'_>,
+    table_ref: &crate::ast::TableRef,
+    mut rows: Vec<Vec<ContextTable>>,
+    ctx: &mut ExecutionContext,
+) -> Result<Vec<Vec<ContextTable>>, DbError> {
+    if let Some(pivot) = &table_ref.pivot {
+        rows = transformer::execute_pivot(
+            executor.catalog,
+            executor.storage,
+            executor.clock,
+            rows,
+            &PhysicalPivot {
+                spec: (**pivot).clone(),
+                alias: pivot.alias.clone().unwrap_or_else(|| "pivoted".to_string()),
+            },
+            ctx,
+        )?;
+    }
+
+    if let Some(unpivot) = &table_ref.unpivot {
+        let unpivot_alias = unpivot
+            .alias
+            .clone()
+            .unwrap_or_else(|| "unpivoted".to_string());
+        let mut source_aliases: Vec<String> = rows
+            .first()
+            .map(|r| {
+                r.iter()
+                    .flat_map(|ct| {
+                        let mut aliases = vec![ct.alias.to_string()];
+                        if !ct.alias.eq_ignore_ascii_case(&ct.table.name) {
+                            aliases.push(ct.table.name.clone());
+                        }
+                        aliases
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(sa) = &unpivot.source_alias {
+            if !source_aliases.iter().any(|a| a.eq_ignore_ascii_case(sa)) {
+                source_aliases.push(sa.clone());
+            }
+        }
+        rows = transformer::execute_unpivot(
+            rows,
+            &PhysicalUnpivot {
+                spec: (**unpivot).clone(),
+                alias: unpivot_alias,
+                source_aliases,
+            },
+            ctx,
+        )?;
+    }
+
+    Ok(rows)
+}
+
 fn execute_table_ref_with_predicate(
     executor: &QueryExecutor<'_>,
     table_ref: &crate::ast::TableRef,
@@ -446,6 +504,7 @@ fn execute_table_ref_with_predicate(
         ))
     {
         let rows = crate::executor::cte::cte_to_context_rows(cte, &bound.alias);
+        let rows = apply_table_transforms(executor, table_ref, rows, ctx)?;
         let shape = rows.first().cloned().unwrap_or_else(|| {
             vec![ContextTable {
                 table: bound.table.clone(),
@@ -478,56 +537,7 @@ fn execute_table_ref_with_predicate(
                 }]
             })
             .collect();
-        let mut rows = ctx_rows;
-
-        if let Some(pivot) = &table_ref.pivot {
-            rows = transformer::execute_pivot(
-                executor.catalog,
-                executor.storage,
-                executor.clock,
-                rows,
-                &PhysicalPivot {
-                    spec: (**pivot).clone(),
-                    alias: pivot.alias.clone().unwrap_or_else(|| "pivoted".to_string()),
-                },
-                ctx,
-            )?;
-        }
-
-        if let Some(unpivot) = &table_ref.unpivot {
-            let unpivot_alias = unpivot
-                .alias
-                .clone()
-                .unwrap_or_else(|| "unpivoted".to_string());
-            let mut source_aliases: Vec<String> = rows
-                .first()
-                .map(|r| {
-                    r.iter()
-                        .flat_map(|ct| {
-                            let mut aliases = vec![ct.alias.to_string()];
-                            if !ct.alias.eq_ignore_ascii_case(&ct.table.name) {
-                                aliases.push(ct.table.name.clone());
-                            }
-                            aliases
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if let Some(sa) = &unpivot.source_alias {
-                if !source_aliases.iter().any(|a| a.eq_ignore_ascii_case(sa)) {
-                    source_aliases.push(sa.clone());
-                }
-            }
-            rows = transformer::execute_unpivot(
-                rows,
-                &PhysicalUnpivot {
-                    spec: (**unpivot).clone(),
-                    alias: unpivot_alias,
-                    source_aliases,
-                },
-                ctx,
-            )?;
-        }
+        let rows = apply_table_transforms(executor, table_ref, ctx_rows, ctx)?;
 
         let shape = rows.first().cloned().unwrap_or_else(|| {
             vec![ContextTable {
@@ -634,7 +644,7 @@ fn execute_table_ref_with_predicate(
         strategy,
         pushed_predicate: predicate.cloned(),
     };
-    let mut rows = execute_scan(
+    let rows = execute_scan(
         &scan,
         ctx,
         executor.catalog,
@@ -642,54 +652,7 @@ fn execute_table_ref_with_predicate(
         executor.clock,
     )?;
 
-    if let Some(pivot) = &table_ref.pivot {
-        rows = transformer::execute_pivot(
-            executor.catalog,
-            executor.storage,
-            executor.clock,
-            rows,
-            &PhysicalPivot {
-                spec: (**pivot).clone(),
-                alias: pivot.alias.clone().unwrap_or_else(|| "pivoted".to_string()),
-            },
-            ctx,
-        )?;
-    }
-
-    if let Some(unpivot) = &table_ref.unpivot {
-        let unpivot_alias = unpivot
-            .alias
-            .clone()
-            .unwrap_or_else(|| "unpivoted".to_string());
-        let mut source_aliases: Vec<String> = rows
-            .first()
-            .map(|r| {
-                r.iter()
-                    .flat_map(|ct| {
-                        let mut aliases = vec![ct.alias.to_string()];
-                        if !ct.alias.eq_ignore_ascii_case(&ct.table.name) {
-                            aliases.push(ct.table.name.clone());
-                        }
-                        aliases
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(sa) = &unpivot.source_alias {
-            if !source_aliases.iter().any(|a| a.eq_ignore_ascii_case(sa)) {
-                source_aliases.push(sa.clone());
-            }
-        }
-        rows = transformer::execute_unpivot(
-            rows,
-            &PhysicalUnpivot {
-                spec: (**unpivot).clone(),
-                alias: unpivot_alias,
-                source_aliases,
-            },
-            ctx,
-        )?;
-    }
+    let rows = apply_table_transforms(executor, table_ref, rows, ctx)?;
 
     let shape = rows.first().cloned().unwrap_or(base_shape);
     Ok(FromEval {

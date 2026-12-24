@@ -604,7 +604,7 @@ fn format_datetimeoffset(dt: chrono::NaiveDateTime, offset_mins: i64) -> String 
     )
 }
 
-fn parse_datetimeoffset_utc(s: &str) -> Option<chrono::NaiveDateTime> {
+pub(crate) fn parse_datetimeoffset_utc(s: &str) -> Option<chrono::NaiveDateTime> {
     let trimmed = s.trim();
     chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f %:z")
         .or_else(|_| chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S %:z"))
@@ -720,10 +720,14 @@ pub(crate) fn eval_switchoffset(
 
 fn eval_at_time_zone(dt_val: Value, tz_name: &str) -> Result<Value, DbError> {
     let Some((std_offset_mins, dst_rule)) = resolve_timezone_spec(tz_name) else {
-        return Err(DbError::Execution(format!(
-            "The time zone parameter '{}' provided to AT TIME ZONE clause is invalid.",
-            tz_name
-        )));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 9820,
+            message: format!(
+                "The time zone parameter '{}' provided to AT TIME ZONE clause is invalid.",
+                tz_name
+            ),
+        });
     };
     match dt_val {
         Value::DateTime(dt) | Value::DateTime2(dt) | Value::SmallDateTime(dt) => {

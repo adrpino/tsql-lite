@@ -37,8 +37,8 @@ pub fn categorize(v: &Value) -> ValueCategory {
         | Value::Time(_)
         | Value::DateTime(_)
         | Value::DateTime2(_)
-        | Value::SmallDateTime(_) => ValueCategory::DateTime,
-        Value::DateTimeOffset(_) => ValueCategory::String,
+        | Value::SmallDateTime(_)
+        | Value::DateTimeOffset(_) => ValueCategory::DateTime,
         Value::UniqueIdentifier(_) => ValueCategory::Uuid,
         Value::SqlVariant(inner) => categorize(inner),
     }
@@ -312,6 +312,7 @@ fn normalize_datetime(v: &Value) -> Option<NaiveDateTime> {
         Value::Date(d) => d.and_hms_opt(0, 0, 0),
         Value::Time(t) => NaiveDate::from_ymd_opt(1900, 1, 1).map(|d| d.and_time(*t)),
         Value::DateTime(dt) | Value::DateTime2(dt) | Value::SmallDateTime(dt) => Some(*dt),
+        Value::DateTimeOffset(s) => crate::executor::evaluator::parse_datetimeoffset_utc(s),
         Value::SqlVariant(inner) => normalize_datetime(inner),
         _ => None,
     }

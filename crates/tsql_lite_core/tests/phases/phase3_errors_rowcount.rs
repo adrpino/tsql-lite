@@ -33,7 +33,8 @@ fn test_error_taxonomy_codes() {
         .execute(parse_sql("INSERT INTO t_err VALUES ('ab')").unwrap())
         .unwrap_err();
     assert_eq!(execution_err.class(), ErrorClass::Execution);
-    assert_eq!(execution_err.code(), "TSQL_EXECUTION_ERROR");
+    assert_eq!(execution_err.code(), "TSQL_CUSTOM_ERROR");
+    assert_eq!(execution_err.number(), 2628);
 }
 
 #[test]

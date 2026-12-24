@@ -70,6 +70,21 @@ pub fn convert_with_style(
         {
             format_money_with_style(raw as i128, ty, style)
         }
+        Value::DateTimeOffset(ref s)
+            if matches!(
+                ty,
+                DataType::Char { .. }
+                    | DataType::VarChar { .. }
+                    | DataType::NChar { .. }
+                    | DataType::NVarChar { .. }
+            ) && matches!(style, 126 | 127) =>
+        {
+            if let Some(utc) = crate::executor::evaluator::parse_datetimeoffset_utc(s) {
+                let text = format!("{}Z", utc.format("%Y-%m-%dT%H:%M:%S%.f"));
+                return super::coercion::format_string_for_char_target(text, ty, false, false);
+            }
+            convert_string_to_datetime(s, ty, style, dateformat)
+        }
         Value::DateTimeOffset(ref s) => convert_string_to_datetime(s, ty, style, dateformat),
         Value::VarChar(ref s)
         | Value::NVarChar(ref s)

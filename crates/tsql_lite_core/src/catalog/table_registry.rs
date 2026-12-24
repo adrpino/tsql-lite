@@ -85,6 +85,7 @@ impl TableRegistry for CatalogImpl {
         for col in &mut table.columns {
             if let Some(identity) = &mut col.identity {
                 identity.current = identity.seed;
+                identity.last_value = None;
             }
         }
         Ok(())

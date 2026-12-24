@@ -337,15 +337,18 @@ impl<'a> ScriptExecutor<'a> {
             if let Some(ref mut ident) = table_mut.columns[ident_col_idx].identity {
                 if let Some(reseed_to) = explicit_val {
                     ident.current = reseed_to + ident.increment;
+                    ident.last_value = Some(reseed_to);
                 } else if let Some(max_v) = max_in_table {
                     let needed_next = max_v + ident.increment;
                     if (ident.increment > 0 && needed_next > ident.current)
                         || (ident.increment < 0 && needed_next < ident.current)
                     {
                         ident.current = needed_next;
+                        ident.last_value = Some(max_v);
                     }
                 } else {
                     ident.current = ident.seed;
+                    ident.last_value = None;
                 }
             }
         }

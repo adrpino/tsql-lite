@@ -601,7 +601,7 @@ fn test_ident_seed_basic() {
     let mut engine = Engine::new();
     exec(&mut engine, "CREATE TABLE t1 (id INT IDENTITY(10, 5))");
     let r = query(&mut engine, "SELECT IDENT_SEED('t1') AS v");
-    assert_eq!(r.rows[0][0], Value::BigInt(10));
+    assert_eq!(r.rows[0][0], Value::Decimal(10, 0));
 }
 
 #[test]
@@ -609,7 +609,7 @@ fn test_ident_incr_basic() {
     let mut engine = Engine::new();
     exec(&mut engine, "CREATE TABLE t1 (id INT IDENTITY(10, 5))");
     let r = query(&mut engine, "SELECT IDENT_INCR('t1') AS v");
-    assert_eq!(r.rows[0][0], Value::BigInt(5));
+    assert_eq!(r.rows[0][0], Value::Decimal(5, 0));
 }
 
 #[test]

@@ -25,6 +25,30 @@ pub(crate) type ScalarHandler = for<'a> fn(
     &dyn Clock,
 ) -> Result<Value, DbError>;
 
+fn decimal_variant_base_type(expr: &Expr) -> &'static str {
+    match expr {
+        Expr::FunctionCall { name, .. }
+            if name.eq_ignore_ascii_case("SCOPE_IDENTITY")
+                || name.eq_ignore_ascii_case("IDENT_CURRENT")
+                || name.eq_ignore_ascii_case("IDENT_SEED")
+                || name.eq_ignore_ascii_case("IDENT_INCR")
+                || name.eq_ignore_ascii_case("@@IDENTITY") =>
+        {
+            "numeric"
+        }
+        Expr::Identifier(name) if name.eq_ignore_ascii_case("@@IDENTITY") => "numeric",
+        Expr::Cast { target, .. }
+        | Expr::TryCast { target, .. }
+        | Expr::Convert { target, .. }
+        | Expr::TryConvert { target, .. }
+            if matches!(target, crate::ast::DataTypeSpec::Numeric(_, _)) =>
+        {
+            "numeric"
+        }
+        _ => "decimal",
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BuiltinScalarFunction {
     name: &'static str,
@@ -290,13 +314,7 @@ const SYSTEM_FUNCTIONS: &[BuiltinScalarFunction] = &[
             crate::types::Value::Int(_) => "int",
             crate::types::Value::BigInt(_) => "bigint",
             crate::types::Value::Float(_) => "float",
-            crate::types::Value::Decimal(_, _) => {
-                if matches!(&args[0], Expr::FunctionCall { name, .. } if name.eq_ignore_ascii_case("SCOPE_IDENTITY")) {
-                    "numeric"
-                } else {
-                    "decimal"
-                }
-            }
+            crate::types::Value::Decimal(_, _) => decimal_variant_base_type(&args[0]),
             crate::types::Value::Money(_) => "money",
             crate::types::Value::SmallMoney(_) => "smallmoney",
             crate::types::Value::Char(_) => "char",
@@ -307,7 +325,8 @@ const SYSTEM_FUNCTIONS: &[BuiltinScalarFunction] = &[
             crate::types::Value::VarBinary(_) => "varbinary",
             crate::types::Value::Date(_) => "date",
             crate::types::Value::Time(_) => "time",
-            crate::types::Value::DateTime(_) | crate::types::Value::DateTime2(_) => "datetime2",
+            crate::types::Value::DateTime(_) => "datetime",
+            crate::types::Value::DateTime2(_) => "datetime2",
             crate::types::Value::SmallDateTime(_) => "smalldatetime",
             crate::types::Value::DateTimeOffset(_) => "datetimeoffset",
             crate::types::Value::UniqueIdentifier(_) => "uniqueidentifier",

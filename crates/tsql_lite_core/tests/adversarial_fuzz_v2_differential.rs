@@ -4328,6 +4328,42 @@ const VERIFIED_GAPS_CASES: &[MegaCase] = &[
               SELECT 1000 + NEXT VALUE FOR dbo.seq_w2 OVER (ORDER BY k) AS s_add, name FROM st_w2 ORDER BY name DESC;",
         ordered: true,
     },
+    MegaCase {
+        name: "identity_and_ident_current_numeric_38_0",
+        sql: "CREATE TABLE id_all (id INT IDENTITY(1,1) PRIMARY KEY, v INT);
+              INSERT INTO id_all (v) VALUES (1);
+              SELECT SQL_VARIANT_PROPERTY(@@IDENTITY, 'BaseType'),
+                     SQL_VARIANT_PROPERTY(@@IDENTITY, 'Precision'),
+                     SQL_VARIANT_PROPERTY(@@IDENTITY, 'Scale'),
+                     SQL_VARIANT_PROPERTY(IDENT_CURRENT('dbo.id_all'), 'BaseType'),
+                     SQL_VARIANT_PROPERTY(IDENT_CURRENT('dbo.id_all'), 'Precision'),
+                     SQL_VARIANT_PROPERTY(IDENT_CURRENT('dbo.id_all'), 'Scale');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "ident_current_empty_table_returns_seed",
+        sql: "CREATE TABLE id_emp (id INT IDENTITY(5,2) PRIMARY KEY, v INT);
+              SELECT IDENT_CURRENT('dbo.id_emp'), IDENT_SEED('dbo.id_emp'), IDENT_INCR('dbo.id_emp');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "sql_variant_property_datetime_and_numeric_basetypes",
+        sql: "SELECT SQL_VARIANT_PROPERTY(CAST('2026-01-01' AS DATETIME), 'BaseType'),
+                     SQL_VARIANT_PROPERTY(CAST('2026-01-01' AS DATETIME2), 'BaseType'),
+                     SQL_VARIANT_PROPERTY(CAST(1 AS NUMERIC(10,2)), 'BaseType'),
+                     SQL_VARIANT_PROPERTY(CAST(1 AS DECIMAL(10,2)), 'BaseType');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "for_xml_datetime_iso8601_t_separator",
+        sql: "SELECT CAST(1 AS BIT) AS b, CAST('2026-03-09 14:05:06' AS DATETIME) AS d FOR XML PATH('r');",
+        ordered: true,
+    },
+    MegaCase {
+        name: "for_json_datetime_iso8601_t_separator",
+        sql: "SELECT CAST(1 AS BIT) AS b, CAST('2026-03-09 14:05:06' AS DATETIME) AS d FOR JSON PATH;",
+        ordered: true,
+    },
 ];
 
 #[test]

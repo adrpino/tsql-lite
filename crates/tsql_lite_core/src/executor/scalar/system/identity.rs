@@ -323,7 +323,7 @@ pub(crate) fn eval_identity(ctx: &ExecutionContext) -> Value {
     ctx.session
         .last_identity
         .as_ref()
-        .map(|&v| Value::BigInt(v))
+        .map(|&v| Value::Decimal(v as i128, 0))
         .unwrap_or(Value::Null)
 }
 

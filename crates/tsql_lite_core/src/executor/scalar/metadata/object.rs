@@ -284,7 +284,8 @@ pub(crate) fn eval_ident_current(
     };
     for col in &table.columns {
         if let Some(identity) = &col.identity {
-            return Ok(Value::BigInt(identity.current - identity.increment));
+            let last = identity.last_value.unwrap_or(identity.seed);
+            return Ok(Value::Decimal(last as i128, 0));
         }
     }
     Ok(Value::Null)
@@ -313,7 +314,7 @@ pub(crate) fn eval_ident_seed(
     };
     for col in &table.columns {
         if let Some(identity) = &col.identity {
-            return Ok(Value::BigInt(identity.seed));
+            return Ok(Value::Decimal(identity.seed as i128, 0));
         }
     }
     Ok(Value::Null)
@@ -342,7 +343,7 @@ pub(crate) fn eval_ident_incr(
     };
     for col in &table.columns {
         if let Some(identity) = &col.identity {
-            return Ok(Value::BigInt(identity.increment));
+            return Ok(Value::Decimal(identity.increment as i128, 0));
         }
     }
     Ok(Value::Null)

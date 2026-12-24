@@ -94,12 +94,34 @@ impl<'a> ScriptExecutor<'a> {
                 let into_table = take_leftmost_into_table(&mut stmt.left);
                 let (trailing_order_by, trailing_offset, trailing_fetch) =
                     take_rightmost_order_pagination(&mut stmt.right);
+                // Detach trailing FOR XML / FOR JSON so set-op branches keep matching columns
+                // and serialization applies to the combined result (matches SQL Server).
+                let mut trailing_for_xml: Option<crate::ast::ForXmlClause> = None;
+                let mut trailing_for_json: Option<crate::ast::ForJsonClause> = None;
+                let mut left_proj: Vec<crate::ast::SelectItem> = Vec::new();
+                if let crate::ast::Statement::Dml(crate::ast::DmlStatement::Select(ref mut l_sel)) =
+                    *stmt.left
+                {
+                    left_proj = l_sel.projection.clone();
+                    if let Some(ref mut ex) = l_sel.extra {
+                        trailing_for_xml = ex.for_xml.take();
+                        trailing_for_json = ex.for_json.take();
+                    }
+                }
                 // If `stmt.right` is a Select with a chained `set_op`, detach its tail so we
                 // evaluate all branches strictly left-to-right (e.g. `(A UNION B) EXCEPT C`).
                 let mut extra_tail: Option<Box<crate::ast::SetOpClause>> = None;
                 if let crate::ast::Statement::Dml(crate::ast::DmlStatement::Select(ref mut r_sel)) =
                     *stmt.right
                 {
+                    if let Some(ref mut ex) = r_sel.extra {
+                        if trailing_for_xml.is_none() {
+                            trailing_for_xml = ex.for_xml.take();
+                        }
+                        if trailing_for_json.is_none() {
+                            trailing_for_json = ex.for_json.take();
+                        }
+                    }
                     extra_tail = r_sel.set_op.take();
                 }
 
@@ -136,6 +158,20 @@ impl<'a> ScriptExecutor<'a> {
                                 trailing_fetch,
                                 ctx,
                             )?;
+                        }
+                        if let Some(ref fx) = trailing_for_xml {
+                            result = crate::executor::query::executor::format_for_xml_result(
+                                &result,
+                                &left_proj,
+                                None,
+                                fx,
+                            );
+                        } else if let Some(ref fj) = trailing_for_json {
+                            result = crate::executor::query::executor::format_for_json_result(
+                                &result,
+                                &left_proj,
+                                fj,
+                            );
                         }
                         ctx.set_last_rowcount(result.rows.len());
                         if let Some(target) = into_table {

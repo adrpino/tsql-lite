@@ -764,6 +764,8 @@ const BUILTIN_NULL_MATRIX: &[(&str, NullSpec)] = &[
     ("__METHOD_STWITHIN", NullSpec::Exempt),
     ("__METHOD_STINTERSECTS", NullSpec::Exempt),
     ("__METHOD_STBUFFER", NullSpec::Exempt),
+    ("__METHOD_STISVALID", NullSpec::Exempt),
+    ("__METHOD_STUNION", NullSpec::Exempt),
     ("__METHOD_LAT", NullSpec::Exempt),
     ("__METHOD_LONG", NullSpec::Exempt),
     ("__METHOD_STX", NullSpec::Exempt),

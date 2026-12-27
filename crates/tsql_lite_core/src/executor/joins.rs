@@ -62,14 +62,12 @@ pub(crate) fn get_expr_side(
             let table_name = &parts[parts.len() - 2];
             let in_left = left_shape.iter().any(|b| {
                 b.alias.eq_ignore_ascii_case(table_name)
-                    || b.table.name.eq_ignore_ascii_case(table_name)
                     || b.source_aliases
                         .iter()
                         .any(|a| a.eq_ignore_ascii_case(table_name))
             });
             let in_right = right_shape.iter().any(|b| {
                 b.alias.eq_ignore_ascii_case(table_name)
-                    || b.table.name.eq_ignore_ascii_case(table_name)
                     || b.source_aliases
                         .iter()
                         .any(|a| a.eq_ignore_ascii_case(table_name))

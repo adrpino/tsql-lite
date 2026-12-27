@@ -447,3 +447,48 @@ fn test_nested_correlated_subqueries() {
     assert_eq!(col_str(&result.rows[0], 0), "Engineering");
     assert_eq!(col_str(&result.rows[1], 0), "Sales");
 }
+
+// ─── Outer references through the table's own name ─────────────────────
+//
+// Once a table has an alias, its own name is hidden. Inside `FROM employees e2`,
+// `employees.x` can only be the outer row.
+
+fn names(engine: &mut Engine, sql: &str) -> Vec<String> {
+    query(engine, sql)
+        .rows
+        .iter()
+        .map(|r| r[0].to_string_value())
+        .collect()
+}
+
+#[test]
+fn test_scalar_subquery_alias_hides_table_name() {
+    let mut engine = setup_engine();
+    let sql = "SELECT name FROM employees
+               WHERE salary > (SELECT AVG(e2.salary) FROM employees e2
+                               WHERE e2.department_id = employees.department_id)
+               ORDER BY id";
+    assert_eq!(names(&mut engine, sql), ["Alice", "Diana"]);
+}
+
+#[test]
+fn test_exists_subquery_alias_hides_table_name() {
+    let mut engine = setup_engine();
+    let sql = "SELECT name FROM employees
+               WHERE EXISTS (SELECT 1 FROM employees e2
+                             WHERE e2.department_id = employees.department_id
+                               AND e2.salary > employees.salary)
+               ORDER BY id";
+    assert_eq!(names(&mut engine, sql), ["Bob", "Charlie"]);
+}
+
+#[test]
+fn test_joined_subquery_alias_hides_table_name() {
+    let mut engine = setup_engine();
+    let sql = "SELECT name FROM employees
+               WHERE (SELECT COUNT(*) FROM employees e2
+                      JOIN departments d ON d.id = e2.department_id
+                      WHERE d.id = employees.department_id) = 1
+               ORDER BY id";
+    assert_eq!(names(&mut engine, sql), ["Eve"]);
+}

@@ -489,8 +489,7 @@ fn validate_expr_columns_against_shape(
             let qual = &parts[parts.len() - 2];
             let found_in = |tables: &[ContextTable]| {
                 tables.iter().any(|ct| {
-                    (ct.alias.eq_ignore_ascii_case(qual)
-                        || ct.table.name.eq_ignore_ascii_case(qual))
+                    ct.alias.eq_ignore_ascii_case(qual)
                         && ct
                             .table
                             .columns
@@ -504,7 +503,11 @@ fn validate_expr_columns_against_shape(
             {
                 return Ok(());
             }
-            Err(DbError::column_not_found(col_name))
+            Err(DbError::Custom {
+                class: 16,
+                number: 4104,
+                message: format!("The multi-part identifier \"{qual}.{col_name}\" could not be bound."),
+            })
         }
         Expr::FunctionCall { name, args, .. } => {
             let skip_first = matches!(

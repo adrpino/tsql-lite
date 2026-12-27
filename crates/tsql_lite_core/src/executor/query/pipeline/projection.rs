@@ -79,6 +79,12 @@ pub(crate) fn execute_projection_stage(
             state.has_window,
         )
     } else if state.has_window {
+        if let Some(sample) = source_rows.first().or(source_shape) {
+            crate::executor::projection::validate_qualified_wildcard_prefixes(
+                &query.projection.items,
+                sample,
+            )?;
+        }
         let window_executor =
             WindowExecutor::new(executor.catalog, executor.storage, executor.clock);
         window_executor.execute(&query.projection.items, source_rows, ctx)

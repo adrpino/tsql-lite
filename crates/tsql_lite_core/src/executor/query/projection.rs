@@ -21,6 +21,9 @@ pub(crate) fn execute_flat_select(
     ctx: &mut ExecutionContext,
 ) -> Result<QueryResult, DbError> {
     let schema_row = rows.first().or(source_shape);
+    if let Some(sample) = schema_row {
+        crate::executor::projection::validate_qualified_wildcard_prefixes(projection, sample)?;
+    }
     let columns = expand_projection_columns(projection, schema_row);
     let projected_rows = project_flat_rows(catalog, storage, clock, projection, &rows, ctx)?;
 
@@ -346,7 +349,6 @@ fn expand_projection_item_types(
                 row.iter()
                     .filter(|binding| {
                         binding.alias.eq_ignore_ascii_case(table_name)
-                            || binding.table.name.eq_ignore_ascii_case(table_name)
                             || binding
                                 .source_aliases
                                 .iter()
@@ -517,7 +519,6 @@ fn lookup_qualified_identifier_type(
     for binding in row {
         if let Some(prefix_name) = prefix {
             let matches_prefix = binding.alias.eq_ignore_ascii_case(prefix_name)
-                || binding.table.name.eq_ignore_ascii_case(prefix_name)
                 || binding
                     .source_aliases
                     .iter()
@@ -562,7 +563,6 @@ fn expand_projection_nullabilities(
                             row.iter()
                                 .filter(|b| {
                                     b.alias.eq_ignore_ascii_case(table_name)
-                                        || b.table.name.eq_ignore_ascii_case(table_name)
                                         || b.source_aliases
                                             .iter()
                                             .any(|a| a.eq_ignore_ascii_case(table_name))
@@ -644,7 +644,6 @@ fn lookup_qualified_identifier_nullable(
     for binding in row {
         if let Some(prefix_name) = prefix {
             let matches_prefix = binding.alias.eq_ignore_ascii_case(prefix_name)
-                || binding.table.name.eq_ignore_ascii_case(prefix_name)
                 || binding
                     .source_aliases
                     .iter()

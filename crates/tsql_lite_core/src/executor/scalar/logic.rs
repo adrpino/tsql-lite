@@ -166,7 +166,7 @@ fn declared_first_arg_type(
             let col = parts.last().unwrap();
             let qual = &parts[parts.len() - 2];
             row.iter().find_map(|ct| {
-                if ct.alias.eq_ignore_ascii_case(qual) || ct.table.name.eq_ignore_ascii_case(qual) {
+                if ct.alias.eq_ignore_ascii_case(qual) {
                     ct.table
                         .columns
                         .iter()

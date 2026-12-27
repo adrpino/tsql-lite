@@ -238,5 +238,9 @@ pub(crate) fn resolve_qualified_identifier(
         }
     }
 
-    Err(DbError::object_not_found(table_name))
+    Err(DbError::Custom {
+        class: 16,
+        number: 4104,
+        message: format!("The multi-part identifier \"{table_name}.{column_name}\" could not be bound."),
+    })
 }

@@ -1,6 +1,6 @@
 # tsql-lite Compatibility Matrix
 
-High-level status scoreboard as of **`v0.3.41`**.
+High-level status scoreboard as of **`v0.3.75`**.
 
 ## Legend
 
@@ -62,7 +62,7 @@ High-level status scoreboard as of **`v0.3.41`**.
 | `#temp` / `##global_temp` & `@table` variables | `✅` | Session-scoped with cleanup and rollback immunity for `@table` variables |
 | Dynamic SQL (`sp_executesql`, `EXEC`) | `🟡` | Common paths covered; some edge RPC/dynamic cases remain |
 | `COLLATE` | `🟡` | Per-column metadata + `_CI_`/`_CS_`/`_BIN` and `_AI`/`_AS`; full locale sort orders not modeled |
-| `BULK INSERT` | `🟡` | TDS `SqlBulkCopy` supported; file-based `BULK INSERT` is row-by-row |
+| `BULK INSERT` | `🟡` | TDS `SqlBulkCopy` + server-side file loading (`UTF-8`/BOM, `widechar`, CSV quotes, `FIRSTROW`/`LASTROW`, `KEEPNULLS`, `KEEPIDENTITY` seed advance, `CHECK_CONSTRAINTS`, `FIRE_TRIGGERS`, atomic PK/UQ, `@@ROWCOUNT`, `4860`); no `native`/`FORMATFILE`/`ERRORFILE`/`DATA_SOURCE` |
 | RegEx & Fuzzy matching (SQL Server 2025) | `🟡` | Pure-Rust NFA engine (`v0.3.30`); `REGEXP_*`, `EDIT_DISTANCE*`, `JARO_WINKLER*` |
 
 ---
@@ -105,7 +105,7 @@ Only features with partial or lexical-only support are listed here:
 | --- | :---: | :---: | :---: | :---: | :---: | --- |
 | `CLUSTERED` | `✅` | `✅` | `🟡` | `✅` | `🟡` | Not physically B-tree clustered |
 | `COLLATE` | `✅` | `✅` | `🟡` | `✅` | `🟡` | No full locale sort orders |
-| `BULK INSERT` | `✅` | `✅` | `🟡` | `—` | `✅` | File path is row-by-row (`SqlBulkCopy` is native TDS) |
+| `BULK INSERT` | `✅` | `✅` | `🟡` | `—` | `✅` | File loading implemented (no `native`/`FORMATFILE`/`ERRORFILE`/`DATA_SOURCE`); `SqlBulkCopy` is native TDS |
 | `CONTAINSTABLE` / `FREETEXTTABLE` | `✅` | `✅` | `❌` | `—` | `❌` | Predicate forms only |
 | `PARTITION FUNCTION`/`SCHEME`/`FILEGROUP` | `✅` | `✅` | `🟡` | `✅` | `🟡` | Metadata only; no physical partition routing |
 | `COMPUTE` / `BROWSE` / `READTEXT` / `WRITETEXT` / `UPDATETEXT` | `✅` | `❌` | `❌` | `—` | `❌` | Deprecated/legacy syntax |

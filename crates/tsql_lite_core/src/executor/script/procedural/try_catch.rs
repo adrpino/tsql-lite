@@ -20,6 +20,10 @@ impl<'a> ScriptExecutor<'a> {
                 Ok(outcome)
             }
             Err(e) => {
+                // SQL Server 2019 does not catch BULK INSERT file-access errors (Msg 4860) in TRY...CATCH.
+                if e.number() == 4860 {
+                    return Err(e);
+                }
                 // Under SET XACT_ABORT ON, an error inside an active transaction entering
                 // CATCH dooms the transaction (XACT_STATE() = -1) until a full ROLLBACK.
                 if ctx.options.xact_abort && ctx.frame.trancount > 0 {

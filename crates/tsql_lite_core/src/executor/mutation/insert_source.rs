@@ -152,6 +152,18 @@ impl<'a> MutationExecutor<'a> {
         ctx: &mut ExecutionContext<'_>,
         collect_rows: bool,
     ) -> Result<Vec<StoredRow>, DbError> {
+        self.commit_insert_rows_with_flags(table, table_id, rows, ctx, collect_rows, true)
+    }
+
+    pub(crate) fn commit_insert_rows_with_flags(
+        &mut self,
+        table: &TableDef,
+        table_id: u32,
+        rows: Vec<StoredRow>,
+        ctx: &mut ExecutionContext<'_>,
+        collect_rows: bool,
+        enforce_checks_and_fks: bool,
+    ) -> Result<Vec<StoredRow>, DbError> {
         let mut inserted_rows_for_output = if collect_rows {
             Vec::with_capacity(rows.len())
         } else {
@@ -174,9 +186,10 @@ impl<'a> MutationExecutor<'a> {
         let has_unique = table.columns.iter().any(|c| c.unique)
             || !table.unique_constraints.is_empty()
             || table.columns.iter().filter(|c| c.primary_key).count() >= 2;
-        let has_fks = table.foreign_keys.iter().any(|fk| fk.enabled);
-        let has_checks =
-            !table.check_constraints.is_empty() || table.columns.iter().any(|c| c.check.is_some());
+        let has_fks = enforce_checks_and_fks && table.foreign_keys.iter().any(|fk| fk.enabled);
+        let has_checks = enforce_checks_and_fks
+            && (!table.check_constraints.is_empty()
+                || table.columns.iter().any(|c| c.check.is_some()));
         let has_dirty = ctx.session.dirty_buffer.is_some();
         let table_indexes: Vec<u32> = self
             .catalog

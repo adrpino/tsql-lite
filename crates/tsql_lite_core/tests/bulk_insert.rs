@@ -6,14 +6,11 @@ fn test_parse_bulk_insert() {
     let db = Database::new();
     let sid = db.create_session();
 
-    // BULK INSERT is currently a shim/placeholder for server-side files,
-    // but it should parse correctly.
-    let res = db.execute_session_batch_sql(sid, sql);
-    assert!(res.is_err());
-    assert!(res
-        .unwrap_err()
-        .to_string()
-        .contains("BULK INSERT from server-side file is not yet implemented"));
+    db.execute_session_batch_sql(sid, "CREATE TABLE MyTable (Col1 INT, Col2 NVARCHAR(50))")
+        .unwrap();
+    let err = db.execute_session_batch_sql(sid, sql).unwrap_err();
+    assert_eq!(err.number(), 4860);
+    assert!(err.to_string().contains("Cannot bulk load. The file"));
 }
 
 #[test]

@@ -4907,3 +4907,91 @@ fn adversarial_verified_7_v0371_differential() {
         "tsql_lite_v71",
     ));
 }
+
+// ── Family 19: Alias hiding across all clauses (v0.3.72) ─────────────────
+
+const ALIAS_HIDES_ALL_CLAUSES_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "alias_hides_select_col_msg_4104",
+        sql: "CREATE TABLE dbo.AhT (Id INT PRIMARY KEY, G INT, V INT);
+              INSERT INTO dbo.AhT VALUES (1, 1, 10), (2, 1, 20);
+              SELECT AhT.Id FROM dbo.AhT e2;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alias_hides_group_by_msg_4104",
+        sql: "CREATE TABLE dbo.AhT (Id INT PRIMARY KEY, G INT, V INT);
+              INSERT INTO dbo.AhT VALUES (1, 1, 10), (2, 1, 20);
+              SELECT e.G, COUNT(*) FROM dbo.AhT e GROUP BY AhT.G;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alias_hides_qualified_wildcard_msg_107",
+        sql: "CREATE TABLE dbo.AhT (Id INT PRIMARY KEY, G INT, V INT);
+              INSERT INTO dbo.AhT VALUES (1, 1, 10), (2, 1, 20);
+              SELECT AhT.* FROM dbo.AhT e;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alias_hides_window_qualified_wildcard_msg_107",
+        sql: "CREATE TABLE dbo.AhT (Id INT PRIMARY KEY, G INT, V INT);
+              INSERT INTO dbo.AhT VALUES (1, 1, 10), (2, 1, 20);
+              SELECT AhT.*, ROW_NUMBER() OVER (ORDER BY e.Id) FROM dbo.AhT e;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alias_hides_update_output_wildcard_msg_107",
+        sql: "CREATE TABLE dbo.AhT (Id INT PRIMARY KEY, G INT, V INT);
+              INSERT INTO dbo.AhT VALUES (1, 1, 10), (2, 1, 20);
+              UPDATE e SET e.V = 99 OUTPUT AhT.* FROM dbo.AhT e WHERE e.Id = 1;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alias_hides_isnull_arg_msg_4104",
+        sql: "CREATE TABLE dbo.AhT (Id INT PRIMARY KEY, G INT, V INT);
+              INSERT INTO dbo.AhT VALUES (1, 1, 10), (2, 1, 20);
+              SELECT ISNULL(AhT.V, 0) FROM dbo.AhT e;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alias_hides_where_col_msg_4104",
+        sql: "CREATE TABLE dbo.AhT (Id INT PRIMARY KEY, G INT, V INT);
+              INSERT INTO dbo.AhT VALUES (1, 1, 10), (2, 1, 20);
+              SELECT e.Id FROM dbo.AhT e WHERE AhT.Id = 1;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alias_positive_wildcard_via_alias",
+        sql: "CREATE TABLE dbo.AhT (Id INT PRIMARY KEY, G INT, V INT);
+              INSERT INTO dbo.AhT VALUES (1, 1, 10), (2, 1, 20);
+              SELECT e.* FROM dbo.AhT e ORDER BY e.Id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "unaliased_positive_wildcard_via_table_name",
+        sql: "CREATE TABLE dbo.AhT (Id INT PRIMARY KEY, G INT, V INT);
+              INSERT INTO dbo.AhT VALUES (1, 1, 10), (2, 1, 20);
+              SELECT AhT.* FROM dbo.AhT ORDER BY AhT.Id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alias_positive_correlated_exists",
+        sql: "CREATE TABLE dbo.AhT (Id INT PRIMARY KEY, G INT, V INT);
+              INSERT INTO dbo.AhT VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);
+              SELECT e.Id FROM dbo.AhT e
+              WHERE EXISTS (SELECT 1 FROM dbo.AhT t2 WHERE t2.G = e.G AND t2.Id <> e.Id)
+              ORDER BY e.Id;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_alias_hides_table_name_all_clauses_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "ALIAS HIDES TABLE NAME (ALL CLAUSES, v0.3.72) MATRIX",
+        ALIAS_HIDES_ALL_CLAUSES_CASES,
+        "tsql_lite_ah72",
+    ));
+}

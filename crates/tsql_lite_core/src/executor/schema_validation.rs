@@ -615,7 +615,7 @@ fn shape_has_col(shape: &[crate::executor::model::ContextTable], expr: &Expr) ->
             let tbl = &parts[parts.len() - 2];
             let col = &parts[parts.len() - 1];
             shape.iter().any(|ct| {
-                (ct.alias.eq_ignore_ascii_case(tbl) || ct.table.name.eq_ignore_ascii_case(tbl))
+                ct.alias.eq_ignore_ascii_case(tbl)
                     && ct
                         .table
                         .columns

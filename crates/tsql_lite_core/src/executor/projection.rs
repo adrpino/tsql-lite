@@ -97,7 +97,6 @@ fn expand_projection_labels(item: &SelectItem, sample: Option<&JoinedRow>) -> Ve
                 row.iter()
                     .filter(|binding| {
                         binding.alias.eq_ignore_ascii_case(table_name)
-                            || binding.table.name.eq_ignore_ascii_case(table_name)
                             || binding
                                 .source_aliases
                                 .iter()
@@ -113,11 +112,40 @@ fn expand_projection_labels(item: &SelectItem, sample: Option<&JoinedRow>) -> Ve
     }
 }
 
+pub fn validate_qualified_wildcard_prefixes(
+    projection: &[SelectItem],
+    sample: &JoinedRow,
+) -> Result<(), DbError> {
+    for item in projection {
+        if let Expr::QualifiedWildcard(parts) = &item.expr {
+            let Some(table_name) = parts.last() else {
+                continue;
+            };
+            let matched = sample.iter().any(|binding| {
+                binding.alias.eq_ignore_ascii_case(table_name)
+                    || binding
+                        .source_aliases
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(table_name))
+            });
+            if !matched {
+                return Err(DbError::Custom {
+                    class: 15,
+                    number: 107,
+                    message: format!(
+                        "The column prefix '{table_name}' does not match with a table name or alias name used in the query."
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn expand_qualified_wildcard_values(row: &JoinedRow, table_name: &str) -> Vec<Value> {
     let mut values = Vec::new();
     for binding in row {
         if binding.alias.eq_ignore_ascii_case(table_name)
-            || binding.table.name.eq_ignore_ascii_case(table_name)
             || binding
                 .source_aliases
                 .iter()

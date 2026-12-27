@@ -118,7 +118,7 @@ fn expand_wildcards(
     output: &[OutputColumn],
     table: &TableDef,
     extra_sample: &[ContextTable],
-) -> Vec<OutputColumn> {
+) -> Result<Vec<OutputColumn>, DbError> {
     let mut expanded = Vec::new();
     for col in output {
         if col.is_wildcard {
@@ -137,10 +137,10 @@ fn expand_wildcards(
         } else if col.source == OutputSource::Expr {
             if let Some(crate::ast::Expr::QualifiedWildcard(parts)) = &col.expr {
                 let qualifier = parts.last().map(String::as_str).unwrap_or("");
-                if let Some(ct) = extra_sample.iter().find(|ct| {
-                    ct.alias.eq_ignore_ascii_case(qualifier)
-                        || ct.table.name.eq_ignore_ascii_case(qualifier)
-                }) {
+                if let Some(ct) = extra_sample
+                    .iter()
+                    .find(|ct| ct.alias.eq_ignore_ascii_case(qualifier))
+                {
                     for scol in &ct.table.columns {
                         expanded.push(OutputColumn {
                             source: OutputSource::Expr,
@@ -155,13 +155,20 @@ fn expand_wildcards(
                     }
                     continue;
                 }
+                return Err(DbError::Custom {
+                    class: 15,
+                    number: 107,
+                    message: format!(
+                        "The column prefix '{qualifier}' does not match with a table name or alias name used in the query."
+                    ),
+                });
             }
             expanded.push(col.clone());
         } else {
             expanded.push(col.clone());
         }
     }
-    expanded
+    Ok(expanded)
 }
 
 fn build_output_eval_env(
@@ -304,7 +311,7 @@ pub fn build_output_result_with_context(
         .and_then(|rows| rows.first())
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let expanded = expand_wildcards(output, table, extra_sample);
+    let expanded = expand_wildcards(output, table, extra_sample)?;
     let columns = build_output_columns(&expanded);
     let has_expr = expanded.iter().any(|c| c.source == OutputSource::Expr);
     let mut rows = Vec::new();
@@ -460,7 +467,7 @@ pub fn build_output_result_merge(
         .first()
         .map(|r| r.source_row.as_slice())
         .unwrap_or(&[]);
-    let expanded = expand_wildcards(output, table, merge_extra_sample);
+    let expanded = expand_wildcards(output, table, merge_extra_sample)?;
     let columns = build_output_columns(&expanded);
     let has_expr = expanded.iter().any(|c| c.source == OutputSource::Expr);
     let mut rows = Vec::new();
@@ -606,7 +613,7 @@ mod tests {
             alias: None,
             is_wildcard: false,
         }];
-        let expanded = expand_wildcards(&output, &target, &extra);
+        let expanded = expand_wildcards(&output, &target, &extra).unwrap();
         assert_eq!(expanded.len(), 2);
         assert_eq!(expanded[0].column, "Seq");
         assert_eq!(expanded[1].column, "Label");

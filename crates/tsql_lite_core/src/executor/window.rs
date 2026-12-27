@@ -309,20 +309,30 @@ impl<'a> WindowExecutor<'a> {
                     }
                     Expr::QualifiedWildcard(parts) => {
                         let table_name = parts.last().map(String::as_str).unwrap_or("");
+                        let mut found_any = false;
                         for ct in row {
                             let matches = ct.alias.eq_ignore_ascii_case(table_name)
-                                || ct.table.name.eq_ignore_ascii_case(table_name)
                                 || ct
                                     .source_aliases
                                     .iter()
                                     .any(|a| a.eq_ignore_ascii_case(table_name));
                             if matches {
+                                found_any = true;
                                 if let Some(r) = &ct.row {
                                     projected_row.extend(r.values.clone());
                                 } else {
                                     projected_row.extend(vec![Value::Null; ct.table.columns.len()]);
                                 }
                             }
+                        }
+                        if !found_any {
+                            return Err(DbError::Custom {
+                                class: 15,
+                                number: 107,
+                                message: format!(
+                                    "The column prefix '{table_name}' does not match with a table name or alias name used in the query."
+                                ),
+                            });
                         }
                     }
                     expr => {

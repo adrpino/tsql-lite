@@ -515,14 +515,18 @@ fn execute_table_ref_with_predicate(
         let rows = crate::executor::cte::cte_to_context_rows(cte, &bound.alias);
         let rows = apply_table_transforms(executor, table_ref, rows, ctx)?;
         let shape = rows.first().cloned().unwrap_or_else(|| {
-            vec![ContextTable {
-                table: bound.table.clone(),
-                alias: bound.alias.clone(),
-                row: None,
-                storage_index: None,
-                source_aliases: Vec::new(),
+            if table_ref.pivot.is_some() || table_ref.unpivot.is_some() {
+                Vec::new()
+            } else {
+                vec![ContextTable {
+                    table: bound.table.clone(),
+                    alias: bound.alias.clone(),
+                    row: None,
+                    storage_index: None,
+                    source_aliases: Vec::new(),
+                }
+                .null_row()]
             }
-            .null_row()]
         });
         return Ok(FromEval {
             iter: Box::new(ScanIterator::new(rows)),
@@ -549,14 +553,18 @@ fn execute_table_ref_with_predicate(
         let rows = apply_table_transforms(executor, table_ref, ctx_rows, ctx)?;
 
         let shape = rows.first().cloned().unwrap_or_else(|| {
-            vec![ContextTable {
-                table: bound.table.clone(),
-                alias: bound.alias.clone(),
-                row: None,
-                storage_index: None,
-                source_aliases: Vec::new(),
+            if table_ref.pivot.is_some() || table_ref.unpivot.is_some() {
+                Vec::new()
+            } else {
+                vec![ContextTable {
+                    table: bound.table.clone(),
+                    alias: bound.alias.clone(),
+                    row: None,
+                    storage_index: None,
+                    source_aliases: Vec::new(),
+                }
+                .null_row()]
             }
-            .null_row()]
         });
         return Ok(FromEval {
             iter: Box::new(ScanIterator::new(rows)),

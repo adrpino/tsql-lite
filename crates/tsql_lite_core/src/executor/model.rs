@@ -33,6 +33,7 @@ pub struct ContextTable {
 
 impl ContextTable {
     /// Returns true if `name` matches this binding's exposed alias (or unaliased table name).
+    #[inline]
     pub fn matches_alias(&self, name: &str) -> bool {
         self.alias.eq_ignore_ascii_case(name)
     }
@@ -40,12 +41,14 @@ impl ContextTable {
     /// Returns true if `name` matches this binding's exposed alias or any preserved source alias
     /// (e.g. from `UNPIVOT`). An explicit alias hides `self.table.name`, so `self.table.name` is
     /// intentionally not consulted here.
+    #[inline]
     pub fn matches_qualifier(&self, name: &str) -> bool {
         self.alias.eq_ignore_ascii_case(name)
-            || self
-                .source_aliases
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case(name))
+            || (!self.source_aliases.is_empty()
+                && self
+                    .source_aliases
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(name)))
     }
 
     pub fn null_row(&self) -> Self {

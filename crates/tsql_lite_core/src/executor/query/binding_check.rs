@@ -61,11 +61,23 @@ fn msg_147() -> DbError {
     }
 }
 
+#[inline]
 fn is_aggregate_fn_name(name: &str) -> bool {
-    matches!(
-        name.to_ascii_uppercase().as_str(),
-        "SUM" | "AVG" | "MIN" | "MAX" | "COUNT" | "COUNT_BIG" | "STDEV" | "STDEVP" | "VAR" | "VARP" | "STRING_AGG"
-    )
+    match name.len() {
+        3 => {
+            name.eq_ignore_ascii_case("SUM")
+                || name.eq_ignore_ascii_case("AVG")
+                || name.eq_ignore_ascii_case("MIN")
+                || name.eq_ignore_ascii_case("MAX")
+                || name.eq_ignore_ascii_case("VAR")
+        }
+        4 => name.eq_ignore_ascii_case("VARP"),
+        5 => name.eq_ignore_ascii_case("COUNT") || name.eq_ignore_ascii_case("STDEV"),
+        6 => name.eq_ignore_ascii_case("STDEVP"),
+        9 => name.eq_ignore_ascii_case("COUNT_BIG"),
+        10 => name.eq_ignore_ascii_case("STRING_AGG"),
+        _ => false,
+    }
 }
 
 fn check_where_subquery_outer_aggregate(
@@ -164,8 +176,13 @@ pub(crate) fn check_duplicate_from_aliases(
     Ok(())
 }
 
+#[inline]
 fn is_identity_pseudo_col(name: &str) -> bool {
-    name.eq_ignore_ascii_case("IDENTITYCOL") || name.eq_ignore_ascii_case("$IDENTITY")
+    match name.len() {
+        9 => name.eq_ignore_ascii_case("$IDENTITY"),
+        11 => name.eq_ignore_ascii_case("IDENTITYCOL"),
+        _ => false,
+    }
 }
 
 fn has_column(tables: &[ContextTable], col_name: &str) -> bool {
@@ -216,9 +233,12 @@ pub(crate) fn qualifier_in_any_scope(
         || ctx.row.outer_stack.iter().any(|r| has_qualifier(r, qual))
 }
 
+#[inline]
 fn skip_first_datepart_arg(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    DATEPART_FUNCS.contains(&upper.as_str())
+    if !(7..=12).contains(&name.len()) {
+        return false;
+    }
+    DATEPART_FUNCS.iter().any(|f| name.eq_ignore_ascii_case(f))
 }
 
 fn is_system_bare_ident(name: &str) -> bool {
@@ -502,7 +522,11 @@ pub(crate) fn validate_query_binding(
     query: &RelationalQuery<'_>,
     source_shape: Option<&[ContextTable]>,
     ctx: &mut ExecutionContext,
+    check_where: bool,
 ) -> Result<(), DbError> {
+    if ctx.frame.skip_binding_check {
+        return Ok(());
+    }
     let Some(shape) = source_shape else {
         return Ok(());
     };
@@ -510,9 +534,11 @@ pub(crate) fn validate_query_binding(
         return Ok(());
     }
 
-    if let Some(ref pred) = query.filter.selection {
-        validate_expr_binding(pred, shape, ctx, None)?;
-        validate_nested_subqueries_in_expr_ctx(executor, pred, shape, ctx, true)?;
+    if check_where {
+        if let Some(ref pred) = query.filter.selection {
+            validate_expr_binding(pred, shape, ctx, None)?;
+            validate_nested_subqueries_in_expr_ctx(executor, pred, shape, ctx, true)?;
+        }
     }
     for g in query.filter.group_by.iter() {
         validate_expr_binding(g, shape, ctx, None)?;
@@ -523,11 +549,11 @@ pub(crate) fn validate_query_binding(
     }
     if let Some(ref h) = query.filter.having {
         validate_expr_binding(h, shape, ctx, None)?;
-        validate_nested_subqueries_in_expr(executor, h, shape, ctx)?;
+        validate_nested_subqueries_in_expr_ctx(executor, h, shape, ctx, false)?;
     }
     for item in query.projection.items.iter() {
         validate_expr_binding(&item.expr, shape, ctx, None)?;
-        validate_nested_subqueries_in_expr(executor, &item.expr, shape, ctx)?;
+        validate_nested_subqueries_in_expr_ctx(executor, &item.expr, shape, ctx, false)?;
     }
     for o in query.sort.order_by.iter() {
         validate_expr_binding(&o.expr, shape, ctx, Some(query.projection.items.as_ref()))?;
@@ -566,21 +592,21 @@ pub(crate) fn validate_apply_subquery_binding(
     };
     ctx.push_apply_row(outer_shape.to_vec());
     let res = if inner_shape.is_empty() {
-        validate_query_binding(executor, &sub_query, Some(outer_shape), ctx)
+        validate_query_binding(executor, &sub_query, Some(outer_shape), ctx, true)
     } else {
-        validate_query_binding(executor, &sub_query, Some(&inner_shape), ctx)
+        validate_query_binding(executor, &sub_query, Some(&inner_shape), ctx, true)
     };
     ctx.pop_apply_row();
     res
 }
 
-pub(crate) fn validate_nested_subqueries_in_expr(
+pub(crate) fn validate_nested_subqueries_in_where(
     executor: &super::QueryExecutor<'_>,
     expr: &Expr,
     outer_shape: &[ContextTable],
     ctx: &mut ExecutionContext,
 ) -> Result<(), DbError> {
-    validate_nested_subqueries_in_expr_ctx(executor, expr, outer_shape, ctx, false)
+    validate_nested_subqueries_in_expr_ctx(executor, expr, outer_shape, ctx, true)
 }
 
 fn validate_nested_subqueries_in_expr_ctx(
@@ -600,7 +626,7 @@ fn validate_nested_subqueries_in_expr_ctx(
             return Ok(());
         };
         ctx.row.outer_stack.push(outer_shape.to_vec());
-        let mut res = validate_query_binding(executor, &sub_query, Some(&inner_shape), ctx);
+        let mut res = validate_query_binding(executor, &sub_query, Some(&inner_shape), ctx, true);
         if res.is_ok() && in_where_clause {
             for item in sub_query.projection.items.iter() {
                 res = check_where_subquery_outer_aggregate(&item.expr, &inner_shape, ctx);

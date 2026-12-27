@@ -10,16 +10,26 @@ use crate::executor::result::QueryResult;
 struct ApplyRowGuard<'a, 'b> {
     ctx: &'a mut ExecutionContext<'b>,
     active: bool,
+    prev_skip_binding: bool,
 }
 
 impl<'a, 'b> ApplyRowGuard<'a, 'b> {
-    fn new(ctx: &'a mut ExecutionContext<'b>, row: JoinedRow) -> Self {
+    fn new(ctx: &'a mut ExecutionContext<'b>, row: JoinedRow, skip_binding: bool) -> Self {
+        let prev_skip_binding = ctx.frame.skip_binding_check;
+        if skip_binding {
+            ctx.frame.skip_binding_check = true;
+        }
         ctx.push_apply_row(row);
-        Self { ctx, active: true }
+        Self {
+            ctx,
+            active: true,
+            prev_skip_binding,
+        }
     }
 
     fn pop(mut self) -> JoinedRow {
         self.active = false;
+        self.ctx.frame.skip_binding_check = self.prev_skip_binding;
         self.ctx
             .pop_apply_row_owned()
             .expect("apply stack frame must exist")
@@ -29,6 +39,7 @@ impl<'a, 'b> ApplyRowGuard<'a, 'b> {
 impl Drop for ApplyRowGuard<'_, '_> {
     fn drop(&mut self) {
         if self.active {
+            self.ctx.frame.skip_binding_check = self.prev_skip_binding;
             self.ctx.pop_apply_row();
         }
     }
@@ -52,8 +63,8 @@ pub(crate) fn execute_apply(
     let mut cached_table: Option<std::sync::Arc<TableDef>> = None;
     let apply_alias: std::sync::Arc<str> = std::sync::Arc::from(apply.alias.as_str());
 
-    for left_row in rows {
-        let guard = ApplyRowGuard::new(ctx, left_row);
+    for (row_idx, left_row) in rows.into_iter().enumerate() {
+        let guard = ApplyRowGuard::new(ctx, left_row, row_idx > 0);
         let sub_res = executor.execute_select(
             super::super::plan::RelationalQuery::from_ref(&apply.subquery),
             guard.ctx,

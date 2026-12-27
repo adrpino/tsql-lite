@@ -582,8 +582,14 @@ pub(crate) fn execute_where_stage(
 ) -> Result<FromEval, DbError> {
     if let Some(where_clause) = &query.filter.selection {
         let shape = source_eval.shape.clone();
-        if !shape.is_empty() {
+        if !shape.is_empty() && !ctx.frame.skip_binding_check {
             super::super::binding_check::validate_expr_binding(where_clause, &shape, ctx, None)?;
+            super::super::binding_check::validate_nested_subqueries_in_where(
+                executor,
+                where_clause,
+                &shape,
+                ctx,
+            )?;
         }
         let enforced = std::mem::take(&mut source_eval.enforced_predicates);
         // Decorrelate top-level `[NOT] EXISTS (...)` conjuncts into O(N+M) HashSemiJoinIterators.

@@ -266,14 +266,6 @@ impl<'a> QueryExecutor<'a> {
         with_virtual_table_cache(ctx, |ctx| {
             let mut source_eval = source::execute_source(self, &query, ctx)?;
             let shape = source_eval.shape.clone();
-            if !shape.is_empty() {
-                if let Some(ref pred) = query.filter.selection {
-                    super::binding_check::validate_expr_binding(pred, &shape, ctx, None)?;
-                    super::binding_check::validate_nested_subqueries_in_expr(
-                        self, pred, &shape, ctx,
-                    )?;
-                }
-            }
             let mut rows = source_eval.materialize(ctx, self.catalog, self.storage, self.clock)?;
             if let Some(ref top) = top_spec {
                 let top_val = crate::executor::evaluator::eval_expr(

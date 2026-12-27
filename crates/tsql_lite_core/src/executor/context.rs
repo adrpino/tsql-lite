@@ -95,6 +95,7 @@ pub struct FrameState {
     pub(crate) scoped_temp_tables: Vec<Vec<(String, Option<String>, String)>>,
     pub(crate) scope_vars: Vec<Vec<String>>,
     pub(crate) skip_instead_of: bool,
+    pub(crate) skip_binding_check: bool,
     pub(crate) last_error: Option<DbError>,
     pub(crate) script_tx: ScriptTransactionState,
     pub(crate) result_set_sink:

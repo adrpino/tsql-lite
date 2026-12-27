@@ -29,6 +29,7 @@ pub(crate) fn execute_rows_to_result(
         query,
         source_shape.map(Vec::as_slice),
         ctx,
+        false,
     )?;
 
     if state.needs_pre_sort {

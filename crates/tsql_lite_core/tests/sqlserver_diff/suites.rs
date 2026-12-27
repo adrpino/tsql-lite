@@ -34,6 +34,7 @@ pub fn all_suites() -> Vec<DiffSuite> {
         fk_set_default_and_unique_batch_parity(),
         view_columns_metadata_parity(),
         fn_listextendedproperty_parity(),
+        alias_hides_table_name_parity(),
     ]
 }
 
@@ -2789,6 +2790,42 @@ fn fn_listextendedproperty_parity() -> DiffSuite {
                 label: "fn_listextprop_empty_filter",
                 sql: "SELECT objtype, objname, name, CAST(value AS NVARCHAR(200)) AS val
                       FROM fn_listextendedproperty('NoSuchProp', 'SCHEMA', 'dbo', 'TABLE', 'ExtItems', NULL, NULL);",
+                ordered: true,
+            },
+        ],
+    }
+}
+
+fn alias_hides_table_name_parity() -> DiffSuite {
+    DiffSuite {
+        name: "alias_hides_table_name_parity",
+        category: "Core SQL & Joins",
+        min_sql_version: 15,
+        setup_batches: &[
+            "CREATE TABLE dbo.AhDept (Id INT PRIMARY KEY, Name VARCHAR(20) NOT NULL);
+             CREATE TABLE dbo.AhEmp (Id INT PRIMARY KEY, DeptId INT NOT NULL, Salary INT NOT NULL);
+             INSERT INTO dbo.AhDept VALUES (1, 'Engineering'), (2, 'Sales'), (3, 'Marketing');
+             INSERT INTO dbo.AhEmp VALUES (1, 1, 100), (2, 1, 90), (3, 2, 80), (4, 2, 85), (5, 3, 70);",
+        ],
+        steps: &[
+            DiffStep::Query {
+                label: "alias_hides_name_scalar_subquery",
+                sql: "SELECT Id FROM AhEmp
+                      WHERE Salary > (SELECT AVG(e2.Salary) FROM AhEmp e2 WHERE e2.DeptId = AhEmp.DeptId)
+                      ORDER BY Id;",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "alias_hides_name_exists",
+                sql: "SELECT Id FROM AhEmp
+                      WHERE EXISTS (SELECT 1 FROM AhEmp e2 WHERE e2.DeptId = AhEmp.DeptId AND e2.Salary > AhEmp.Salary)
+                      ORDER BY Id;",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "alias_hides_name_join_inside_subquery",
+                sql: "SELECT Id, (SELECT COUNT(*) FROM AhEmp e2 JOIN AhDept d ON d.Id = e2.DeptId WHERE d.Id = AhEmp.DeptId) AS Peers
+                      FROM AhEmp ORDER BY Id;",
                 ordered: true,
             },
         ],

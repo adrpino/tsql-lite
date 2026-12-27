@@ -155,7 +155,6 @@ fn expr_references_outer(
             let tbl = &parts[parts.len() - 2];
             !inner_shape.iter().any(|b| {
                 b.alias.eq_ignore_ascii_case(tbl)
-                    || b.table.name.eq_ignore_ascii_case(tbl)
                     || b.source_aliases.iter().any(|a| a.eq_ignore_ascii_case(tbl))
             })
         }

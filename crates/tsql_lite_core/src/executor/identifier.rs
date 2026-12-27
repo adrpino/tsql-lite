@@ -54,7 +54,6 @@ pub(crate) fn resolve_column_slot(expr: &Expr, shape: &[ContextTable]) -> Option
                     }
                 }
                 if binding.alias.eq_ignore_ascii_case(table_name)
-                    || binding.table.name.eq_ignore_ascii_case(table_name)
                     || binding
                         .source_aliases
                         .iter()
@@ -188,7 +187,6 @@ pub(crate) fn resolve_qualified_identifier(
                 }
             }
             if binding.alias.eq_ignore_ascii_case(table_name)
-                || binding.table.name.eq_ignore_ascii_case(table_name)
                 || binding
                     .source_aliases
                     .iter()

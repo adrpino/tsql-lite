@@ -128,7 +128,7 @@ pub(crate) fn execute_unpivot(
             for (alias, _col, idx) in &fixed_cols {
                 let mut found_val = Value::Null;
                 for ct in &row {
-                    if ct.alias.eq_ignore_ascii_case(alias) {
+                    if ct.matches_alias(alias) {
                         if let Some(r) = &ct.row {
                             found_val = r.values[*idx].clone();
                         }

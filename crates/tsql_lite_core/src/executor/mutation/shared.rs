@@ -21,7 +21,7 @@ fn find_target_row_index(
 ) -> Option<usize> {
     joined_row
         .iter()
-        .position(|ct| ct.table.id == table_id && ct.alias.eq_ignore_ascii_case(target_alias))
+        .position(|ct| ct.table.id == table_id && ct.matches_alias(target_alias))
         .or_else(|| joined_row.iter().position(|ct| ct.table.id == table_id))
 }
 

@@ -29,7 +29,7 @@ pub(crate) fn apply_source_ordering(
         .iter()
         .map(|item| crate::executor::collation::expr_collation(&item.expr))
         .collect();
-    let keys: Vec<Vec<Value>> = extract_source_order_keys(executor, query, source_rows, ctx);
+    let keys: Vec<Vec<Value>> = extract_source_order_keys(executor, query, source_rows, ctx)?;
     let mut indices: Vec<usize> = (0..source_rows.len()).collect();
     indices.sort_by(|&ia, &ib| {
         let ka = &keys[ia];
@@ -61,27 +61,29 @@ pub(crate) fn extract_source_order_keys(
     query: &RelationalQuery,
     source_rows: &[JoinedRow],
     ctx: &mut ExecutionContext,
-) -> Vec<Vec<Value>> {
+) -> Result<Vec<Vec<Value>>, DbError> {
     let order_by = &query.sort.order_by;
-    source_rows
-        .iter()
-        .map(|row| {
-            order_by
-                .iter()
-                .map(|item| {
-                    crate::executor::evaluator::eval_expr(
-                        &item.expr,
-                        row,
-                        ctx,
-                        executor.catalog,
-                        executor.storage,
-                        executor.clock,
-                    )
-                    .unwrap_or(Value::Null)
-                })
-                .collect()
-        })
-        .collect()
+    let mut all_keys = Vec::with_capacity(source_rows.len());
+    for row in source_rows {
+        let mut row_keys = Vec::with_capacity(order_by.len());
+        for item in order_by.iter() {
+            let val = match crate::executor::evaluator::eval_expr(
+                &item.expr,
+                row,
+                ctx,
+                executor.catalog,
+                executor.storage,
+                executor.clock,
+            ) {
+                Ok(v) => v,
+                Err(e) if matches!(e.number(), 207 | 4104 | 107) => return Err(e),
+                Err(_) => Value::Null,
+            };
+            row_keys.push(val);
+        }
+        all_keys.push(row_keys);
+    }
+    Ok(all_keys)
 }
 
 pub(crate) fn order_keys_equal(

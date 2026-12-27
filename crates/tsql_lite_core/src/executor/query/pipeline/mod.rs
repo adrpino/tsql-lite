@@ -24,6 +24,14 @@ pub(crate) fn execute_rows_to_result(
 ) -> Result<result::QueryResult, DbError> {
     let state = analysis::PipelineState::new(query);
 
+    super::binding_check::validate_query_binding(
+        executor,
+        query,
+        source_shape.map(Vec::as_slice),
+        ctx,
+        false,
+    )?;
+
     if state.needs_pre_sort {
         order::apply_source_ordering(executor, query, &mut source_rows, ctx)?;
     }
@@ -55,7 +63,7 @@ pub(crate) fn execute_rows_to_result(
             query,
             &source_rows,
             ctx,
-        ))
+        )?)
     } else {
         None
     };

@@ -66,15 +66,56 @@ pub fn eval_top_count(
     }
 }
 
-pub fn expand_projection_columns(
-    projection: &[SelectItem],
-    sample: Option<&JoinedRow>,
-) -> Vec<String> {
+pub fn expand_projection_columns(projection: &[SelectItem], sample: Option<&JoinedRow>) -> Vec<String> {
     let mut columns = Vec::new();
     for item in projection {
         columns.extend(expand_projection_labels(item, sample));
     }
     columns
+}
+
+pub fn expand_projection_columns_with_ctx(
+    projection: &[SelectItem],
+    sample: Option<&JoinedRow>,
+    ctx: &crate::executor::context::ExecutionContext,
+) -> Vec<String> {
+    let mut columns = Vec::new();
+    for item in projection {
+        if let Expr::QualifiedWildcard(parts) = &item.expr {
+            if let Some(table_name) = parts.last() {
+                if let Some(row) = sample {
+                    let local: Vec<String> = row
+                        .iter()
+                        .filter(|b| b.matches_qualifier(table_name))
+                        .flat_map(|b| b.table.columns.iter().map(|c| c.name.clone()))
+                        .collect();
+                    if !local.is_empty() {
+                        columns.extend(local);
+                        continue;
+                    }
+                }
+                if let Some(outer) = find_outer_qualified_binding(table_name, ctx) {
+                    columns.extend(outer.table.columns.iter().map(|c| c.name.clone()));
+                    continue;
+                }
+            }
+        }
+        columns.extend(expand_projection_labels(item, sample));
+    }
+    columns
+}
+
+fn find_outer_qualified_binding<'a>(
+    table_name: &str,
+    ctx: &'a crate::executor::context::ExecutionContext,
+) -> Option<&'a crate::executor::model::ContextTable> {
+    ctx.row
+        .apply_stack
+        .iter()
+        .rev()
+        .chain(ctx.row.outer_stack.iter().rev())
+        .flat_map(|r| r.iter())
+        .find(|b| b.matches_qualifier(table_name))
 }
 
 fn expand_projection_labels(item: &SelectItem, sample: Option<&JoinedRow>) -> Vec<String> {
@@ -95,13 +136,7 @@ fn expand_projection_labels(item: &SelectItem, sample: Option<&JoinedRow>) -> Ve
                     None => return vec!["*".to_string()],
                 };
                 row.iter()
-                    .filter(|binding| {
-                        binding.alias.eq_ignore_ascii_case(table_name)
-                            || binding
-                                .source_aliases
-                                .iter()
-                                .any(|a| a.eq_ignore_ascii_case(table_name))
-                    })
+                    .filter(|binding| binding.matches_qualifier(table_name))
                     .flat_map(|binding| binding.table.columns.iter().map(|c| c.name.clone()))
                     .collect()
             } else {
@@ -121,13 +156,37 @@ pub fn validate_qualified_wildcard_prefixes(
             let Some(table_name) = parts.last() else {
                 continue;
             };
-            let matched = sample.iter().any(|binding| {
-                binding.alias.eq_ignore_ascii_case(table_name)
-                    || binding
-                        .source_aliases
-                        .iter()
-                        .any(|a| a.eq_ignore_ascii_case(table_name))
-            });
+            let matched = sample
+                .iter()
+                .any(|binding| binding.matches_qualifier(table_name));
+            if !matched {
+                return Err(DbError::Custom {
+                    class: 15,
+                    number: 107,
+                    message: format!(
+                        "The column prefix '{table_name}' does not match with a table name or alias name used in the query."
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_qualified_wildcard_prefixes_with_ctx(
+    projection: &[SelectItem],
+    sample: &JoinedRow,
+    ctx: &crate::executor::context::ExecutionContext,
+) -> Result<(), DbError> {
+    for item in projection {
+        if let Expr::QualifiedWildcard(parts) = &item.expr {
+            let Some(table_name) = parts.last() else {
+                continue;
+            };
+            let matched = sample
+                .iter()
+                .any(|binding| binding.matches_qualifier(table_name))
+                || find_outer_qualified_binding(table_name, ctx).is_some();
             if !matched {
                 return Err(DbError::Custom {
                     class: 15,
@@ -145,12 +204,7 @@ pub fn validate_qualified_wildcard_prefixes(
 pub fn expand_qualified_wildcard_values(row: &JoinedRow, table_name: &str) -> Vec<Value> {
     let mut values = Vec::new();
     for binding in row {
-        if binding.alias.eq_ignore_ascii_case(table_name)
-            || binding
-                .source_aliases
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case(table_name))
-        {
+        if binding.matches_qualifier(table_name) {
             for (idx, _) in binding.table.columns.iter().enumerate() {
                 let value = binding
                     .row
@@ -162,6 +216,29 @@ pub fn expand_qualified_wildcard_values(row: &JoinedRow, table_name: &str) -> Ve
         }
     }
     values
+}
+
+pub fn expand_qualified_wildcard_values_with_ctx(
+    row: &JoinedRow,
+    table_name: &str,
+    ctx: &crate::executor::context::ExecutionContext,
+) -> Vec<Value> {
+    let local = expand_qualified_wildcard_values(row, table_name);
+    if !local.is_empty() {
+        return local;
+    }
+    if let Some(binding) = find_outer_qualified_binding(table_name, ctx) {
+        return (0..binding.table.columns.len())
+            .map(|idx| {
+                binding
+                    .row
+                    .as_ref()
+                    .map(|r| r.values[idx].clone())
+                    .unwrap_or(Value::Null)
+            })
+            .collect();
+    }
+    Vec::new()
 }
 
 pub fn expand_wildcard_values(row: &JoinedRow) -> Vec<Value> {

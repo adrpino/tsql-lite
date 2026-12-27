@@ -311,11 +311,7 @@ impl<'a> WindowExecutor<'a> {
                         let table_name = parts.last().map(String::as_str).unwrap_or("");
                         let mut found_any = false;
                         for ct in row {
-                            let matches = ct.alias.eq_ignore_ascii_case(table_name)
-                                || ct
-                                    .source_aliases
-                                    .iter()
-                                    .any(|a| a.eq_ignore_ascii_case(table_name));
+                            let matches = ct.matches_qualifier(table_name);
                             if matches {
                                 found_any = true;
                                 if let Some(r) = &ct.row {

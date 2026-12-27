@@ -105,8 +105,23 @@ impl<'a> QueryExecutor<'a> {
                 || trailing_offset.is_some()
                 || trailing_fetch.is_some()
             {
+                if let Some(from_node) = query.from_clause.as_deref() {
+                    if let Some(left_shape) =
+                        super::from_tree::resolve_from_shape(self, from_node, ctx)
+                    {
+                        for o in trailing_order_by {
+                            super::binding_check::validate_expr_binding(
+                                &o.expr,
+                                &left_shape,
+                                ctx,
+                                Some(query.projection.items.as_ref()),
+                            )?;
+                        }
+                    }
+                }
                 result = self.apply_set_op_post_order_and_pagination_ref(
                     result,
+                    query.projection.items.as_ref(),
                     trailing_order_by,
                     trailing_offset,
                     trailing_fetch,
@@ -139,16 +154,32 @@ impl<'a> QueryExecutor<'a> {
         Ok(result)
     }
 
-    pub(crate) fn apply_set_op_post_order_and_pagination(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_set_op_post_order_and_pagination_with_left(
         &self,
         result: QueryResult,
+        left_proj: &[crate::ast::SelectItem],
+        left_from: Option<&crate::ast::FromNode>,
         order_by: Vec<crate::ast::OrderByExpr>,
         offset: Option<crate::ast::Expr>,
         fetch: Option<crate::ast::Expr>,
         ctx: &mut ExecutionContext,
     ) -> Result<QueryResult, DbError> {
+        if let Some(from_node) = left_from {
+            if let Some(left_shape) = super::from_tree::resolve_from_shape(self, from_node, ctx) {
+                for o in &order_by {
+                    super::binding_check::validate_expr_binding(
+                        &o.expr,
+                        &left_shape,
+                        ctx,
+                        Some(left_proj),
+                    )?;
+                }
+            }
+        }
         self.apply_set_op_post_order_and_pagination_ref(
             result,
+            left_proj,
             &order_by,
             offset.as_ref(),
             fetch.as_ref(),
@@ -159,6 +190,7 @@ impl<'a> QueryExecutor<'a> {
     fn apply_set_op_post_order_and_pagination_ref(
         &self,
         mut result: QueryResult,
+        left_proj: &[crate::ast::SelectItem],
         order_by: &[crate::ast::OrderByExpr],
         offset: Option<&crate::ast::Expr>,
         fetch: Option<&crate::ast::Expr>,
@@ -168,7 +200,7 @@ impl<'a> QueryExecutor<'a> {
             from_clause: None,
             applies: Cow::Borrowed(&[]),
             projection: super::plan::ProjectionPlan {
-                items: Cow::Borrowed(&[]),
+                items: Cow::Borrowed(left_proj),
                 distinct: false,
             },
             filter: super::plan::FilterPlan {
@@ -217,6 +249,15 @@ impl<'a> QueryExecutor<'a> {
         query: RelationalQuery<'_>,
         ctx: &mut ExecutionContext,
     ) -> Result<Vec<JoinedRow>, DbError> {
+        self.execute_to_joined_rows_with_shape(query, ctx)
+            .map(|(rows, _)| rows)
+    }
+
+    pub fn execute_to_joined_rows_with_shape(
+        &self,
+        query: RelationalQuery<'_>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(Vec<JoinedRow>, JoinedRow), DbError> {
         let top_spec = if query.sort.order_by.is_empty() {
             query.pagination.top.as_deref().cloned()
         } else {
@@ -224,6 +265,7 @@ impl<'a> QueryExecutor<'a> {
         };
         with_virtual_table_cache(ctx, |ctx| {
             let mut source_eval = source::execute_source(self, &query, ctx)?;
+            let shape = source_eval.shape.clone();
             let mut rows = source_eval.materialize(ctx, self.catalog, self.storage, self.clock)?;
             if let Some(ref top) = top_spec {
                 let top_val = crate::executor::evaluator::eval_expr(
@@ -244,7 +286,7 @@ impl<'a> QueryExecutor<'a> {
                     rows.truncate(limit);
                 }
             }
-            Ok(rows)
+            Ok((rows, shape))
         })
     }
 

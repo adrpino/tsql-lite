@@ -85,7 +85,18 @@ pub(crate) fn validate_output_target_alias(
     for col in output {
         if col.source == OutputSource::Expr {
             if let Some(ref expr) = col.expr {
-                if expr_references_qualifier(expr, target_alias) {
+                if let crate::ast::Expr::QualifiedWildcard(parts) = expr {
+                    let prefix = parts.last().map(String::as_str).unwrap_or(target_alias);
+                    if prefix.eq_ignore_ascii_case(target_alias) {
+                        return Err(DbError::Custom {
+                            class: 15,
+                            number: 107,
+                            message: format!(
+                                "The column prefix '{prefix}' does not match with a table name or alias name used in the query."
+                            ),
+                        });
+                    }
+                } else if expr_references_qualifier(expr, target_alias) {
                     return Err(DbError::Custom {
                         class: 16,
                         number: 4104,
@@ -95,6 +106,26 @@ pub(crate) fn validate_output_target_alias(
                         ),
                     });
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_empty_output_exprs(
+    expanded: &[OutputColumn],
+    table: &TableDef,
+    extra_sample: &[ContextTable],
+    action: Option<&'static str>,
+    ctx: &ExecutionContext<'_>,
+) -> Result<(), DbError> {
+    let empty_env = build_output_eval_env(table, None, None, extra_sample, action);
+    for col in expanded {
+        if col.source == OutputSource::Expr {
+            if let Some(ref expr) = col.expr {
+                crate::executor::query::binding_check::validate_expr_binding(
+                    expr, &empty_env, ctx, None,
+                )?;
             }
         }
     }
@@ -139,7 +170,7 @@ fn expand_wildcards(
                 let qualifier = parts.last().map(String::as_str).unwrap_or("");
                 if let Some(ct) = extra_sample
                     .iter()
-                    .find(|ct| ct.alias.eq_ignore_ascii_case(qualifier))
+                    .find(|ct| ct.matches_qualifier(qualifier))
                 {
                     for scol in &ct.table.columns {
                         expanded.push(OutputColumn {
@@ -317,6 +348,9 @@ pub fn build_output_result_with_context(
     let mut rows = Vec::new();
 
     if inserted_rows.is_empty() && deleted_rows.is_empty() {
+        if has_expr {
+            validate_empty_output_exprs(&expanded, table, extra_sample, None, ctx)?;
+        }
         let n = columns.len();
         let column_nullabilities = vec![true; columns.len()];
         return Ok(Some(QueryResult {
@@ -471,6 +505,10 @@ pub fn build_output_result_merge(
     let columns = build_output_columns(&expanded);
     let has_expr = expanded.iter().any(|c| c.source == OutputSource::Expr);
     let mut rows = Vec::new();
+
+    if merge_rows.is_empty() && has_expr {
+        validate_empty_output_exprs(&expanded, table, merge_extra_sample, Some("MERGE"), ctx)?;
+    }
 
     for merge_row in merge_rows {
         let env = if has_expr {

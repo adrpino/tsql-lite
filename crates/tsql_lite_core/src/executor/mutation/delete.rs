@@ -45,7 +45,7 @@ impl<'a> MutationExecutor<'a> {
                 })
             });
 
-        let (table, joined_rows) = match resolved_direct {
+        let (table, joined_rows, source_shape) = match resolved_direct {
             Ok((table, resolved_name)) => {
                 crate::executor::security::check_object_permission(
                     self.catalog,
@@ -69,10 +69,10 @@ impl<'a> MutationExecutor<'a> {
                     clock: self.clock,
                 };
                 let prev_target = ctx.session.extras.mutation_target_id.replace(table.id);
-                let joined_res = query_executor.execute_to_joined_rows(query, ctx);
+                let joined_res = query_executor.execute_to_joined_rows_with_shape(query, ctx);
                 ctx.session.extras.mutation_target_id = prev_target;
-                let joined_rows = joined_res?;
-                (table, joined_rows)
+                let (joined_rows, shape) = joined_res?;
+                (table, joined_rows, shape)
             }
             Err(orig_err) => {
                 let view_schema = target_table.schema_or_dbo().to_string();
@@ -134,10 +134,10 @@ impl<'a> MutationExecutor<'a> {
                         clock: self.clock,
                     };
                     let prev_target = ctx.session.extras.mutation_target_id.replace(table.id);
-                    let joined_res = query_executor.execute_to_joined_rows(query, ctx);
+                    let joined_res = query_executor.execute_to_joined_rows_with_shape(query, ctx);
                     ctx.session.extras.mutation_target_id = prev_target;
-                    let joined_rows = joined_res?;
-                    (table, joined_rows)
+                    let (joined_rows, shape) = joined_res?;
+                    (table, joined_rows, shape)
                 } else {
                     let Some((cte, cte_name)) =
                         resolve_cte_for_mutation(stmt.from.as_ref(), &target_table, &ctx.row.ctes)
@@ -164,7 +164,14 @@ impl<'a> MutationExecutor<'a> {
                         storage: self.storage,
                         clock: self.clock,
                     };
-                    let cte_rows = query_executor.execute_to_joined_rows(query, ctx)?;
+                    let (cte_rows, mut cte_shape) =
+                        query_executor.execute_to_joined_rows_with_shape(query, ctx)?;
+                    if let Some(pos) = cte_shape
+                        .iter()
+                        .position(|ct| ct.table.id == 0 && ct.matches_alias(&target_alias))
+                    {
+                        cte_shape[pos].table = std::sync::Arc::new(base_target.table_def.clone());
+                    }
                     let mapped = attach_base_rows_from_cte(
                         cte_rows,
                         &cte_name,
@@ -172,7 +179,7 @@ impl<'a> MutationExecutor<'a> {
                         &base_target,
                         self.storage,
                     )?;
-                    (base_target.table_def, mapped)
+                    (base_target.table_def, mapped, cte_shape)
                 }
             }
         };
@@ -417,12 +424,26 @@ impl<'a> MutationExecutor<'a> {
         if let Some(ref output) = stmt.output {
             let output_rows: Vec<&crate::storage::StoredRow> =
                 deleted_rows_for_output.iter().collect();
+            let shape_fallback = if output_source_rows.is_empty() && !source_shape.is_empty() {
+                vec![extract_output_source_context(
+                    &source_shape,
+                    table_id,
+                    &target_alias,
+                )]
+            } else {
+                Vec::new()
+            };
+            let extra_for_output = if output_source_rows.is_empty() {
+                shape_fallback.as_slice()
+            } else {
+                output_source_rows.as_slice()
+            };
             let result = build_output_result_with_context(
                 output,
                 &table,
                 &[],
                 &output_rows,
-                Some(&output_source_rows),
+                Some(extra_for_output),
                 ctx,
                 self.catalog,
                 self.storage,

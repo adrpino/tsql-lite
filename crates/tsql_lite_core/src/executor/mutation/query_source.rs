@@ -102,18 +102,16 @@ pub(crate) fn resolve_cte_for_mutation(
 
 pub(crate) fn attach_base_rows_from_cte(
     joined_rows: Vec<crate::executor::model::JoinedRow>,
-    cte_name: &str,
+    _cte_name: &str,
     target_alias: &str,
     base_target: &crate::executor::cte::CteBaseTarget,
     storage: &dyn crate::storage::Storage,
 ) -> Result<Vec<crate::executor::model::JoinedRow>, crate::error::DbError> {
     let mut mapped = Vec::with_capacity(joined_rows.len());
     for mut jr in joined_rows {
-        let cte_pos = jr.iter().position(|ct| {
-            ct.table.id == 0
-                && (ct.alias.eq_ignore_ascii_case(target_alias)
-                    || ct.table.name.eq_ignore_ascii_case(cte_name))
-        });
+        let cte_pos = jr
+            .iter()
+            .position(|ct| ct.table.id == 0 && ct.matches_alias(target_alias));
         let Some(cte_pos) = cte_pos else {
             continue;
         };

@@ -8,7 +8,7 @@ use super::super::clock::Clock;
 use super::super::context::ExecutionContext;
 use super::super::evaluator::eval_expr;
 use super::super::model::JoinedRow;
-use super::super::projection::{expand_projection_columns, expand_wildcard_values};
+use super::super::projection::{expand_projection_columns_with_ctx, expand_wildcard_values};
 use super::super::result::QueryResult;
 
 pub(crate) fn execute_flat_select(
@@ -20,11 +20,13 @@ pub(crate) fn execute_flat_select(
     source_shape: Option<&JoinedRow>,
     ctx: &mut ExecutionContext,
 ) -> Result<QueryResult, DbError> {
-    let schema_row = rows.first().or(source_shape);
+            let schema_row = rows.first().or(source_shape);
     if let Some(sample) = schema_row {
-        crate::executor::projection::validate_qualified_wildcard_prefixes(projection, sample)?;
+        crate::executor::projection::validate_qualified_wildcard_prefixes_with_ctx(
+            projection, sample, ctx,
+        )?;
     }
-    let columns = expand_projection_columns(projection, schema_row);
+    let columns = expand_projection_columns_with_ctx(projection, schema_row, ctx);
     let projected_rows = project_flat_rows(catalog, storage, clock, projection, &rows, ctx)?;
 
     let mut expr_types = expand_projection_types(projection, schema_row);
@@ -256,7 +258,9 @@ fn project_single_row(
                     continue;
                 };
                 out.extend(
-                    crate::executor::projection::expand_qualified_wildcard_values(row, table_name),
+                    crate::executor::projection::expand_qualified_wildcard_values_with_ctx(
+                        row, table_name, ctx,
+                    ),
                 );
             }
             expr => {
@@ -347,13 +351,7 @@ fn expand_projection_item_types(
                     None => return vec![None],
                 };
                 row.iter()
-                    .filter(|binding| {
-                        binding.alias.eq_ignore_ascii_case(table_name)
-                            || binding
-                                .source_aliases
-                                .iter()
-                                .any(|a| a.eq_ignore_ascii_case(table_name))
-                    })
+                    .filter(|binding| binding.matches_qualifier(table_name))
                     .flat_map(|binding| {
                         binding
                             .table
@@ -518,11 +516,7 @@ fn lookup_qualified_identifier_type(
 
     for binding in row {
         if let Some(prefix_name) = prefix {
-            let matches_prefix = binding.alias.eq_ignore_ascii_case(prefix_name)
-                || binding
-                    .source_aliases
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(prefix_name));
+            let matches_prefix = binding.matches_qualifier(prefix_name);
             if !matches_prefix {
                 continue;
             }
@@ -561,12 +555,7 @@ fn expand_projection_nullabilities(
                     if let Some(table_name) = parts.last() {
                         out.extend(
                             row.iter()
-                                .filter(|b| {
-                                    b.alias.eq_ignore_ascii_case(table_name)
-                                        || b.source_aliases
-                                            .iter()
-                                            .any(|a| a.eq_ignore_ascii_case(table_name))
-                                })
+                                .filter(|b| b.matches_qualifier(table_name))
                                 .flat_map(|b| b.table.columns.iter().map(|c| c.nullable)),
                         );
                     } else {
@@ -643,11 +632,7 @@ fn lookup_qualified_identifier_nullable(
     };
     for binding in row {
         if let Some(prefix_name) = prefix {
-            let matches_prefix = binding.alias.eq_ignore_ascii_case(prefix_name)
-                || binding
-                    .source_aliases
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(prefix_name));
+            let matches_prefix = binding.matches_qualifier(prefix_name);
             if !matches_prefix {
                 continue;
             }

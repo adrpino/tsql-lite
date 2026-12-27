@@ -76,6 +76,7 @@ pub(super) fn bind_plain_table(
                         &crate::executor::clock::SystemClock,
                     ) {
                         Ok(v) => v,
+                        Err(e) if matches!(e.number(), 207 | 4104 | 107) => return Err(e),
                         Err(_) => crate::types::Value::Null,
                     };
                     row_values.push(val);

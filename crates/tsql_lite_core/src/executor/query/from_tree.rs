@@ -302,8 +302,21 @@ pub(crate) fn execute_from_clause_with_predicate(
                 }
             }
 
+            if !ctx.frame.skip_binding_check {
+                super::binding_check::check_duplicate_from_aliases(
+                    &left_eval.shape,
+                    &right_eval.shape,
+                )?;
+            }
+
             let mut shape = left_eval.shape.clone();
             shape.extend(right_eval.shape.clone());
+
+            if !ctx.frame.skip_binding_check {
+                if let Some(on_expr) = &on {
+                    super::binding_check::validate_expr_binding(on_expr, &shape, ctx, None)?;
+                }
+            }
 
             // Try Hash Join for pure or mixed equi-joins (with residual ON predicates).
             if let Some(on_expr) = &on {
@@ -486,6 +499,20 @@ fn apply_table_transforms(
     Ok(rows)
 }
 
+fn empty_source_shape(
+    table_ref: &crate::ast::TableRef,
+    base_shape: Vec<ContextTable>,
+) -> Vec<ContextTable> {
+    if let Some(pivot) = &table_ref.pivot {
+        return transformer::build_pivot_empty_shape(&base_shape, pivot);
+    }
+    if table_ref.unpivot.is_some() {
+        Vec::new()
+    } else {
+        base_shape
+    }
+}
+
 fn execute_table_ref_with_predicate(
     executor: &QueryExecutor<'_>,
     table_ref: &crate::ast::TableRef,
@@ -506,14 +533,17 @@ fn execute_table_ref_with_predicate(
         let rows = crate::executor::cte::cte_to_context_rows(cte, &bound.alias);
         let rows = apply_table_transforms(executor, table_ref, rows, ctx)?;
         let shape = rows.first().cloned().unwrap_or_else(|| {
-            vec![ContextTable {
-                table: bound.table.clone(),
-                alias: bound.alias.clone(),
-                row: None,
-                storage_index: None,
-                source_aliases: Vec::new(),
-            }
-            .null_row()]
+            empty_source_shape(
+                table_ref,
+                vec![ContextTable {
+                    table: bound.table.clone(),
+                    alias: bound.alias.clone(),
+                    row: None,
+                    storage_index: None,
+                    source_aliases: Vec::new(),
+                }
+                .null_row()],
+            )
         });
         return Ok(FromEval {
             iter: Box::new(ScanIterator::new(rows)),
@@ -540,14 +570,17 @@ fn execute_table_ref_with_predicate(
         let rows = apply_table_transforms(executor, table_ref, ctx_rows, ctx)?;
 
         let shape = rows.first().cloned().unwrap_or_else(|| {
-            vec![ContextTable {
-                table: bound.table.clone(),
-                alias: bound.alias.clone(),
-                row: None,
-                storage_index: None,
-                source_aliases: Vec::new(),
-            }
-            .null_row()]
+            empty_source_shape(
+                table_ref,
+                vec![ContextTable {
+                    table: bound.table.clone(),
+                    alias: bound.alias.clone(),
+                    row: None,
+                    storage_index: None,
+                    source_aliases: Vec::new(),
+                }
+                .null_row()],
+            )
         });
         return Ok(FromEval {
             iter: Box::new(ScanIterator::new(rows)),
@@ -654,7 +687,10 @@ fn execute_table_ref_with_predicate(
 
     let rows = apply_table_transforms(executor, table_ref, rows, ctx)?;
 
-    let shape = rows.first().cloned().unwrap_or(base_shape);
+    let shape = rows
+        .first()
+        .cloned()
+        .unwrap_or_else(|| empty_source_shape(table_ref, base_shape));
     Ok(FromEval {
         iter: Box::new(ScanIterator::new(rows)),
         shape,

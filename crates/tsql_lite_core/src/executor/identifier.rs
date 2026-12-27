@@ -53,12 +53,7 @@ pub(crate) fn resolve_column_slot(expr: &Expr, shape: &[ContextTable]) -> Option
                         continue;
                     }
                 }
-                if binding.alias.eq_ignore_ascii_case(table_name)
-                    || binding
-                        .source_aliases
-                        .iter()
-                        .any(|a| a.eq_ignore_ascii_case(table_name))
-                {
+                if binding.matches_qualifier(table_name) {
                     return binding
                         .table
                         .columns
@@ -186,12 +181,7 @@ pub(crate) fn resolve_qualified_identifier(
                     continue;
                 }
             }
-            if binding.alias.eq_ignore_ascii_case(table_name)
-                || binding
-                    .source_aliases
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(table_name))
-            {
+            if binding.matches_qualifier(table_name) {
                 let idx = if is_identity_col {
                     binding
                         .table

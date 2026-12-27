@@ -153,10 +153,7 @@ fn expr_references_outer(
                 return true;
             }
             let tbl = &parts[parts.len() - 2];
-            !inner_shape.iter().any(|b| {
-                b.alias.eq_ignore_ascii_case(tbl)
-                    || b.source_aliases.iter().any(|a| a.eq_ignore_ascii_case(tbl))
-            })
+            !inner_shape.iter().any(|b| b.matches_qualifier(tbl))
         }
         Expr::Binary { left, right, .. } => {
             expr_references_outer(left, inner_shape, outer_shape)
@@ -585,6 +582,15 @@ pub(crate) fn execute_where_stage(
 ) -> Result<FromEval, DbError> {
     if let Some(where_clause) = &query.filter.selection {
         let shape = source_eval.shape.clone();
+        if !shape.is_empty() && !ctx.frame.skip_binding_check {
+            super::super::binding_check::validate_expr_binding(where_clause, &shape, ctx, None)?;
+            super::super::binding_check::validate_nested_subqueries_in_where(
+                executor,
+                where_clause,
+                &shape,
+                ctx,
+            )?;
+        }
         let enforced = std::mem::take(&mut source_eval.enforced_predicates);
         // Decorrelate top-level `[NOT] EXISTS (...)` conjuncts into O(N+M) HashSemiJoinIterators.
         let mut conjuncts = Vec::new();

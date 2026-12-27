@@ -60,18 +60,8 @@ pub(crate) fn get_expr_side(
                 return JoinSide::Both;
             }
             let table_name = &parts[parts.len() - 2];
-            let in_left = left_shape.iter().any(|b| {
-                b.alias.eq_ignore_ascii_case(table_name)
-                    || b.source_aliases
-                        .iter()
-                        .any(|a| a.eq_ignore_ascii_case(table_name))
-            });
-            let in_right = right_shape.iter().any(|b| {
-                b.alias.eq_ignore_ascii_case(table_name)
-                    || b.source_aliases
-                        .iter()
-                        .any(|a| a.eq_ignore_ascii_case(table_name))
-            });
+            let in_left = left_shape.iter().any(|b| b.matches_qualifier(table_name));
+            let in_right = right_shape.iter().any(|b| b.matches_qualifier(table_name));
             match (in_left, in_right) {
                 (true, false) => JoinSide::Left,
                 (false, true) => JoinSide::Right,

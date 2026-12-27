@@ -1,5 +1,6 @@
 pub(crate) mod binder;
 pub(crate) mod binding;
+pub(crate) mod binding_check;
 pub(crate) mod executor;
 pub(crate) mod finalize;
 pub(crate) mod from_tree;

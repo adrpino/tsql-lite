@@ -85,7 +85,18 @@ pub(crate) fn validate_output_target_alias(
     for col in output {
         if col.source == OutputSource::Expr {
             if let Some(ref expr) = col.expr {
-                if expr_references_qualifier(expr, target_alias) {
+                if let crate::ast::Expr::QualifiedWildcard(parts) = expr {
+                    let prefix = parts.last().map(String::as_str).unwrap_or(target_alias);
+                    if prefix.eq_ignore_ascii_case(target_alias) {
+                        return Err(DbError::Custom {
+                            class: 15,
+                            number: 107,
+                            message: format!(
+                                "The column prefix '{prefix}' does not match with a table name or alias name used in the query."
+                            ),
+                        });
+                    }
+                } else if expr_references_qualifier(expr, target_alias) {
                     return Err(DbError::Custom {
                         class: 16,
                         number: 4104,
@@ -139,7 +150,7 @@ fn expand_wildcards(
                 let qualifier = parts.last().map(String::as_str).unwrap_or("");
                 if let Some(ct) = extra_sample
                     .iter()
-                    .find(|ct| ct.alias.eq_ignore_ascii_case(qualifier))
+                    .find(|ct| ct.matches_qualifier(qualifier))
                 {
                     for scol in &ct.table.columns {
                         expanded.push(OutputColumn {
@@ -317,6 +328,21 @@ pub fn build_output_result_with_context(
     let mut rows = Vec::new();
 
     if inserted_rows.is_empty() && deleted_rows.is_empty() {
+        if has_expr {
+            let empty_env = build_output_eval_env(table, None, None, extra_sample, None);
+            for col in &expanded {
+                if col.source == OutputSource::Expr {
+                    if let Some(ref expr) = col.expr {
+                        crate::executor::query::binding_check::validate_expr_binding(
+                            expr,
+                            &empty_env,
+                            ctx,
+                            None,
+                        )?;
+                    }
+                }
+            }
+        }
         let n = columns.len();
         let column_nullabilities = vec![true; columns.len()];
         return Ok(Some(QueryResult {

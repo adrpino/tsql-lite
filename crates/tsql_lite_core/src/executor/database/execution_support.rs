@@ -168,6 +168,18 @@ where
                     | crate::ast::DmlStatement::Delete(_)
                     | crate::ast::DmlStatement::Merge(_)
             )
+        ) || matches!(
+            stmt,
+            Statement::WithCte(cte)
+                if matches!(
+                    cte.body.as_ref(),
+                    Statement::Dml(
+                        crate::ast::DmlStatement::Insert(_)
+                            | crate::ast::DmlStatement::Update(_)
+                            | crate::ast::DmlStatement::Delete(_)
+                            | crate::ast::DmlStatement::Merge(_)
+                    )
+                )
         );
         if is_transaction_statement(stmt) {
             match transaction_exec::execute_transaction_statement(

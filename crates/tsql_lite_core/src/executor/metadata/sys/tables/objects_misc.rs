@@ -426,6 +426,7 @@ impl VirtualTable for SysXmlIndexes {
                 ("is_hypothetical", DataType::Bit, false),
                 ("allow_row_locks", DataType::Bit, false),
                 ("allow_page_locks", DataType::Bit, false),
+                ("path_id", DataType::Int, true),
             ],
         )
     }
@@ -587,7 +588,12 @@ impl VirtualTable for SysAssemblyModules {
     fn definition(&self) -> crate::catalog::TableDef {
         virtual_table_def(
             "assembly_modules",
-            vec![("object_id", DataType::Int, false)],
+            vec![
+                ("object_id", DataType::Int, false),
+                ("assembly_id", DataType::Int, false),
+                ("assembly_class", DataType::NVarChar { max_len: 128 }, true),
+                ("assembly_method", DataType::NVarChar { max_len: 128 }, true),
+            ],
         )
     }
 

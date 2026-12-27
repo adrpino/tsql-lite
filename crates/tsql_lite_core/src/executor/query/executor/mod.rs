@@ -217,6 +217,15 @@ impl<'a> QueryExecutor<'a> {
         query: RelationalQuery<'_>,
         ctx: &mut ExecutionContext,
     ) -> Result<Vec<JoinedRow>, DbError> {
+        self.execute_to_joined_rows_with_shape(query, ctx)
+            .map(|(rows, _)| rows)
+    }
+
+    pub fn execute_to_joined_rows_with_shape(
+        &self,
+        query: RelationalQuery<'_>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(Vec<JoinedRow>, JoinedRow), DbError> {
         let top_spec = if query.sort.order_by.is_empty() {
             query.pagination.top.as_deref().cloned()
         } else {
@@ -224,6 +233,15 @@ impl<'a> QueryExecutor<'a> {
         };
         with_virtual_table_cache(ctx, |ctx| {
             let mut source_eval = source::execute_source(self, &query, ctx)?;
+            let shape = source_eval.shape.clone();
+            if !shape.is_empty() {
+                if let Some(ref pred) = query.filter.selection {
+                    super::binding_check::validate_expr_binding(pred, &shape, ctx, None)?;
+                    super::binding_check::validate_nested_subqueries_in_expr(
+                        self, pred, &shape, ctx,
+                    )?;
+                }
+            }
             let mut rows = source_eval.materialize(ctx, self.catalog, self.storage, self.clock)?;
             if let Some(ref top) = top_spec {
                 let top_val = crate::executor::evaluator::eval_expr(
@@ -244,7 +262,7 @@ impl<'a> QueryExecutor<'a> {
                     rows.truncate(limit);
                 }
             }
-            Ok(rows)
+            Ok((rows, shape))
         })
     }
 

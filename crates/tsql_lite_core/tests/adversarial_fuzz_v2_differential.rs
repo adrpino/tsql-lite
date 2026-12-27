@@ -5041,3 +5041,419 @@ fn adversarial_alias_hides_table_name_all_clauses_differential() {
         "tsql_lite_ah72",
     ));
 }
+
+// ---------------------------------------------------------------------------
+// SQLsmith-style grammar & scoping differential fuzzer
+// ---------------------------------------------------------------------------
+
+struct SmithCase {
+    family: &'static str,
+    sql: String,
+    ordered: bool,
+    is_dml: bool,
+}
+
+fn gen_sqlsmith_cases(rng: &mut Rng, count: usize) -> Vec<SmithCase> {
+    let tables: &[(&str, &[&str])] = &[
+        ("Emp", &["Id", "DeptId", "Grp", "Val"]),
+        ("Dept", &["Id", "Code", "Budget"]),
+        ("LogT", &["Id", "DeptId", "Grp", "Val"]), // 0 rows
+        ("Dup", &["Id", "DeptId", "Grp", "Val"]),  // NULL-heavy + duplicates
+    ];
+    let aliases: &[&str] = &["a", "b", "e2", "x", "t1"];
+    let cmp_ops: &[&str] = &["=", "<>", "<", ">", "<=", ">="];
+    let agg_fns: &[&str] = &["COUNT(*)", "COUNT(a.Val)", "SUM(a.Val)", "MAX(a.Val)"];
+    let mut out = Vec::with_capacity(count);
+
+    let pick_qual = |rng: &mut Rng, tbl: &str, alias: Option<&str>| -> String {
+        match (alias, rng.usize(4)) {
+            (Some(_al), 0) => tbl.to_string(), // deliberately reference hidden original name!
+            (Some(al), _) => al.to_string(),
+            (None, 0) => "NoSuch".to_string(), // bogus prefix
+            (None, _) => tbl.to_string(),
+        }
+    };
+
+    for i in 0..count {
+        let family_idx = i % 8;
+        let case = match family_idx {
+            // 1. Self-shadowing & correlated subqueries
+            0 => {
+                let (tbl, cols) = *rng.pick(tables);
+                let outer_alias = match rng.usize(3) {
+                    0 => None,
+                    1 => Some(*rng.pick(aliases)),
+                    _ => Some("o"),
+                };
+                let inner_alias = match rng.usize(3) {
+                    0 => None,
+                    _ => Some("e2"),
+                };
+                let outer_from = match outer_alias {
+                    Some(al) => format!("dbo.{tbl} {al}"),
+                    None => format!("dbo.{tbl}"),
+                };
+                let inner_from = match inner_alias {
+                    Some(al) => format!("dbo.{tbl} {al}"),
+                    None => format!("dbo.{tbl}"),
+                };
+                let o_ref = pick_qual(rng, tbl, outer_alias);
+                let i_ref = pick_qual(rng, tbl, inner_alias);
+                let col = *rng.pick(cols);
+                let op = *rng.pick(cmp_ops);
+                let pred = match rng.usize(6) {
+                    0 => format!(
+                        "EXISTS (SELECT 1 FROM {inner_from} WHERE {i_ref}.DeptId = {o_ref}.DeptId AND {i_ref}.{col} {op} {o_ref}.{col})"
+                    ),
+                    1 => format!(
+                        "NOT EXISTS (SELECT 1 FROM {inner_from} WHERE {i_ref}.{col} {op} ISNULL({o_ref}.{col}, -1))"
+                    ),
+                    2 => format!(
+                        "{o_ref}.Id IN (SELECT {i_ref}.Id FROM {inner_from} WHERE {i_ref}.DeptId = {o_ref}.DeptId)"
+                    ),
+                    3 => format!(
+                        "{o_ref}.{col} {op} (SELECT MAX({i_ref}.{col}) FROM {inner_from} WHERE {i_ref}.DeptId = {o_ref}.DeptId)"
+                    ),
+                    4 => format!(
+                        "EXISTS (SELECT {i_ref}.Grp FROM {inner_from} GROUP BY {i_ref}.Grp HAVING {i_ref}.Grp = ISNULL({o_ref}.Grp, -1) AND COUNT(*) >= 1)"
+                    ),
+                    _ => format!(
+                        "{o_ref}.Id NOT IN (SELECT {i_ref}.DeptId FROM {inner_from})"
+                    ),
+                };
+                let sel_prefix = outer_alias.unwrap_or(tbl);
+                let sel_item = match rng.usize(4) {
+                    0 => format!("{sel_prefix}.Id"),
+                    1 => format!("{o_ref}.Id"),
+                    2 => format!("{sel_prefix}.*"),
+                    _ => format!("{o_ref}.*"),
+                };
+                SmithCase {
+                    family: "SELF_SHADOW_SUBQ",
+                    sql: format!("SELECT {sel_item} FROM {outer_from} WHERE {pred} ORDER BY {sel_prefix}.Id;"),
+                    ordered: true,
+                    is_dml: false,
+                }
+            }
+            // 2. Multi-join aliasing (including self-joins, LEFT/RIGHT/FULL/CROSS)
+            1 => {
+                let (t1, c1) = *rng.pick(tables);
+                let (t2, c2) = *rng.pick(tables);
+                let a1 = if rng.usize(2) == 0 { Some("a") } else { None };
+                let a2 = if rng.usize(2) == 0 { Some("b") } else { None };
+                let jkind = *rng.pick(&["INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL OUTER JOIN", "CROSS JOIN"]);
+                let f1 = a1.map_or_else(|| format!("dbo.{t1}"), |a| format!("dbo.{t1} {a}"));
+                let f2 = a2.map_or_else(|| format!("dbo.{t2}"), |a| format!("dbo.{t2} {a}"));
+                let q1 = pick_qual(rng, t1, a1);
+                let q2 = pick_qual(rng, t2, a2);
+                let col1 = *rng.pick(c1);
+                let col2 = *rng.pick(c2);
+                let on_clause = if jkind == "CROSS JOIN" {
+                    String::new()
+                } else {
+                    let on_q1 = if rng.usize(5) == 0 { t1 } else { a1.unwrap_or(t1) };
+                    format!(" ON {on_q1}.Id = {q2}.Id")
+                };
+                let sel = match rng.usize(5) {
+                    0 => format!("{q1}.*, {q2}.Id AS RId"),
+                    1 => format!("{q1}.Id AS LId, {q2}.{col2}"),
+                    2 => "COUNT(*) AS Cnt".to_string(),
+                    3 => format!("{q1}.{col1}, {q2}.{col2}"),
+                    _ => format!("{t1}.Id, {q2}.Id AS RId"),
+                };
+                SmithCase {
+                    family: "MULTI_JOIN_ALIAS",
+                    sql: format!("SELECT {sel} FROM {f1} {jkind} {f2}{on_clause};"),
+                    ordered: false,
+                    is_dml: false,
+                }
+            }
+            // 3. Empty-table scoping (specifically targets LogT with 0 rows)
+            2 => {
+                let al = if rng.usize(3) == 0 { None } else { Some("e") };
+                let from_s = al.map_or_else(|| "dbo.LogT".to_string(), |a| format!("dbo.LogT {a}"));
+                let q = pick_qual(rng, "LogT", al);
+                let real_q = al.unwrap_or("LogT");
+                let sql = match rng.usize(7) {
+                    0 => format!("SELECT {q}.* FROM {from_s};"),
+                    1 => format!("SELECT {q}.*, ROW_NUMBER() OVER (ORDER BY {real_q}.Id) AS Rn FROM {from_s};"),
+                    2 => format!("SELECT {real_q}.Grp, COUNT(*) AS C FROM {from_s} GROUP BY {real_q}.Grp HAVING {q}.Grp > 0;"),
+                    3 => format!("SELECT {q}.Id FROM {from_s} ORDER BY {real_q}.Id;"),
+                    4 => format!("SELECT {real_q}.Id FROM {from_s} ORDER BY {q}.Id;"),
+                    5 => format!("SELECT {q}.Id, SUM({real_q}.Val) OVER (PARTITION BY {real_q}.Grp) AS S FROM {from_s};"),
+                    _ => format!("SELECT {real_q}.Id FROM {from_s} CROSS APPLY (SELECT TOP (1) {q}.Val AS V) ca;"),
+                };
+                SmithCase {
+                    family: "EMPTY_TBL_SCOPE",
+                    sql,
+                    ordered: false,
+                    is_dml: false,
+                }
+            }
+            // 4. CTE shadowing real table names, column-alias lists, chained CTEs
+            3 => {
+                let (tbl, _) = *rng.pick(tables);
+                let sql = match rng.usize(6) {
+                    0 => format!(
+                        "WITH {tbl} AS (SELECT Id, DeptId, Val FROM dbo.Dept) SELECT {tbl}.Id FROM {tbl} ORDER BY {tbl}.Id;"
+                    ),
+                    1 => format!(
+                        "WITH C(X, Y) AS (SELECT Id, Val FROM dbo.{tbl}) SELECT C.X, C.Y FROM C ORDER BY C.X;"
+                    ),
+                    2 => format!(
+                        "WITH C(X, Y) AS (SELECT Id, Val FROM dbo.{tbl}) SELECT q.X FROM C q ORDER BY C.X;"
+                    ),
+                    3 => format!(
+                        "WITH C(X, Y) AS (SELECT Id, Val FROM dbo.{tbl}) SELECT C.Id FROM C;"
+                    ),
+                    4 => format!(
+                        "WITH C AS (SELECT Id, Grp, Val FROM dbo.{tbl}) SELECT x.Id FROM C x WHERE x.Val > (SELECT AVG(C2.Val) FROM C C2 WHERE C2.Grp = C.Grp);"
+                    ),
+                    _ => format!(
+                        "WITH C1 AS (SELECT Id, DeptId FROM dbo.{tbl}), C2 AS (SELECT c.Id FROM C1 c) SELECT c2.Id FROM C2 c2 ORDER BY c2.Id;"
+                    ),
+                };
+                SmithCase {
+                    family: "CTE_SHADOW_SCOPE",
+                    sql,
+                    ordered: true,
+                    is_dml: false,
+                }
+            }
+            // 5. CROSS/OUTER APPLY correlation & shadowing
+            4 => {
+                let (t1, _) = *rng.pick(tables);
+                let (t2, _) = *rng.pick(tables);
+                let apply = if rng.usize(2) == 0 { "CROSS APPLY" } else { "OUTER APPLY" };
+                let o_al = if rng.usize(3) == 0 { None } else { Some("o") };
+                let i_al = if rng.usize(3) == 0 { None } else { Some("i") };
+                let o_from = o_al.map_or_else(|| format!("dbo.{t1}"), |a| format!("dbo.{t1} {a}"));
+                let i_from = i_al.map_or_else(|| format!("dbo.{t2}"), |a| format!("dbo.{t2} {a}"));
+                let oq = pick_qual(rng, t1, o_al);
+                let iq = pick_qual(rng, t2, i_al);
+                let oreal = o_al.unwrap_or(t1);
+                let sql = match rng.usize(5) {
+                    0 => format!(
+                        "SELECT {oreal}.Id, ca.V FROM {o_from} {apply} (SELECT TOP (1) {iq}.Id AS V FROM {i_from} WHERE {iq}.Id = {oq}.Id ORDER BY {iq}.Id) ca ORDER BY {oreal}.Id;"
+                    ),
+                    1 => format!(
+                        "SELECT {oreal}.Id, ca.Cnt FROM {o_from} {apply} (SELECT COUNT(*) AS Cnt FROM {i_from} WHERE {iq}.DeptId = {oq}.DeptId) ca ORDER BY {oreal}.Id;"
+                    ),
+                    2 => format!(
+                        "SELECT {oreal}.Id, ca.V FROM {o_from} {apply} (VALUES ({oq}.Id), ({oq}.DeptId)) ca(V) ORDER BY {oreal}.Id, ca.V;"
+                    ),
+                    3 => format!(
+                        "SELECT {oreal}.Id, ca.Id AS RId FROM {o_from} {apply} (SELECT {iq}.* FROM {i_from} WHERE {iq}.Id = {oreal}.Id) ca ORDER BY {oreal}.Id;"
+                    ),
+                    _ => format!(
+                        "SELECT {oreal}.Id, ca.V FROM {o_from} {apply} (SELECT {oq}.Val AS V) ca ORDER BY {oreal}.Id;"
+                    ),
+                };
+                SmithCase {
+                    family: "APPLY_CORREL",
+                    sql,
+                    ordered: false,
+                    is_dml: false,
+                }
+            }
+            // 6. GROUP BY / HAVING / WINDOW / ORDER BY alias rules
+            5 => {
+                let (tbl, _) = *rng.pick(tables);
+                let al = if rng.usize(3) == 0 { None } else { Some("a") };
+                let from_s = al.map_or_else(|| format!("dbo.{tbl}"), |a| format!("dbo.{tbl} {a}"));
+                let q = pick_qual(rng, tbl, al);
+                let rq = al.unwrap_or(tbl);
+                let agg = *rng.pick(agg_fns);
+                let sql = match rng.usize(7) {
+                    0 => format!("SELECT {rq}.Grp, {agg} AS M FROM {from_s} GROUP BY {rq}.Grp ORDER BY M;"),
+                    1 => format!("SELECT {rq}.Grp, {agg} AS M FROM {from_s} GROUP BY {rq}.Grp HAVING M > 0;"),
+                    2 => format!("SELECT {rq}.Grp, {rq}.Val FROM {from_s} GROUP BY {rq}.Grp;"), // Msg 8120
+                    3 => format!("SELECT {rq}.Grp AS G, {agg} AS M FROM {from_s} GROUP BY G;"), // alias in GROUP BY (Msg 207)
+                    4 => format!("SELECT {rq}.Id, {rq}.Val AS V FROM {from_s} WHERE V > 10;"), // alias in WHERE (Msg 207)
+                    5 => format!("SELECT {rq}.Id, SUM({q}.Val) OVER (PARTITION BY {rq}.Grp ORDER BY {rq}.Id) AS W FROM {from_s} ORDER BY {rq}.Id;"),
+                    _ => format!("SELECT DISTINCT {rq}.Grp FROM {from_s} ORDER BY {rq}.Id;"), // Msg 145
+                };
+                SmithCase {
+                    family: "GRP_HAV_WIN_ORD",
+                    sql,
+                    ordered: false,
+                    is_dml: false,
+                }
+            }
+            // 7. Derived tables & set ops scoping
+            6 => {
+                let (tbl, _) = *rng.pick(tables);
+                let sql = match rng.usize(6) {
+                    0 => format!("SELECT d.Id FROM (SELECT Id, Val FROM dbo.{tbl}) d ORDER BY d.Id;"),
+                    1 => format!("SELECT {tbl}.Id FROM (SELECT Id, Val FROM dbo.{tbl}) d;"),
+                    2 => format!("SELECT d.Id FROM (SELECT Id AS X, Val FROM dbo.{tbl}) d;"), // original col hidden
+                    3 => format!("SELECT d.X FROM (SELECT Id AS X, Val FROM dbo.{tbl}) d ORDER BY d.X;"),
+                    4 => format!("SELECT u.Id FROM (SELECT Id FROM dbo.{tbl} UNION SELECT Id FROM dbo.Dup) u ORDER BY u.Id;"),
+                    _ => format!("SELECT x.K FROM (SELECT e.Id AS K FROM dbo.{tbl} e) x WHERE x.K IN (SELECT y.K FROM (SELECT d.Id AS K FROM dbo.Dept d) y) ORDER BY x.K;"),
+                };
+                SmithCase {
+                    family: "DERIVED_SETOP",
+                    sql,
+                    ordered: false,
+                    is_dml: false,
+                }
+            }
+            // 8. DML aliasing + OUTPUT + CTE UPDATE/DELETE
+            _ => {
+                let (tbl, _) = *rng.pick(&tables[..3]);
+                let al = if rng.usize(4) == 0 { None } else { Some("t") };
+                let target_ref = al.unwrap_or(tbl);
+                let from_s = al.map_or_else(|| format!("dbo.{tbl}"), |a| format!("dbo.{tbl} {a}"));
+                let out_q = pick_qual(rng, tbl, al);
+                let sql = match rng.usize(6) {
+                    0 => format!(
+                        "UPDATE {target_ref} SET Val = 99 OUTPUT inserted.Id, deleted.Val FROM {from_s} WHERE {target_ref}.Id = 1;"
+                    ),
+                    1 => format!(
+                        "UPDATE {target_ref} SET Val = 99 OUTPUT {out_q}.* FROM {from_s} WHERE {target_ref}.Id = 1;"
+                    ),
+                    2 => format!(
+                        "DELETE {target_ref} OUTPUT deleted.Id, {out_q}.Id FROM {from_s} WHERE {target_ref}.Id = 999;"
+                    ),
+                    3 => format!(
+                        "UPDATE t SET t.Val = d.Budget OUTPUT inserted.Id, inserted.Val FROM dbo.{tbl} t INNER JOIN dbo.Dept d ON d.Id = t.DeptId WHERE {out_q}.Id > 0;"
+                    ),
+                    4 => format!(
+                        "WITH C AS (SELECT Id, Val FROM dbo.{tbl}) UPDATE C SET Val = 77 OUTPUT inserted.Id, inserted.Val WHERE Id = 1;"
+                    ),
+                    _ => format!(
+                        "DELETE t OUTPUT deleted.* FROM dbo.{tbl} t WHERE EXISTS (SELECT 1 FROM dbo.{tbl} t2 WHERE t2.Id = t.Id AND t2.Val = {out_q}.Val);"
+                    ),
+                };
+                SmithCase {
+                    family: "DML_ALIAS_OUT",
+                    sql,
+                    ordered: false,
+                    is_dml: true,
+                }
+            }
+        };
+        out.push(case);
+    }
+    out
+}
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn sqlsmith_scoping_grammar_differential() {
+    let count: usize = std::env::var("SQLSMITH_CASES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1200);
+    let seed: u64 = std::env::var("SQLSMITH_SEED")
+        .ok()
+        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok().or_else(|| s.parse().ok()))
+        .unwrap_or(0x5EED_CAFE_2026_0001);
+    let report_only = std::env::var("SQLSERVER_FUZZ_REPORT_ONLY").is_ok();
+
+    let setup_sql = "
+        CREATE TABLE dbo.Dept (Id INT PRIMARY KEY, Code VARCHAR(16) NOT NULL, Budget INT NULL);
+        CREATE TABLE dbo.Emp (Id INT PRIMARY KEY, DeptId INT NULL, Grp INT NULL, Val INT NULL);
+        CREATE TABLE dbo.LogT (Id INT PRIMARY KEY, DeptId INT NULL, Grp INT NULL, Val INT NULL);
+        CREATE TABLE dbo.Dup (Id INT NULL, DeptId INT NULL, Grp INT NULL, Val INT NULL);
+        INSERT INTO dbo.Dept VALUES (1, 'ENG', 500), (2, 'SLS', 300), (3, 'OPS', NULL);
+        INSERT INTO dbo.Emp VALUES (1, 1, 10, 100), (2, 1, 10, 200), (3, 2, 20, 150), (4, 2, NULL, NULL), (5, NULL, 30, 50);
+        INSERT INTO dbo.Dup VALUES (1, 1, 10, 100), (1, 1, 10, NULL), (2, NULL, NULL, 200), (NULL, 2, 20, NULL);
+    ";
+
+    let mut rng = Rng::new(seed);
+    let cases = gen_sqlsmith_cases(&mut rng, count);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async move {
+        let cfg = LiveSqlServerConfig::from_env();
+        let mut client = connect_sqlserver(&cfg).await.expect("connect sqlserver");
+        let db_name = format!("tsql_lite_smith_{}", std::process::id());
+        let drop_sql = format!(
+            "IF DB_ID('{db_name}') IS NOT NULL BEGIN ALTER DATABASE [{db_name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db_name}]; END;"
+        );
+        let _ = run_sqlserver_batch_detailed(&mut client, "USE master;").await;
+        let _ = run_sqlserver_batch_detailed(&mut client, &drop_sql).await;
+        run_sqlserver_batch_detailed(&mut client, &format!("CREATE DATABASE [{db_name}];"))
+            .await
+            .unwrap();
+        run_sqlserver_batch_detailed(&mut client, &format!("USE [{db_name}];"))
+            .await
+            .unwrap();
+        run_sqlserver_batch_detailed(&mut client, setup_sql)
+            .await
+            .unwrap();
+
+        let base_engine = Engine::new();
+        run_tsql_lite_batch_detailed(&base_engine, setup_sql).unwrap();
+
+        let mut pass = 0usize;
+        let mut fail = 0usize;
+        let mut by_bucket: BTreeMap<String, (usize, String, String, String)> = BTreeMap::new();
+
+        for c in &cases {
+            let (ss_res, tl_res) = if c.is_dml {
+                let wrapped = format!("BEGIN TRAN;\n{}\nROLLBACK;", c.sql);
+                let ss = run_sqlserver_batch_detailed(&mut client, &wrapped).await;
+                if ss.is_err() {
+                    let _ = run_sqlserver_batch_detailed(&mut client, "IF @@TRANCOUNT > 0 ROLLBACK;").await;
+                }
+                let tl_eng = Engine::new();
+                run_tsql_lite_batch_detailed(&tl_eng, setup_sql).unwrap();
+                let tl = run_tsql_lite_batch_detailed(&tl_eng, &c.sql);
+                (ss, tl)
+            } else {
+                let ss = run_sqlserver_batch_detailed(&mut client, &c.sql).await;
+                let tl = run_tsql_lite_batch_detailed(&base_engine, &c.sql);
+                (ss, tl)
+            };
+
+            let matched = match (&ss_res, &tl_res) {
+                (Ok(s), Ok(t)) => exact_rows_equal(s, t, c.ordered),
+                (Err(se), Err(te)) => se.code == te.code,
+                _ => false,
+            };
+
+            if matched {
+                pass += 1;
+            } else {
+                fail += 1;
+                let ss_tag = match &ss_res {
+                    Ok(r) => format!("OK({}r)", r.len()),
+                    Err(e) => format!("ERR({:?})", e.code),
+                };
+                let tl_tag = match &tl_res {
+                    Ok(r) => format!("OK({}r)", r.len()),
+                    Err(e) => format!("ERR({:?})", e.code),
+                };
+                let key = format!("{} | ss={ss_tag} vs tl={tl_tag}", c.family);
+                let entry = by_bucket.entry(key).or_insert_with(|| {
+                    let ss_detail = match &ss_res {
+                        Ok(r) => format!("{:?}", &r[..r.len().min(3)]),
+                        Err(e) => format!("code={:?} msg={}", e.code, e.message),
+                    };
+                    let tl_detail = match &tl_res {
+                        Ok(r) => format!("{:?}", &r[..r.len().min(3)]),
+                        Err(e) => format!("code={:?} msg={}", e.code, e.message),
+                    };
+                    (0, c.sql.clone(), ss_detail, tl_detail)
+                });
+                entry.0 += 1;
+            }
+        }
+
+        let _ = run_sqlserver_batch_detailed(&mut client, "USE master;").await;
+        let _ = run_sqlserver_batch_detailed(&mut client, &drop_sql).await;
+
+        println!("=== SQLSMITH SCOPING GRAMMAR FUZZER (seed=0x{seed:X}, cases={count}) ===");
+        println!("PASS: {pass}/{count} | FAIL: {fail}/{count} | DISTINCT BUCKETS: {}", by_bucket.len());
+        let mut sorted: Vec<_> = by_bucket.into_iter().collect();
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.1.0));
+        for (k, (cnt, sql, ss_d, tl_d)) in &sorted {
+            println!("\n[{cnt:4}x] {k}\n  SQL: {sql}\n  SS : {ss_d}\n  TL : {tl_d}");
+        }
+        if !report_only {
+            assert_eq!(fail, 0, "{fail}/{count} SQLsmith scoping divergences found");
+        }
+    });
+}

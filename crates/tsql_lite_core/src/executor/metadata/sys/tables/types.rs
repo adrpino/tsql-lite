@@ -177,6 +177,7 @@ impl VirtualTable for SysTableTypes {
                 ("is_memory_optimized", DataType::Bit, false),
                 ("is_user_defined", DataType::Bit, false),
                 ("is_table_type", DataType::Bit, false),
+                ("is_ms_shipped", DataType::Bit, false),
             ],
         )
     }
@@ -197,6 +198,7 @@ impl VirtualTable for SysTableTypes {
                         Value::Bit(false),
                         Value::Bit(true),
                         Value::Bit(true),
+                        Value::Bit(false),
                     ],
                     deleted: false,
                 }

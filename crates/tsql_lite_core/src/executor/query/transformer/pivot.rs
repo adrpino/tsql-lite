@@ -47,7 +47,7 @@ pub(crate) fn execute_pivot(
         for (alias, col_name, _) in &grouping_cols {
             let mut val = Value::Null;
             for ct in row {
-                if ct.alias.eq_ignore_ascii_case(alias) {
+                if ct.matches_alias(alias) {
                     if let Some(pos) = ct
                         .table
                         .columns

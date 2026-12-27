@@ -302,8 +302,17 @@ pub(crate) fn execute_from_clause_with_predicate(
                 }
             }
 
+            super::binding_check::check_duplicate_from_aliases(
+                &left_eval.shape,
+                &right_eval.shape,
+            )?;
+
             let mut shape = left_eval.shape.clone();
             shape.extend(right_eval.shape.clone());
+
+            if let Some(on_expr) = &on {
+                super::binding_check::validate_expr_binding(on_expr, &shape, ctx, None)?;
+            }
 
             // Try Hash Join for pure or mixed equi-joins (with residual ON predicates).
             if let Some(on_expr) = &on {
@@ -654,7 +663,13 @@ fn execute_table_ref_with_predicate(
 
     let rows = apply_table_transforms(executor, table_ref, rows, ctx)?;
 
-    let shape = rows.first().cloned().unwrap_or(base_shape);
+    let shape = rows.first().cloned().unwrap_or_else(|| {
+        if table_ref.pivot.is_some() || table_ref.unpivot.is_some() {
+            Vec::new()
+        } else {
+            base_shape
+        }
+    });
     Ok(FromEval {
         iter: Box::new(ScanIterator::new(rows)),
         shape,

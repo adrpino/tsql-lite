@@ -487,9 +487,12 @@ fn validate_expr_columns_against_shape(
         Expr::QualifiedIdentifier(parts) if parts.len() >= 2 => {
             let col_name = parts.last().unwrap();
             let qual = &parts[parts.len() - 2];
+            let qual_found_in = |tables: &[ContextTable]| {
+                tables.iter().any(|ct| ct.matches_qualifier(qual))
+            };
             let found_in = |tables: &[ContextTable]| {
                 tables.iter().any(|ct| {
-                    ct.alias.eq_ignore_ascii_case(qual)
+                    ct.matches_qualifier(qual)
                         && ct
                             .table
                             .columns
@@ -502,6 +505,12 @@ fn validate_expr_columns_against_shape(
                 || ctx.row.apply_stack.iter().any(|r| found_in(r))
             {
                 return Ok(());
+            }
+            if qual_found_in(shape)
+                || ctx.row.outer_stack.iter().any(|r| qual_found_in(r))
+                || ctx.row.apply_stack.iter().any(|r| qual_found_in(r))
+            {
+                return Err(DbError::column_not_found(col_name));
             }
             Err(DbError::Custom {
                 class: 16,

@@ -393,6 +393,23 @@ impl<'a> MutationExecutor<'a> {
                 rows.push(self.build_bulk_row(&table, fields, &cfg, ctx)?);
             }
             let row_count = rows.len();
+            let keep_ident_advances: Vec<(usize, i64)> = if cfg.keep_identity {
+                table
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, col)| {
+                        let inc = col.identity.as_ref()?.increment;
+                        let best = rows
+                            .iter()
+                            .filter_map(|r| r.values.get(idx)?.to_integer_i64())
+                            .reduce(|acc, v| if inc >= 0 { acc.max(v) } else { acc.min(v) })?;
+                        Some((idx, best))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
             let has_after_triggers = cfg.fire_triggers
                 && self
@@ -428,6 +445,37 @@ impl<'a> MutationExecutor<'a> {
                         ctx,
                     );
                     return Err(e);
+                }
+            }
+
+            if !keep_ident_advances.is_empty() {
+                if let Some(tmut) = self.catalog.find_table_mut(&schema, &table_name) {
+                    for (col_idx, loaded_val) in keep_ident_advances {
+                        if let Some(col) = tmut.columns.get_mut(col_idx) {
+                            if let Some(ident) = col.identity.as_mut() {
+                                let should_advance = match ident.last_value {
+                                    None => {
+                                        if ident.increment >= 0 {
+                                            loaded_val >= ident.current
+                                        } else {
+                                            loaded_val <= ident.current
+                                        }
+                                    }
+                                    Some(prev) => {
+                                        if ident.increment >= 0 {
+                                            loaded_val > prev
+                                        } else {
+                                            loaded_val < prev
+                                        }
+                                    }
+                                };
+                                if should_advance {
+                                    ident.last_value = Some(loaded_val);
+                                    ident.current = loaded_val + ident.increment;
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -717,6 +765,231 @@ mod tests {
                 vec!["3", "gamma"],
                 vec!["4", "delta"],
             ]
+        );
+    }
+
+    #[test]
+    fn bulk_insert_rowcount_default_tsv_hex_term_empty_and_embedded_newline() {
+        let tsv = write_temp(b"1\talpha\n2\tbeta\n");
+        let hex_lf = write_temp(b"3,gamma\n4,delta\n");
+        let hex_crlf = write_temp(b"5,epsilon\r\n6,zeta\r\n");
+        let empty = write_temp(b"");
+        let multiline_csv = write_temp(b"id,note\n1,\"line1\nline2\"\n2,\"ok\"\n");
+
+        let engine = Engine::new();
+        exec_all(
+            &engine,
+            "CREATE TABLE dbo.T9 (Id INT NOT NULL, Name VARCHAR(40) NOT NULL);",
+        );
+
+        // Default TSV (no FIELDTERMINATOR) + @@ROWCOUNT = 2
+        assert_eq!(
+            query_strings(
+                &engine,
+                &format!(
+                    "BULK INSERT dbo.T9 FROM '{}' WITH (ROWTERMINATOR = '\\n'); SELECT @@ROWCOUNT;",
+                    tsv.path().to_str().unwrap()
+                ),
+            ),
+            vec![vec!["2"]]
+        );
+        // Hex terminators 0x0a and 0x0d0a
+        exec_all(
+            &engine,
+            &format!(
+                "BULK INSERT dbo.T9 FROM '{}' WITH (FIELDTERMINATOR = ',', ROWTERMINATOR = '0x0a');",
+                hex_lf.path().to_str().unwrap()
+            ),
+        );
+        exec_all(
+            &engine,
+            &format!(
+                "BULK INSERT dbo.T9 FROM '{}' WITH (FIELDTERMINATOR = ',', ROWTERMINATOR = '0x0d0a');",
+                hex_crlf.path().to_str().unwrap()
+            ),
+        );
+        // Empty file -> 0 rows, @@ROWCOUNT = 0
+        assert_eq!(
+            query_strings(
+                &engine,
+                &format!(
+                    "BULK INSERT dbo.T9 FROM '{}' WITH (FIELDTERMINATOR = ','); SELECT @@ROWCOUNT;",
+                    empty.path().to_str().unwrap()
+                ),
+            ),
+            vec![vec!["0"]]
+        );
+        assert_eq!(
+            query_strings(&engine, "SELECT Id, Name FROM dbo.T9 ORDER BY Id;"),
+            vec![
+                vec!["1", "alpha"],
+                vec!["2", "beta"],
+                vec!["3", "gamma"],
+                vec!["4", "delta"],
+                vec!["5", "epsilon"],
+                vec!["6", "zeta"],
+            ]
+        );
+
+        // Embedded newline inside RFC-4180 CSV quoted field
+        exec_all(
+            &engine,
+            "CREATE TABLE dbo.T10 (Id INT NOT NULL, Note VARCHAR(40) NOT NULL);",
+        );
+        exec_all(
+            &engine,
+            &format!(
+                "BULK INSERT dbo.T10 FROM '{}' WITH (FORMAT = 'CSV', FIRSTROW = 2, ROWTERMINATOR = '\\n');",
+                multiline_csv.path().to_str().unwrap()
+            ),
+        );
+        assert_eq!(
+            query_strings(&engine, "SELECT Id, Note FROM dbo.T10 ORDER BY Id;"),
+            vec![vec!["1", "line1\nline2"], vec!["2", "ok"]]
+        );
+    }
+
+    #[test]
+    fn bulk_insert_fk_not_null_unique_idx_encoding_errors_trigger_rollback_and_reseed() {
+        let bad_fk = write_temp(b"1,999\n");
+        let empty_field = write_temp(b"1,\n");
+        let dup_idx = write_temp(b"1,dup\n2,dup\n");
+        let bad_utf8 = write_temp(&[0xFF, 0xFE, 0xFD]);
+        let odd_wide = write_temp(&[0x41, 0x00, 0x42]);
+        let high_ident = write_temp(b"500,hi\n");
+
+        let engine = Engine::new();
+        exec_all(
+            &engine,
+            "CREATE TABLE dbo.Parent (Id INT PRIMARY KEY);
+             INSERT INTO dbo.Parent VALUES (10);
+             CREATE TABLE dbo.Child (Id INT NOT NULL, ParentId INT NOT NULL REFERENCES dbo.Parent(Id));",
+        );
+        // FK skipped by default
+        exec_all(
+            &engine,
+            &format!(
+                "BULK INSERT dbo.Child FROM '{}' WITH (FIELDTERMINATOR = ',', ROWTERMINATOR = '\\n');",
+                bad_fk.path().to_str().unwrap()
+            ),
+        );
+        assert_eq!(
+            query_strings(&engine, "SELECT COUNT(*) FROM dbo.Child;"),
+            vec![vec!["1"]]
+        );
+        // FK enforced with CHECK_CONSTRAINTS (Msg 547)
+        exec_all(&engine, "TRUNCATE TABLE dbo.Child;");
+        let stmts = parse_batch(&format!(
+            "BULK INSERT dbo.Child FROM '{}' WITH (FIELDTERMINATOR = ',', ROWTERMINATOR = '\\n', CHECK_CONSTRAINTS);",
+            bad_fk.path().to_str().unwrap()
+        ))
+        .unwrap();
+        assert_eq!(
+            engine.execute_batch_all_results(stmts).unwrap_err().number(),
+            547
+        );
+
+        // NOT NULL violation (Msg 515) on empty field without default & with KEEPNULLS
+        exec_all(
+            &engine,
+            "CREATE TABLE dbo.NN (Id INT NOT NULL, Name VARCHAR(20) NOT NULL DEFAULT 'DEF');",
+        );
+        let stmts = parse_batch(&format!(
+            "BULK INSERT dbo.NN FROM '{}' WITH (FIELDTERMINATOR = ',', ROWTERMINATOR = '\\n', KEEPNULLS);",
+            empty_field.path().to_str().unwrap()
+        ))
+        .unwrap();
+        assert_eq!(
+            engine.execute_batch_all_results(stmts).unwrap_err().number(),
+            515
+        );
+        exec_all(
+            &engine,
+            "CREATE TABLE dbo.NN2 (Id INT NOT NULL, Name VARCHAR(20) NOT NULL);",
+        );
+        let stmts = parse_batch(&format!(
+            "BULK INSERT dbo.NN2 FROM '{}' WITH (FIELDTERMINATOR = ',', ROWTERMINATOR = '\\n');",
+            empty_field.path().to_str().unwrap()
+        ))
+        .unwrap();
+        assert_eq!(
+            engine.execute_batch_all_results(stmts).unwrap_err().number(),
+            515
+        );
+
+        // Unique index violation (Msg 2601) is atomic
+        exec_all(
+            &engine,
+            "CREATE TABLE dbo.UI (Id INT NOT NULL, Code VARCHAR(20) NOT NULL);
+             CREATE UNIQUE INDEX UX_UI_Code ON dbo.UI(Code);",
+        );
+        let stmts = parse_batch(&format!(
+            "BULK INSERT dbo.UI FROM '{}' WITH (FIELDTERMINATOR = ',', ROWTERMINATOR = '\\n');",
+            dup_idx.path().to_str().unwrap()
+        ))
+        .unwrap();
+        assert_eq!(
+            engine.execute_batch_all_results(stmts).unwrap_err().number(),
+            2601
+        );
+        assert_eq!(
+            query_strings(&engine, "SELECT COUNT(*) FROM dbo.UI;"),
+            vec![vec!["0"]]
+        );
+
+        // Invalid UTF-8 and odd-byte widechar error cleanly
+        let stmts = parse_batch(&format!(
+            "BULK INSERT dbo.UI FROM '{}' WITH (FIELDTERMINATOR = ',');",
+            bad_utf8.path().to_str().unwrap()
+        ))
+        .unwrap();
+        assert!(engine.execute_batch_all_results(stmts).is_err());
+        let stmts = parse_batch(&format!(
+            "BULK INSERT dbo.UI FROM '{}' WITH (DATAFILETYPE = 'widechar', FIELDTERMINATOR = ',');",
+            odd_wide.path().to_str().unwrap()
+        ))
+        .unwrap();
+        assert!(engine.execute_batch_all_results(stmts).is_err());
+
+        // AFTER INSERT trigger error rolls back inserted rows when FIRE_TRIGGERS is set
+        exec_all(
+            &engine,
+            "CREATE TABLE dbo.TrigRb (Id INT NOT NULL, Name VARCHAR(20) NOT NULL);",
+        );
+        exec_all(
+            &engine,
+            "CREATE TRIGGER TR_Rb ON dbo.TrigRb AFTER INSERT AS BEGIN THROW 50001, 'boom', 1; END;",
+        );
+        let stmts = parse_batch(&format!(
+            "BULK INSERT dbo.TrigRb FROM '{}' WITH (FIELDTERMINATOR = ',', ROWTERMINATOR = '\\n', FIRE_TRIGGERS);",
+            high_ident.path().to_str().unwrap()
+        ))
+        .unwrap();
+        assert_eq!(
+            engine.execute_batch_all_results(stmts).unwrap_err().number(),
+            50001
+        );
+        assert_eq!(
+            query_strings(&engine, "SELECT COUNT(*) FROM dbo.TrigRb;"),
+            vec![vec!["0"]]
+        );
+
+        // KEEPIDENTITY advances the identity seed when loaded value exceeds current seed
+        exec_all(
+            &engine,
+            "CREATE TABLE dbo.IdentAdv (Id INT IDENTITY(100,1) NOT NULL, Name VARCHAR(20) NOT NULL);",
+        );
+        exec_all(
+            &engine,
+            &format!(
+                "BULK INSERT dbo.IdentAdv FROM '{}' WITH (FIELDTERMINATOR = ',', ROWTERMINATOR = '\\n', KEEPIDENTITY);",
+                high_ident.path().to_str().unwrap()
+            ),
+        );
+        exec_all(&engine, "INSERT INTO dbo.IdentAdv (Name) VALUES ('next');");
+        assert_eq!(
+            query_strings(&engine, "SELECT Id, Name FROM dbo.IdentAdv ORDER BY Id;"),
+            vec![vec!["500", "hi"], vec!["501", "next"]]
         );
     }
 }

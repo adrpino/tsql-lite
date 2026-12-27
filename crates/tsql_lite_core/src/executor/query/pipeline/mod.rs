@@ -62,7 +62,7 @@ pub(crate) fn execute_rows_to_result(
             query,
             &source_rows,
             ctx,
-        ))
+        )?)
     } else {
         None
     };

@@ -186,7 +186,14 @@ impl<'a> MutationExecutor<'a> {
                         storage: self.storage,
                         clock: self.clock,
                     };
-                    let cte_rows = query_executor.execute_to_joined_rows(query, ctx)?;
+                    let (cte_rows, mut cte_shape) =
+                        query_executor.execute_to_joined_rows_with_shape(query, ctx)?;
+                    if let Some(pos) = cte_shape
+                        .iter()
+                        .position(|ct| ct.table.id == 0 && ct.matches_alias(&target_alias))
+                    {
+                        cte_shape[pos].table = std::sync::Arc::new(base_target.table_def.clone());
+                    }
                     let mapped = attach_base_rows_from_cte(
                         cte_rows,
                         &cte_name,
@@ -194,7 +201,7 @@ impl<'a> MutationExecutor<'a> {
                         &base_target,
                         self.storage,
                     )?;
-                    (base_target.table_def, mapped, Vec::new())
+                    (base_target.table_def, mapped, cte_shape)
                 }
             }
         };

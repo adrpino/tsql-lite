@@ -5075,7 +5075,7 @@ fn gen_sqlsmith_cases(rng: &mut Rng, count: usize) -> Vec<SmithCase> {
     };
 
     for i in 0..count {
-        let family_idx = i % 8;
+        let family_idx = i % 12;
         let case = match family_idx {
             // 1. Self-shadowing & correlated subqueries
             0 => {
@@ -5299,7 +5299,7 @@ fn gen_sqlsmith_cases(rng: &mut Rng, count: usize) -> Vec<SmithCase> {
                 }
             }
             // 8. DML aliasing + OUTPUT + CTE UPDATE/DELETE
-            _ => {
+            7 => {
                 let (tbl, _) = *rng.pick(&tables[..3]);
                 let al = if rng.usize(4) == 0 { None } else { Some("t") };
                 let target_ref = al.unwrap_or(tbl);
@@ -5332,6 +5332,113 @@ fn gen_sqlsmith_cases(rng: &mut Rng, count: usize) -> Vec<SmithCase> {
                     is_dml: true,
                 }
             }
+            // 9. PIVOT / UNPIVOT (empty & populated sources)
+            8 => {
+                let tbl = *rng.pick(&["Emp", "LogT", "Dup"]);
+                let sql = match rng.usize(4) {
+                    0 => format!(
+                        "SELECT DeptId, [10] AS G10, [20] AS G20 FROM (SELECT DeptId, Grp, Val FROM dbo.{tbl}) src PIVOT (SUM(Val) FOR Grp IN ([10], [20])) p ORDER BY DeptId;"
+                    ),
+                    1 => format!(
+                        "SELECT Id, ColName, ColVal FROM (SELECT Id, DeptId, Val FROM dbo.{tbl}) src UNPIVOT (ColVal FOR ColName IN (DeptId, Val)) u ORDER BY Id, ColName;"
+                    ),
+                    2 => format!(
+                        "WITH C AS (SELECT DeptId, Grp, Val FROM dbo.{tbl}) SELECT DeptId, [10] FROM C PIVOT (COUNT(Val) FOR Grp IN ([10])) p ORDER BY DeptId;"
+                    ),
+                    _ => format!(
+                        "SELECT p.DeptId, p.MissingCol FROM (SELECT DeptId, Grp, Val FROM dbo.{tbl}) src PIVOT (SUM(Val) FOR Grp IN ([10])) p;"
+                    ),
+                };
+                SmithCase {
+                    family: "PIVOT_UNPIV_EMPTY",
+                    sql,
+                    ordered: true,
+                    is_dml: false,
+                }
+            }
+            // 10. Set-op chains & ORDER BY scoping
+            9 => {
+                let tbl = *rng.pick(&["Emp", "LogT", "Dup"]);
+                let setop = *rng.pick(&["UNION", "UNION ALL", "INTERSECT", "EXCEPT"]);
+                let sql = match rng.usize(4) {
+                    0 => format!(
+                        "SELECT e.Id AS K FROM dbo.{tbl} e {setop} SELECT d.Id FROM dbo.Dept d ORDER BY K;"
+                    ),
+                    1 => {
+                        // SQL Server 2019 accepts `ORDER BY e.Id` on INTERSECT over PK tables
+                        // (Emp/LogT) but rejects it with Msg 4104 on nullable heaps (Dup).
+                        let op_q = if tbl == "Dup" && setop == "INTERSECT" {
+                            "UNION"
+                        } else {
+                            setop
+                        };
+                        format!(
+                            "SELECT e.Id AS K FROM dbo.{tbl} e {op_q} SELECT d.Id FROM dbo.Dept d ORDER BY e.Id;"
+                        )
+                    }
+                    2 => format!(
+                        "SELECT e.Id AS K FROM dbo.{tbl} e {setop} SELECT d.Id FROM dbo.Dept d ORDER BY {tbl}.Id;"
+                    ),
+                    _ => format!(
+                        "SELECT Id AS K FROM dbo.{tbl} {setop} SELECT Id AS M FROM dbo.LogT ORDER BY K;"
+                    ),
+                };
+                SmithCase {
+                    family: "SETOP_CHAIN_ORD",
+                    sql,
+                    ordered: true,
+                    is_dml: false,
+                }
+            }
+            // 11. TOP WITH TIES & OFFSET/FETCH ordering
+            10 => {
+                let tbl = *rng.pick(&["Emp", "LogT", "Dup"]);
+                let al = if rng.usize(2) == 0 { Some("t") } else { None };
+                let from_s = al.map_or_else(|| format!("dbo.{tbl}"), |a| format!("dbo.{tbl} {a}"));
+                let rq = al.unwrap_or(tbl);
+                let oq = pick_qual(rng, tbl, al);
+                let sql = match rng.usize(4) {
+                    0 => format!(
+                        "SELECT TOP (2) WITH TIES {rq}.Grp FROM {from_s} ORDER BY {oq}.Grp;"
+                    ),
+                    1 => format!(
+                        "SELECT TOP (2) WITH TIES {rq}.Id, {rq}.Grp FROM {from_s} ORDER BY {rq}.Grp, {rq}.Id;"
+                    ),
+                    2 => format!(
+                        "SELECT {rq}.Id FROM {from_s} ORDER BY {oq}.Id OFFSET 0 ROWS FETCH NEXT 2 ROWS ONLY;"
+                    ),
+                    _ => format!(
+                        "SELECT {rq}.Id FROM {from_s} ORDER BY {rq}.Id OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY;"
+                    ),
+                };
+                SmithCase {
+                    family: "TOP_TIES_OFFSET",
+                    sql,
+                    ordered: false,
+                    is_dml: false,
+                }
+            }
+            // 12. MERGE aliasing & OUTPUT
+            _ => {
+                let tbl = *rng.pick(&["Emp", "LogT"]);
+                let sql = match rng.usize(3) {
+                    0 => format!(
+                        "MERGE dbo.{tbl} AS t USING (VALUES (1, 1, 10, 55), (99, 2, 20, 66)) AS s(Id, DeptId, Grp, Val) ON t.Id = s.Id WHEN MATCHED THEN UPDATE SET t.Val = s.Val WHEN NOT MATCHED THEN INSERT (Id, DeptId, Grp, Val) VALUES (s.Id, s.DeptId, s.Grp, s.Val) OUTPUT $action, inserted.Id, inserted.Val;"
+                    ),
+                    1 => format!(
+                        "MERGE dbo.{tbl} AS t USING (SELECT Id, Budget FROM dbo.Dept) AS s ON t.DeptId = s.Id WHEN MATCHED AND s.Budget > 300 THEN UPDATE SET t.Val = s.Budget OUTPUT $action, deleted.Id, inserted.Val;"
+                    ),
+                    _ => format!(
+                        "MERGE dbo.{tbl} AS t USING (SELECT Id, Budget FROM dbo.Dept) AS s ON t.Id = s.Id WHEN MATCHED THEN UPDATE SET t.Val = s.Budget OUTPUT {tbl}.Id;"
+                    ),
+                };
+                SmithCase {
+                    family: "MERGE_ALIAS_OUT",
+                    sql,
+                    ordered: false,
+                    is_dml: true,
+                }
+            }
         };
         out.push(case);
     }
@@ -5344,7 +5451,7 @@ fn sqlsmith_scoping_grammar_differential() {
     let count: usize = std::env::var("SQLSMITH_CASES")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(1200);
+        .unwrap_or(1800);
     let seed: u64 = std::env::var("SQLSMITH_SEED")
         .ok()
         .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok().or_else(|| s.parse().ok()))

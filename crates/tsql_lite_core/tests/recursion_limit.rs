@@ -10,19 +10,22 @@ fn make_abs_chain(depth: usize) -> String {
 
 #[test]
 fn test_parser_recursion_limit() {
-    // Keep this well above the parser limit so we still verify the guard rail.
-    let sql = format!("SELECT {}", make_abs_chain(64));
-
-    // In some environments, this might still blow the stack before hitting the limit
-    // if the stack is very small. We rely on the limit being hit first.
-    let result = parse_sql(&sql);
-
-    match result {
-        Err(DbError::Parse(msg)) => {
-            assert!(msg.contains("recursion limit exceeded"));
-        }
-        _ => panic!("Expected parser recursion depth error, got {:?}", result),
-    }
+    // Run on a 16 MiB stack so unoptimized debug builds (e.g. macOS 2 MiB default)
+    // hit the parser's recursion guard instead of overflowing the OS stack.
+    let handle = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let sql = format!("SELECT {}", make_abs_chain(64));
+            let result = parse_sql(&sql);
+            match result {
+                Err(DbError::Parse(msg)) => {
+                    assert!(msg.contains("recursion limit exceeded"));
+                }
+                _ => panic!("Expected parser recursion depth error, got {:?}", result),
+            }
+        })
+        .expect("spawn test thread");
+    handle.join().expect("parser recursion test panicked");
 }
 
 #[test]

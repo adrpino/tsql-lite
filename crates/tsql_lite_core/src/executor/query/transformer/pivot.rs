@@ -10,6 +10,60 @@ use crate::executor::model::{ContextTable, JoinedRow};
 use crate::executor::physical::PhysicalPivot;
 use crate::executor::string_norm::normalize_identifier;
 
+pub(crate) fn build_pivot_empty_shape(
+    base_shape: &[ContextTable],
+    pivot: &crate::ast::PivotSpec,
+) -> Vec<ContextTable> {
+    let mut cols: Vec<ColumnDef> = Vec::new();
+    for ct in base_shape {
+        for col in &ct.table.columns {
+            if !col.name.eq_ignore_ascii_case(&pivot.aggregate_col)
+                && !col.name.eq_ignore_ascii_case(&pivot.pivot_col)
+            {
+                cols.push(col.clone());
+            }
+        }
+    }
+    for val_str in &pivot.pivot_values {
+        cols.push(ColumnDef {
+            id: (cols.len() + 1) as u32,
+            name: val_str.clone(),
+            data_type: crate::types::DataType::SqlVariant,
+            nullable: true,
+            primary_key: false,
+            unique: false,
+            identity: None,
+            default: None,
+            default_constraint_name: None,
+            check: None,
+            check_constraint_name: None,
+            computed_expr: None,
+            collation: None,
+            is_clustered: false,
+            ansi_padding_on: true,
+            is_rowversion: false,
+        });
+    }
+    let alias = pivot.alias.clone().unwrap_or_else(|| "pivoted".to_string());
+    let table_def = std::sync::Arc::new(TableDef {
+        id: 0,
+        schema_id: 1,
+        schema_name: "dbo".to_string(),
+        name: alias.clone(),
+        columns: cols,
+        check_constraints: vec![],
+        foreign_keys: vec![],
+        unique_constraints: vec![],
+    });
+    vec![ContextTable {
+        table: table_def,
+        alias: std::sync::Arc::from(alias.as_str()),
+        row: None,
+        storage_index: None,
+        source_aliases: Vec::new(),
+    }]
+}
+
 pub(crate) fn execute_pivot(
     _catalog: &dyn Catalog,
     _storage: &dyn Storage,

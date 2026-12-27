@@ -112,6 +112,26 @@ pub(crate) fn validate_output_target_alias(
     Ok(())
 }
 
+fn validate_empty_output_exprs(
+    expanded: &[OutputColumn],
+    table: &TableDef,
+    extra_sample: &[ContextTable],
+    action: Option<&'static str>,
+    ctx: &ExecutionContext<'_>,
+) -> Result<(), DbError> {
+    let empty_env = build_output_eval_env(table, None, None, extra_sample, action);
+    for col in expanded {
+        if col.source == OutputSource::Expr {
+            if let Some(ref expr) = col.expr {
+                crate::executor::query::binding_check::validate_expr_binding(
+                    expr, &empty_env, ctx, None,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build_output_columns(output: &[OutputColumn]) -> Vec<String> {
     output
         .iter()
@@ -329,19 +349,7 @@ pub fn build_output_result_with_context(
 
     if inserted_rows.is_empty() && deleted_rows.is_empty() {
         if has_expr {
-            let empty_env = build_output_eval_env(table, None, None, extra_sample, None);
-            for col in &expanded {
-                if col.source == OutputSource::Expr {
-                    if let Some(ref expr) = col.expr {
-                        crate::executor::query::binding_check::validate_expr_binding(
-                            expr,
-                            &empty_env,
-                            ctx,
-                            None,
-                        )?;
-                    }
-                }
-            }
+            validate_empty_output_exprs(&expanded, table, extra_sample, None, ctx)?;
         }
         let n = columns.len();
         let column_nullabilities = vec![true; columns.len()];
@@ -497,6 +505,10 @@ pub fn build_output_result_merge(
     let columns = build_output_columns(&expanded);
     let has_expr = expanded.iter().any(|c| c.source == OutputSource::Expr);
     let mut rows = Vec::new();
+
+    if merge_rows.is_empty() && has_expr {
+        validate_empty_output_exprs(&expanded, table, merge_extra_sample, Some("MERGE"), ctx)?;
+    }
 
     for merge_row in merge_rows {
         let env = if has_expr {

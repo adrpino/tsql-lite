@@ -99,10 +99,12 @@ impl<'a> ScriptExecutor<'a> {
                 let mut trailing_for_xml: Option<crate::ast::ForXmlClause> = None;
                 let mut trailing_for_json: Option<crate::ast::ForJsonClause> = None;
                 let mut left_proj: Vec<crate::ast::SelectItem> = Vec::new();
+                let mut left_from: Option<crate::ast::FromNode> = None;
                 if let crate::ast::Statement::Dml(crate::ast::DmlStatement::Select(ref mut l_sel)) =
                     *stmt.left
                 {
                     left_proj = l_sel.projection.clone();
+                    left_from = l_sel.from_clause.clone();
                     if let Some(ref mut ex) = l_sel.extra {
                         trailing_for_xml = ex.for_xml.take();
                         trailing_for_json = ex.for_json.take();
@@ -151,8 +153,10 @@ impl<'a> ScriptExecutor<'a> {
                             || trailing_offset.is_some()
                             || trailing_fetch.is_some()
                         {
-                            result = qe.apply_set_op_post_order_and_pagination(
+                            result = qe.apply_set_op_post_order_and_pagination_with_left(
                                 result,
+                                &left_proj,
+                                left_from.as_ref(),
                                 trailing_order_by,
                                 trailing_offset,
                                 trailing_fetch,

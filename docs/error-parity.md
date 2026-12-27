@@ -28,7 +28,13 @@ This is what backs supported `THROW` and `RAISERROR` flows when the engine raise
 |---|---|---|---|
 | Parse errors | Specific codes (`131`, `141`, `156`, `183`, `1001`, `1002`, `1033`, `2717`, `2750`, `10713`, `10741`), fallback `102` | Good | `DbError::Parse` maps common SQL Server syntax/limit errors (`156` reserved keyword, `1033` `ORDER BY` in view/CTE, `10713` `MERGE` semicolon, `10741` `TOP`+`OFFSET`, `141` SELECT var+data, `131`/`1001`/`1002`/`183`/`2717`/`2750` type length/precision/scale) and falls back to `102`. |
 | Missing object / schema / trigger / view | Mapped to `208` | Good | Verified 1:1 against SQL Server 2022 (`ExpectErrCode`). |
-| Missing column | Mapped to `207` | Good | Both qualified and unqualified column misses verified 1:1 against SQL Server 2022. |
+| Missing column | Mapped to `207` | Good | Both qualified and unqualified column misses verified 1:1 against SQL Server 2019/2022. |
+| Invalid qualified wildcard prefix | Mapped to `107` | Good | Raised across `SELECT`, `WINDOW`, `APPLY`, and `OUTPUT` (including hidden aliased table names and `OUTPUT target.*`). |
+| Outer-only aggregate in `WHERE` subquery | Mapped to `147` | Good | Enforced by the pre-execution `source_shape` binder; verified live against SQL Server 2019. |
+| Outer-only `GROUP BY` expression | Mapped to `164` | Good | Enforced when every column in a `GROUP BY` expression is an outer reference; verified live against SQL Server 2019. |
+| Duplicate exposed `FROM` table/alias names | Mapped to `1013` | Good | Enforced on `FROM` joins before execution; verified live against SQL Server 2019. |
+| Unbound multi-part identifier | Mapped to `4104` | Good | Distinguished from `207` (unknown table prefix vs missing column on matched binding) across all clauses; verified live against SQL Server 2019. |
+| `BULK INSERT` missing file | Mapped to `4860` | Good | Class 16, state 1; bypasses `TRY...CATCH`, matching live SQL Server 2019. |
 | Database missing | Mapped to `911` | Good | Useful for common connection / catalog checks. |
 | Duplicate table / trigger / view / type / schema | Mapped to `2714` | Good | Verified 1:1 against SQL Server 2022. |
 | Duplicate column | Mapped to `2705` | Good | Common table definition error. |

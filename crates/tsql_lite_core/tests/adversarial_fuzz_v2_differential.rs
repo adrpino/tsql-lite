@@ -4983,6 +4983,52 @@ const ALIAS_HIDES_ALL_CLAUSES_CASES: &[MegaCase] = &[
               ORDER BY e.Id;",
         ordered: true,
     },
+    MegaCase {
+        name: "alias_hides_empty_table_window_wildcard_msg_107",
+        sql: "CREATE TABLE dbo.AhT (Id INT PRIMARY KEY, G INT, V INT);
+              SELECT AhT.*, ROW_NUMBER() OVER (ORDER BY e.Id) FROM dbo.AhT e;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alias_hides_empty_table_select_wildcard_msg_107",
+        sql: "CREATE TABLE dbo.AhT (Id INT PRIMARY KEY, G INT, V INT);
+              SELECT AhT.* FROM dbo.AhT e;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alias_hides_delete_output_wildcard_msg_107",
+        sql: "CREATE TABLE dbo.AhT (Id INT PRIMARY KEY, G INT, V INT);
+              INSERT INTO dbo.AhT VALUES (1, 1, 10), (2, 1, 20);
+              DELETE e OUTPUT AhT.* FROM dbo.AhT e WHERE e.Id = 1;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alias_positive_update_output_via_alias",
+        sql: "CREATE TABLE dbo.AhT (Id INT PRIMARY KEY, G INT, V INT);
+              INSERT INTO dbo.AhT VALUES (1, 1, 10), (2, 1, 20);
+              UPDATE e SET e.V = 99 OUTPUT inserted.Id, inserted.V FROM dbo.AhT e WHERE e.Id = 1;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alias_hides_having_col_msg_4104",
+        sql: "CREATE TABLE dbo.AhT (Id INT PRIMARY KEY, G INT, V INT);
+              INSERT INTO dbo.AhT VALUES (1, 1, 10), (2, 1, 20);
+              SELECT e.G, COUNT(*) FROM dbo.AhT e GROUP BY e.G HAVING AhT.G > 0;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alias_hides_correlated_grouped_outer_isnull",
+        sql: "CREATE TABLE dbo.AhT (Id INT PRIMARY KEY, G INT, V INT);
+              INSERT INTO dbo.AhT VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);
+              SELECT AhT.Id FROM dbo.AhT
+              WHERE EXISTS (
+                  SELECT t2.G FROM dbo.AhT t2
+                  GROUP BY t2.G
+                  HAVING t2.G = ISNULL(AhT.G, -1) AND COUNT(*) > 1
+              )
+              ORDER BY AhT.Id;",
+        ordered: true,
+    },
 ];
 
 #[test]

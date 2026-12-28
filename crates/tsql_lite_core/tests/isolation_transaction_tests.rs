@@ -138,7 +138,9 @@ fn test_xact_state_after_error() {
     let _ = engine.exec("SELECT 1/0");
 
     let r = engine.query("SELECT XACT_STATE()").unwrap();
-    assert_eq!(r.rows[0][0], Value::Int(-1));
+    // Matches SQL Server 2019: with XACT_ABORT OFF, statement-level divide-by-zero (Msg 8134)
+    // leaves the transaction committable (XACT_STATE() = 1).
+    assert_eq!(r.rows[0][0], Value::Int(1));
 
     engine.exec("ROLLBACK").unwrap();
 

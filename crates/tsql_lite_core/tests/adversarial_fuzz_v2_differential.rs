@@ -6691,3 +6691,42 @@ fn adversarial_ddl_json_hash_v0382_differential() {
         "tsql_lite_djh_v0382",
     ));
 }
+
+const LIVE_SWEEP_V0386_PARITY_CASES: &[MegaCase] = &[
+    MegaCase { name: "json_value_strict_object_13623", sql: "SELECT JSON_VALUE(N'{\"a\":{\"b\":1}}', 'strict $.a');", ordered: true },
+    MegaCase { name: "json_value_strict_array_13623", sql: "SELECT JSON_VALUE(N'{\"a\":[1,2]}', 'strict $.a');", ordered: true },
+    MegaCase { name: "json_modify_bad_json_and_bad_path_13607", sql: "SELECT JSON_MODIFY(N'not json', 'badpath', 'x');", ordered: true },
+    MegaCase { name: "json_value_bad_json_and_bad_path_13607", sql: "SELECT JSON_VALUE(N'not json', 'badpath');", ordered: true },
+    MegaCase { name: "json_query_bad_json_and_bad_path_13607", sql: "SELECT JSON_QUERY(N'not json', 'badpath');", ordered: true },
+    MegaCase { name: "json_modify_append_strict_root_obj_13621", sql: "SELECT JSON_MODIFY(N'{\"a\":1}', 'append strict $', 2);", ordered: true },
+    MegaCase { name: "json_modify_append_strict_prop_scalar_13621", sql: "SELECT JSON_MODIFY(N'{\"a\":1}', 'append strict $.a', 2);", ordered: true },
+    MegaCase { name: "json_modify_append_strict_missing_prop_13608", sql: "SELECT JSON_MODIFY(N'{\"a\":1}', 'append strict $.b', 2);", ordered: true },
+    MegaCase { name: "json_modify_append_strict_oob_idx_13608", sql: "SELECT JSON_MODIFY(N'{\"a\":[1]}', 'append strict $.a[5]', 2);", ordered: true },
+    MegaCase { name: "json_modify_append_lax_missing_creates_array", sql: "SELECT JSON_MODIFY(N'{\"a\":1}', 'append $.b', 2);", ordered: true },
+    MegaCase { name: "json_modify_append_lax_missing_in_obj_creates_array", sql: "SELECT JSON_MODIFY(N'{\"a\":{}}', 'append $.a.b', 2);", ordered: true },
+    MegaCase { name: "json_modify_append_lax_missing_nested_noop", sql: "SELECT JSON_MODIFY(N'{\"a\":1}', 'append $.b.c', 2);", ordered: true },
+    MegaCase { name: "json_modify_append_lax_missing_null_creates_array", sql: "SELECT JSON_MODIFY(N'{\"a\":1}', 'append $.b', NULL);", ordered: true },
+    MegaCase { name: "isnumeric_control_whitespace_and_currency", sql: "SELECT ISNUMERIC(CHAR(9)), ISNUMERIC(CHAR(10)), ISNUMERIC(CHAR(13)), ISNUMERIC(CHAR(13)+CHAR(10)), ISNUMERIC(' '), ISNUMERIC(''), ISNUMERIC(CHAR(9)+' '), ISNUMERIC(','), ISNUMERIC(N'\\'), ISNUMERIC(N'€'), ISNUMERIC(N'£'), ISNUMERIC(N'¥'), ISNUMERIC(N'€10');", ordered: true },
+    MegaCase { name: "cast_float_to_short_varchar_232", sql: "SELECT CAST(CAST(123.45 AS FLOAT) AS VARCHAR(4));", ordered: true },
+    MegaCase { name: "cast_float_to_short_char_232", sql: "SELECT CAST(CAST(123.45 AS FLOAT) AS CHAR(4));", ordered: true },
+    MegaCase { name: "cast_float_to_short_nvarchar_8115", sql: "SELECT CAST(CAST(123.45 AS FLOAT) AS NVARCHAR(4));", ordered: true },
+    MegaCase { name: "cast_money_to_short_varchar_234", sql: "SELECT CAST(CAST(123.45 AS MONEY) AS VARCHAR(4));", ordered: true },
+    MegaCase { name: "cast_money_to_short_nvarchar_234", sql: "SELECT CAST(CAST(123.45 AS MONEY) AS NVARCHAR(4));", ordered: true },
+    MegaCase { name: "cast_smallmoney_to_short_varchar_292", sql: "SELECT CAST(CAST(123.45 AS SMALLMONEY) AS VARCHAR(4));", ordered: true },
+    MegaCase { name: "cast_smallmoney_to_short_nvarchar_292", sql: "SELECT CAST(CAST(123.45 AS SMALLMONEY) AS NVARCHAR(4));", ordered: true },
+    MegaCase { name: "xact_abort_off_div0_8134_keeps_committable", sql: "SET XACT_ABORT OFF; BEGIN TRAN; SELECT 1/0; DECLARE @xs INT = XACT_STATE(); ROLLBACK; SELECT @xs;", ordered: true },
+    MegaCase { name: "xact_abort_off_8115_keeps_committable", sql: "SET XACT_ABORT OFF; BEGIN TRAN; SELECT CAST(999999999999 AS INT); DECLARE @xs INT = XACT_STATE(); ROLLBACK; SELECT @xs;", ordered: true },
+    MegaCase { name: "xact_abort_off_220_keeps_committable", sql: "SET XACT_ABORT OFF; BEGIN TRAN; SELECT CAST(300 AS TINYINT); DECLARE @xs INT = XACT_STATE(); ROLLBACK; SELECT @xs;", ordered: true },
+    MegaCase { name: "xact_abort_off_232_keeps_committable", sql: "SET XACT_ABORT OFF; BEGIN TRAN; SELECT CAST(CAST(123.45 AS FLOAT) AS VARCHAR(4)); DECLARE @xs INT = XACT_STATE(); ROLLBACK; SELECT @xs;", ordered: true },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_sql2019_parity_v0386_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "SQL2019 PARITY V0.3.86 MATRIX",
+        LIVE_SWEEP_V0386_PARITY_CASES,
+        "tsql_lite_p_v0386",
+    ));
+}

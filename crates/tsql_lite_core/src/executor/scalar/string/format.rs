@@ -230,22 +230,44 @@ pub(crate) fn eval_isnumeric(
         | Value::Money(_)
         | Value::SmallMoney(_) => true,
         Value::Char(s) | Value::VarChar(s) | Value::NChar(s) | Value::NVarChar(s) => {
-            let t = s.trim();
-            if t.is_empty() {
+            let trimmed_spaces = s.trim_matches(' ');
+            if trimmed_spaces.is_empty() {
                 false
-            } else if matches!(t, "." | "+" | "-" | "$") {
+            } else if trimmed_spaces.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
+                // SQL Server ISNUMERIC returns 1 for CHAR(9)/CHAR(10)/CHAR(13) (and mixes
+                // with spaces), but 0 for '' and ' '.
                 true
             } else {
-                let no_commas = t.replace(',', "");
-                let stripped = no_commas
-                    .trim_start_matches('$')
-                    .trim_start_matches(['+', '-'])
-                    .trim_start_matches('$');
-                !stripped.is_empty()
-                    && (no_commas.parse::<f64>().is_ok()
-                        || no_commas.replace(['d', 'D'], "e").parse::<f64>().is_ok()
-                        || crate::executor::value_ops::coercion::numeric::parse_money_string(t)
-                            .is_ok())
+                let t = s.trim();
+                if matches!(t, "." | "+" | "-" | "," | "\\" | "$" | "€" | "£" | "¥") {
+                    true
+                } else {
+                    let no_commas = t.replace(',', "");
+                    let stripped = no_commas
+                        .trim_start_matches(['$', '€', '£', '¥'])
+                        .trim_start_matches(['+', '-'])
+                        .trim_start_matches(['$', '€', '£', '¥']);
+                    let num_candidate = no_commas
+                        .strip_prefix(['$', '€', '£', '¥'])
+                        .map(|rest| rest.to_string())
+                        .or_else(|| {
+                            no_commas.strip_prefix(['+', '-']).and_then(|after_sign| {
+                                let sign = &no_commas[..1];
+                                after_sign
+                                    .strip_prefix(['$', '€', '£', '¥'])
+                                    .map(|rest| format!("{sign}{rest}"))
+                            })
+                        });
+                    !stripped.is_empty()
+                        && (no_commas.parse::<f64>().is_ok()
+                            || no_commas.replace(['d', 'D'], "e").parse::<f64>().is_ok()
+                            || num_candidate.as_deref().is_some_and(|c| {
+                                c.parse::<f64>().is_ok()
+                                    || c.replace(['d', 'D'], "e").parse::<f64>().is_ok()
+                            })
+                            || crate::executor::value_ops::coercion::numeric::parse_money_string(t)
+                                .is_ok())
+                }
             }
         }
         _ => false,

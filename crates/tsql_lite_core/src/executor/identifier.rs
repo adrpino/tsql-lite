@@ -99,10 +99,11 @@ fn find_column_in_scope(
         };
         if let Some(idx) = col_idx {
             if found.is_some() {
-                return Err(DbError::Execution(format!(
-                    "Ambiguous column name '{}'.",
-                    name
-                )));
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 209,
+                    message: format!("Ambiguous column name '{}'.", name),
+                });
             }
             found = Some((binding, idx));
         }

@@ -445,6 +445,7 @@ fn apply_table_transforms(
     executor: &QueryExecutor<'_>,
     table_ref: &crate::ast::TableRef,
     mut rows: Vec<Vec<ContextTable>>,
+    source_shape: &[ContextTable],
     ctx: &mut ExecutionContext,
 ) -> Result<Vec<Vec<ContextTable>>, DbError> {
     if let Some(pivot) = &table_ref.pivot {
@@ -492,6 +493,7 @@ fn apply_table_transforms(
                 alias: unpivot_alias,
                 source_aliases,
             },
+            source_shape,
             ctx,
         )?;
     }
@@ -531,10 +533,8 @@ fn execute_table_ref_with_predicate(
         ))
     {
         let rows = crate::executor::cte::cte_to_context_rows(cte, &bound.alias);
-        let rows = apply_table_transforms(executor, table_ref, rows, ctx)?;
-        let shape = rows.first().cloned().unwrap_or_else(|| {
-            empty_source_shape(
-                table_ref,
+        let fallback_shape: Vec<ContextTable> =
+            if rows.is_empty() || table_ref.unpivot.is_some() {
                 vec![ContextTable {
                     table: bound.table.clone(),
                     alias: bound.alias.clone(),
@@ -542,9 +542,15 @@ fn execute_table_ref_with_predicate(
                     storage_index: None,
                     source_aliases: Vec::new(),
                 }
-                .null_row()],
-            )
-        });
+                .null_row()]
+            } else {
+                Vec::new()
+            };
+        let rows = apply_table_transforms(executor, table_ref, rows, &fallback_shape, ctx)?;
+        let shape = rows
+            .first()
+            .cloned()
+            .unwrap_or_else(|| empty_source_shape(table_ref, fallback_shape));
         return Ok(FromEval {
             iter: Box::new(ScanIterator::new(rows)),
             shape,
@@ -567,11 +573,8 @@ fn execute_table_ref_with_predicate(
                 }]
             })
             .collect();
-        let rows = apply_table_transforms(executor, table_ref, ctx_rows, ctx)?;
-
-        let shape = rows.first().cloned().unwrap_or_else(|| {
-            empty_source_shape(
-                table_ref,
+        let fallback_shape: Vec<ContextTable> =
+            if ctx_rows.is_empty() || table_ref.unpivot.is_some() {
                 vec![ContextTable {
                     table: bound.table.clone(),
                     alias: bound.alias.clone(),
@@ -579,9 +582,16 @@ fn execute_table_ref_with_predicate(
                     storage_index: None,
                     source_aliases: Vec::new(),
                 }
-                .null_row()],
-            )
-        });
+                .null_row()]
+            } else {
+                Vec::new()
+            };
+        let rows = apply_table_transforms(executor, table_ref, ctx_rows, &fallback_shape, ctx)?;
+
+        let shape = rows
+            .first()
+            .cloned()
+            .unwrap_or_else(|| empty_source_shape(table_ref, fallback_shape));
         return Ok(FromEval {
             iter: Box::new(ScanIterator::new(rows)),
             shape,
@@ -703,7 +713,7 @@ fn execute_table_ref_with_predicate(
         executor.clock,
     )?;
 
-    let rows = apply_table_transforms(executor, table_ref, rows, ctx)?;
+    let rows = apply_table_transforms(executor, table_ref, rows, &base_shape, ctx)?;
 
     let shape = rows
         .first()

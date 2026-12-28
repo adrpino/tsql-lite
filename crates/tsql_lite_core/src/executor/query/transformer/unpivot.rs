@@ -10,13 +10,29 @@ use crate::executor::physical::PhysicalUnpivot;
 pub(crate) fn execute_unpivot(
     rows: Vec<JoinedRow>,
     unpivot: &PhysicalUnpivot,
+    source_shape: &[ContextTable],
     _ctx: &mut ExecutionContext,
 ) -> Result<Vec<JoinedRow>, DbError> {
+    let spec = &unpivot.spec;
+    let schema_row: &[ContextTable] = rows.first().map(Vec::as_slice).unwrap_or(source_shape);
+    if !schema_row.is_empty() {
+        for col_to_unpivot in &spec.column_list {
+            let column_exists = schema_row.iter().any(|ct| {
+                ct.table
+                    .columns
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(col_to_unpivot))
+            });
+            if !column_exists {
+                return Err(DbError::column_not_found(col_to_unpivot));
+            }
+        }
+    }
+
     if rows.is_empty() {
         return Ok(rows);
     }
 
-    let spec = &unpivot.spec;
     let mut result_rows = Vec::new();
     let first_row = &rows[0];
 

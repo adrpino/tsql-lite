@@ -542,10 +542,12 @@ where
             nolock_dirty,
         )
     } else if read_uncommitted_dirty {
+        ctx.session.extras.outer_savepoints.clear();
         execute_dirty_read_without_transaction(state, session_id, workspace_slot, stmt, ctx, clock)
     } else {
+        ctx.session.extras.outer_savepoints.clear();
         let written_tables = collect_write_tables(stmt);
-        if written_tables.is_empty() {
+        let res = if written_tables.is_empty() {
             execute_read_without_transaction(
                 state,
                 session_id,
@@ -575,7 +577,39 @@ where
                 allow_snapshot_isolation,
                 hints_by_table,
             )
+        };
+        if res.is_ok() && tx_manager.active.is_none() && ctx.frame.trancount > 0 {
+            let target_depth = ctx.frame.trancount;
+            let target_xact_state = ctx.frame.xact_state;
+            let root_snap = ctx.frame.script_tx.root_snapshot.take();
+            let _ = transaction_exec::execute_transaction_statement(
+                state,
+                session_id,
+                tx_manager,
+                journal,
+                workspace_slot,
+                ctx,
+                session_options,
+                Statement::Transaction(crate::ast::TransactionStatement::Begin(None)),
+            );
+            tx_manager.depth = target_depth;
+            tx_manager.xact_state = target_xact_state;
+            if let (Some(snap), Some(ws)) = (root_snap, workspace_slot.as_mut()) {
+                let mut sg = state.storage.write();
+                let preserve_ids = std::collections::HashSet::new();
+                let restored = sg.storage.restore_fast_snapshot(&snap, &preserve_ids);
+                if !matches!(restored, Ok(true)) {
+                    if let crate::storage::StorageSnapshot::Tables(tables) = &snap {
+                        for (&tid, rows) in tables {
+                            let _ = sg.storage.replace_table(tid, rows.clone());
+                        }
+                    }
+                }
+                ws.base_storage = sg.storage.clone();
+            }
+            ctx.frame.script_tx.savepoints.clear();
         }
+        res
     }
 }
 
@@ -670,6 +704,16 @@ where
     );
     let acquired_handle = Arc::clone(&rt.acquired_locks);
     ctx.session.extras.row_locks = Some(rt);
+    ctx.session.extras.outer_savepoints = tx_manager
+        .active
+        .as_ref()
+        .map(|tx| {
+            tx.savepoints
+                .iter()
+                .map(|sp| sp.name.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
 
     let out = if read_uncommitted_dirty {
         let (mut dirty_catalog, mut dirty_storage) =

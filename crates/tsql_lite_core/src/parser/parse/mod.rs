@@ -103,6 +103,11 @@ fn parse_statement_inner(parser: &mut Parser) -> ParseResult<Statement> {
         });
     }
 
+    if matches!(parser.peek(), Some(Token::LParen)) {
+        let s = parse_select(parser)?;
+        return Ok(Statement::Dml(DmlStatement::Select(Box::new(s))));
+    }
+
     match parser.peek() {
         Some(Token::Keyword(k)) => match *k {
             Keyword::Select => {

@@ -59,19 +59,24 @@ pub(crate) fn eval_function(
     if is_aggregate_function(upper_str) {
         if let Some(group) = ctx.row.current_group.take() {
             let result = if let Some(ob) = within_group.filter(|v| !v.is_empty()) {
-                let effective = super::aggregates::sort_group_for_within_group(
+                match super::aggregates::sort_group_for_within_group(
                     &group, ob, ctx, catalog, storage, clock,
-                );
-                dispatch_aggregate(
-                    upper_str,
-                    args,
-                    within_group,
-                    &effective,
-                    ctx,
-                    catalog,
-                    storage,
-                    clock,
-                )
+                ) {
+                    Ok(effective) => dispatch_aggregate(
+                        upper_str,
+                        args,
+                        within_group,
+                        &effective,
+                        ctx,
+                        catalog,
+                        storage,
+                        clock,
+                    ),
+                    Err(e) => {
+                        ctx.row.current_group = Some(group);
+                        return Err(e);
+                    }
+                }
             } else {
                 dispatch_aggregate(
                     upper_str,

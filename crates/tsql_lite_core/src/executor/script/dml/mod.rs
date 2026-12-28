@@ -13,6 +13,46 @@ use crate::executor::query::QueryExecutor;
 use crate::executor::result::QueryResult;
 use crate::storage::{Storage, StoredRow};
 
+#[inline(never)]
+fn execute_chained_set_op(
+    qe: &QueryExecutor<'_>,
+    left: QueryResult,
+    right: QueryResult,
+    first_op: crate::ast::SetOpKind,
+    mut extra_tail: Option<Box<crate::ast::SetOpClause>>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<QueryResult, DbError> {
+    let mut pending_terms: Vec<(crate::ast::SetOpKind, QueryResult)> = Vec::new();
+    let mut cur_term = if first_op == crate::ast::SetOpKind::Intersect {
+        crate::executor::engine::execute_set_op(left, right, first_op)?
+    } else {
+        pending_terms.push((first_op, left));
+        right
+    };
+    while let Some(mut next_op) = extra_tail {
+        extra_tail = next_op.right.set_op.take();
+        let branch_res = qe.execute_select(RelationalQuery::from(next_op.right), ctx)?;
+        if next_op.kind == crate::ast::SetOpKind::Intersect {
+            cur_term =
+                crate::executor::engine::execute_set_op(cur_term, branch_res, next_op.kind)?;
+        } else {
+            pending_terms.push((next_op.kind, cur_term));
+            cur_term = branch_res;
+        }
+    }
+    let mut iter = pending_terms.into_iter();
+    if let Some((op0, mut acc)) = iter.next() {
+        let mut prev_op = op0;
+        for (next_op, term) in iter {
+            acc = crate::executor::engine::execute_set_op(acc, term, prev_op)?;
+            prev_op = next_op;
+        }
+        crate::executor::engine::execute_set_op(acc, cur_term, prev_op)
+    } else {
+        Ok(cur_term)
+    }
+}
+
 fn take_leftmost_into_table(stmt: &mut crate::ast::Statement) -> Option<crate::ast::ObjectName> {
     match stmt {
         crate::ast::Statement::Dml(crate::ast::DmlStatement::Select(s)) => s.into_table.take(),
@@ -110,8 +150,8 @@ impl<'a> ScriptExecutor<'a> {
                         trailing_for_json = ex.for_json.take();
                     }
                 }
-                // If `stmt.right` is a Select with a chained `set_op`, detach its tail so we
-                // evaluate all branches strictly left-to-right (e.g. `(A UNION B) EXCEPT C`).
+                // SQL Server set-op precedence: INTERSECT binds tighter than
+                // UNION / UNION ALL / EXCEPT.
                 let mut extra_tail: Option<Box<crate::ast::SetOpClause>> = None;
                 if let crate::ast::Statement::Dml(crate::ast::DmlStatement::Select(ref mut r_sel)) =
                     *stmt.right
@@ -132,23 +172,14 @@ impl<'a> ScriptExecutor<'a> {
 
                 match (left_outcome, right_outcome) {
                     (StmtOutcome::Ok(Some(left)), StmtOutcome::Ok(Some(right))) => {
-                        let mut result =
-                            crate::executor::engine::execute_set_op(left, right, stmt.op)?;
                         let qe = QueryExecutor {
                             catalog: self.catalog as &dyn Catalog,
                             storage: self.storage as &dyn Storage,
                             clock: self.clock,
                         };
-                        while let Some(mut next_op) = extra_tail {
-                            extra_tail = next_op.right.set_op.take();
-                            let branch_res =
-                                qe.execute_select(RelationalQuery::from(next_op.right), ctx)?;
-                            result = crate::executor::engine::execute_set_op(
-                                result,
-                                branch_res,
-                                next_op.kind,
-                            )?;
-                        }
+                        let mut result = execute_chained_set_op(
+                            &qe, left, right, stmt.op, extra_tail, ctx,
+                        )?;
                         if !trailing_order_by.is_empty()
                             || trailing_offset.is_some()
                             || trailing_fetch.is_some()

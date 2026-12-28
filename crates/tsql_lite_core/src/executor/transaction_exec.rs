@@ -69,9 +69,12 @@ where
         }
         Statement::Transaction(TransactionStatement::Commit(_)) => {
             if tx_manager.depth == 0 {
-                return Err(DbError::Execution(
-                    "COMMIT without active transaction".into(),
-                ));
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 3902,
+                    message: "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION."
+                        .to_string(),
+                });
             }
             if tx_manager.xact_state == -1 {
                 return Err(DbError::Custom {
@@ -214,8 +217,12 @@ where
         Statement::Transaction(TransactionStatement::Rollback(savepoint)) => {
             {
                 let tx_id = tx_manager.active.as_ref().map(|tx| tx.id).unwrap_or(0);
-                let workspace = workspace_slot.as_mut().ok_or_else(|| {
-                    DbError::Execution("ROLLBACK without active transaction".into())
+                let workspace = workspace_slot.as_mut().ok_or_else(|| DbError::Custom {
+                    class: 16,
+                    number: 3903,
+                    message:
+                        "The ROLLBACK TRANSACTION request has no corresponding BEGIN TRANSACTION."
+                            .to_string(),
                 })?;
                 // Preserve @table variable definitions and rows across ROLLBACK (SQL Server semantics)
                 let saved_table_vars: Vec<(
@@ -334,8 +341,11 @@ where
         }
         Statement::Transaction(TransactionStatement::Save(name)) => {
             let tx_id = tx_manager.active.as_ref().map(|tx| tx.id).unwrap_or(0);
-            let workspace = workspace_slot.as_ref().ok_or_else(|| {
-                DbError::Execution("SAVE TRANSACTION without active transaction".into())
+            let workspace = workspace_slot.as_ref().ok_or_else(|| DbError::Custom {
+                class: 16,
+                number: 628,
+                message: "Cannot issue SAVE TRANSACTION when there is no active transaction."
+                    .to_string(),
             })?;
             let extra = ctx.create_snapshot(session_options);
             tx_manager.save(name.clone(), &workspace.catalog, &workspace.storage, &extra)?;

@@ -8,6 +8,7 @@ use super::clock::Clock;
 use super::context::ExecutionContext;
 use super::evaluator::eval_expr;
 pub use super::model::Group;
+use super::model::JoinedRow;
 use super::string_norm::normalize_identifier;
 use super::value_ops::{compare_values, SqlHashKey};
 use crate::catalog::Catalog;
@@ -83,6 +84,36 @@ impl AggregateFn {
     }
 }
 
+pub(super) fn expr_has_column_ref(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identifier(name) => !name.starts_with('@'),
+        Expr::QualifiedIdentifier(_) | Expr::Wildcard | Expr::QualifiedWildcard(_) => true,
+        Expr::Binary { left, right, .. } => {
+            expr_has_column_ref(left) || expr_has_column_ref(right)
+        }
+        Expr::Unary { expr: inner, .. }
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::Cast { expr: inner, .. }
+        | Expr::TryCast { expr: inner, .. }
+        | Expr::Convert { expr: inner, .. }
+        | Expr::TryConvert { expr: inner, .. } => expr_has_column_ref(inner),
+        Expr::FunctionCall { args, .. } => args.iter().any(expr_has_column_ref),
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_result,
+        } => {
+            operand.as_deref().is_some_and(expr_has_column_ref)
+                || when_clauses
+                    .iter()
+                    .any(|wc| expr_has_column_ref(&wc.condition) || expr_has_column_ref(&wc.result))
+                || else_result.as_deref().is_some_and(expr_has_column_ref)
+        }
+        _ => false,
+    }
+}
+
 pub fn sort_group_for_within_group(
     group: &Group,
     order_by: &[crate::ast::OrderByExpr],
@@ -90,23 +121,36 @@ pub fn sort_group_for_within_group(
     catalog: &dyn Catalog,
     storage: &dyn Storage,
     clock: &dyn Clock,
-) -> Group {
-    let mut rows = group.rows.clone();
-    rows.sort_by(|a, b| {
+) -> Result<Group, DbError> {
+    if group.rows.is_empty() {
         for item in order_by {
-            let va = eval_expr(&item.expr, a, ctx, catalog, storage, clock).unwrap_or(Value::Null);
-            let vb = eval_expr(&item.expr, b, ctx, catalog, storage, clock).unwrap_or(Value::Null);
-            let ord = compare_values(&va, &vb);
+            if !expr_has_column_ref(&item.expr) {
+                let _ = eval_expr(&item.expr, &[], ctx, catalog, storage, clock)?;
+            }
+        }
+        return Ok(group.clone());
+    }
+    let mut keyed: Vec<(Vec<Value>, JoinedRow)> = Vec::with_capacity(group.rows.len());
+    for row in &group.rows {
+        let mut keys = Vec::with_capacity(order_by.len());
+        for item in order_by {
+            keys.push(eval_expr(&item.expr, row, ctx, catalog, storage, clock)?);
+        }
+        keyed.push((keys, row.clone()));
+    }
+    keyed.sort_by(|(ka, _), (kb, _)| {
+        for (i, item) in order_by.iter().enumerate() {
+            let ord = compare_values(&ka[i], &kb[i]);
             if ord != std::cmp::Ordering::Equal {
                 return if item.asc { ord } else { ord.reverse() };
             }
         }
         std::cmp::Ordering::Equal
     });
-    Group {
+    Ok(Group {
         key: group.key.clone(),
-        rows,
-    }
+        rows: keyed.into_iter().map(|(_, r)| r).collect(),
+    })
 }
 
 pub fn is_aggregate_function(name: &str) -> bool {

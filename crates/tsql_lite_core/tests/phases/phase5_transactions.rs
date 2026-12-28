@@ -101,18 +101,20 @@ fn test_phase5_savepoint_rollback_restores_partial_state() {
 fn test_phase5_commit_without_active_transaction_errors() {
     let engine = Engine::new();
     let err = engine.execute(parse_sql("COMMIT").unwrap()).unwrap_err();
+    assert_eq!(err.number(), 3902);
     assert!(err
         .to_string()
-        .contains("COMMIT without active transaction"));
+        .contains("The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION."));
 }
 
 #[test]
 fn test_phase5_rollback_without_active_transaction_errors() {
     let engine = Engine::new();
     let err = engine.execute(parse_sql("ROLLBACK").unwrap()).unwrap_err();
+    assert_eq!(err.number(), 3903);
     assert!(err
         .to_string()
-        .contains("ROLLBACK without active transaction"));
+        .contains("The ROLLBACK TRANSACTION request has no corresponding BEGIN TRANSACTION."));
 }
 
 #[test]
@@ -282,7 +284,10 @@ fn test_phase5_rollback_unknown_savepoint_errors() {
     let err = engine
         .execute(parse_sql("ROLLBACK TRANSACTION nope").unwrap())
         .unwrap_err();
-    assert!(err.to_string().contains("savepoint 'nope' not found"));
+    assert_eq!(err.number(), 6401);
+    assert!(err
+        .to_string()
+        .contains("Cannot roll back nope. No transaction or savepoint of that name was found."));
 }
 
 #[test]

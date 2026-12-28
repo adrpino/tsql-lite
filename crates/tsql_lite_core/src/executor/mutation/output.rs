@@ -488,6 +488,7 @@ pub fn build_output_result_merge(
     output: &[OutputColumn],
     table: &TableDef,
     merge_rows: &[MergeOutputRow],
+    source_shape_fallback: &[ContextTable],
     ctx: &mut ExecutionContext<'_>,
     catalog: &dyn Catalog,
     storage: &dyn Storage,
@@ -500,7 +501,7 @@ pub fn build_output_result_merge(
     let merge_extra_sample = merge_rows
         .first()
         .map(|r| r.source_row.as_slice())
-        .unwrap_or(&[]);
+        .unwrap_or(source_shape_fallback);
     let expanded = expand_wildcards(output, table, merge_extra_sample)?;
     let columns = build_output_columns(&expanded);
     let has_expr = expanded.iter().any(|c| c.source == OutputSource::Expr);

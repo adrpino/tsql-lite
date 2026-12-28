@@ -76,13 +76,14 @@ impl<'a> WindowExecutor<'a> {
         }
     }
 
-    pub fn execute(
+    pub fn execute_with_shape(
         &self,
         projection: &[SelectItem],
         rows: Vec<JoinedRow>,
+        source_shape: Option<&JoinedRow>,
         ctx: &mut ExecutionContext,
     ) -> Result<super::result::QueryResult, DbError> {
-        self.execute_with_groups(projection, rows, None, ctx)
+        self.execute_with_groups(projection, rows, None, source_shape, ctx)
     }
 
     pub fn execute_grouped(
@@ -92,7 +93,7 @@ impl<'a> WindowExecutor<'a> {
         ctx: &mut ExecutionContext,
     ) -> Result<super::result::QueryResult, DbError> {
         let rep_rows: Vec<JoinedRow> = groups.iter().map(|g| g.rows[0].clone()).collect();
-        self.execute_with_groups(projection, rep_rows, Some(&groups), ctx)
+        self.execute_with_groups(projection, rep_rows, Some(&groups), None, ctx)
     }
 
     fn execute_with_groups(
@@ -100,6 +101,7 @@ impl<'a> WindowExecutor<'a> {
         projection: &[SelectItem],
         rows: Vec<JoinedRow>,
         groups: Option<&[Group]>,
+        source_shape: Option<&JoinedRow>,
         ctx: &mut ExecutionContext,
     ) -> Result<super::result::QueryResult, DbError> {
         let has_window = projection
@@ -349,7 +351,7 @@ impl<'a> WindowExecutor<'a> {
         ctx.row.window_context = None;
 
         let columns: Vec<String> =
-            super::projection::expand_projection_columns(projection, rows.first());
+            super::projection::expand_projection_columns(projection, rows.first().or(source_shape));
 
         let col_count = columns.len();
         let mut column_types = vec![crate::types::DataType::VarChar { max_len: 4000 }; col_count];

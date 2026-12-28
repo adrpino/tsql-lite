@@ -14,6 +14,44 @@ use crate::storage::StoredRow;
 use crate::types::Value;
 
 use super::mdf::{MDF_HEADER_SIZE, MDF_PAGE_SIZE};
+
+#[inline]
+fn read_i16_le(buf: &[u8], off: usize) -> i16 {
+    buf.get(off..off + 2)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, i16::from_le_bytes)
+}
+#[inline]
+fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    buf.get(off..off + 2)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, u16::from_le_bytes)
+}
+#[inline]
+fn read_i32_le(buf: &[u8], off: usize) -> i32 {
+    buf.get(off..off + 4)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, i32::from_le_bytes)
+}
+#[inline]
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    buf.get(off..off + 4)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, u32::from_le_bytes)
+}
+#[inline]
+fn read_i64_le(buf: &[u8], off: usize) -> i64 {
+    buf.get(off..off + 8)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, i64::from_le_bytes)
+}
+#[inline]
+fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    buf.get(off..off + 8)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, u64::from_le_bytes)
+}
+
 use super::mdf_alloc::{
     pfs_fullness_code, MdfFileImage, EXTENT_BITMAP_OFFSET, PFS_ALLOCATED_UNIFORM,
 };
@@ -82,13 +120,13 @@ impl CatalogIdAllocator {
                 }
                 match (obj, idx) {
                     (SYS_SCHOBJS_OBJ, 1) => {
-                        let id = i32::from_le_bytes(pg[off + 4..off + 8].try_into().unwrap());
+                        let id = read_i32_le(pg, off + 4);
                         if id > max_obj_id {
                             max_obj_id = id;
                         }
                     }
                     (SYS_ROWSETS_OBJ, 0) => {
-                        let rsid = u64::from_le_bytes(pg[off + 4..off + 12].try_into().unwrap());
+                        let rsid = read_u64_le(pg, off + 4);
                         if (rsid >> 48) == 0x0100 {
                             let seq = ((rsid >> 16) & 0xFFFF_FFFF) as u32;
                             if seq > max_rs_seq {
@@ -97,7 +135,7 @@ impl CatalogIdAllocator {
                         }
                     }
                     (SYS_ALLOCUNITS_OBJ, 0) => {
-                        let auid = u64::from_le_bytes(pg[off + 4..off + 12].try_into().unwrap());
+                        let auid = read_u64_le(pg, off + 4);
                         if (auid >> 48) == 0x0100 {
                             let au_obj = ((auid >> 16) & 0xFFFF_FFFF) as u32;
                             if au_obj > max_au_obj {
@@ -106,7 +144,7 @@ impl CatalogIdAllocator {
                         }
                     }
                     (SYS_BINOBJS_OBJ, 1) if pg[off + 4] == 0x32 => {
-                        let sid = i32::from_le_bytes(pg[off + 5..off + 9].try_into().unwrap());
+                        let sid = read_i32_le(pg, off + 5);
                         if sid > max_schema_id && sid < 16_000 {
                             max_schema_id = sid;
                         }
@@ -219,7 +257,7 @@ fn read_page_records(page: &[u8; MDF_PAGE_SIZE]) -> Vec<(usize, Vec<u8>)> {
 
     let mut out = Vec::with_capacity(slot_cnt);
     for (i, off) in offs.into_iter().enumerate() {
-        let pos = sorted_offs.binary_search(&off).unwrap();
+        let Ok(pos) = sorted_offs.binary_search(&off) else { continue; };
         let fallback_end = if pos + 1 < sorted_offs.len() {
             sorted_offs[pos + 1]
         } else {
@@ -521,7 +559,7 @@ fn update_sysallocunit_stats(
             if off + SYSALLOCUNITS_FIXED_LEN > MDF_PAGE_SIZE {
                 continue;
             }
-            let auid = u64::from_le_bytes(pg[off + 4..off + 12].try_into().unwrap());
+            let auid = read_u64_le(pg, off + 4);
             if auid == target_auid {
                 if let Some(rp) = new_root_pid {
                     pg[off + SYSALLOCUNITS_PGROOT_OFF..off + SYSALLOCUNITS_PGROOT_OFF + 4]
@@ -529,21 +567,9 @@ fn update_sysallocunit_stats(
                     pg[off + SYSALLOCUNITS_PGROOT_OFF + 4..off + SYSALLOCUNITS_PGROOT_OFF + 6]
                         .copy_from_slice(&1u16.to_le_bytes());
                 }
-                let pcused = i64::from_le_bytes(
-                    pg[off + SYSALLOCUNITS_PCUSED_OFF..off + SYSALLOCUNITS_PCUSED_OFF + 8]
-                        .try_into()
-                        .unwrap(),
-                ) + delta_used;
-                let pcdata = i64::from_le_bytes(
-                    pg[off + SYSALLOCUNITS_PCDATA_OFF..off + SYSALLOCUNITS_PCDATA_OFF + 8]
-                        .try_into()
-                        .unwrap(),
-                ) + delta_data;
-                let pcres = i64::from_le_bytes(
-                    pg[off + SYSALLOCUNITS_PCRESERVED_OFF..off + SYSALLOCUNITS_PCRESERVED_OFF + 8]
-                        .try_into()
-                        .unwrap(),
-                ) + delta_reserved;
+                let pcused = read_i64_le(pg, off + SYSALLOCUNITS_PCUSED_OFF) + delta_used;
+                let pcdata = read_i64_le(pg, off + SYSALLOCUNITS_PCDATA_OFF) + delta_data;
+                let pcres = read_i64_le(pg, off + SYSALLOCUNITS_PCRESERVED_OFF) + delta_reserved;
                 pg[off + SYSALLOCUNITS_PCUSED_OFF..off + SYSALLOCUNITS_PCUSED_OFF + 8]
                     .copy_from_slice(&pcused.to_le_bytes());
                 pg[off + SYSALLOCUNITS_PCDATA_OFF..off + SYSALLOCUNITS_PCDATA_OFF + 8]
@@ -611,11 +637,11 @@ fn split_btree_leaf_and_insert(
 ) -> Result<(), String> {
     let template_hdr: [u8; MDF_HEADER_SIZE] = image.pages[left_pid][..MDF_HEADER_SIZE]
         .try_into()
-        .unwrap();
-    let old_prev_pid = u32::from_le_bytes(template_hdr[8..12].try_into().unwrap());
-    let old_prev_fid = u16::from_le_bytes(template_hdr[12..14].try_into().unwrap());
-    let old_next_pid = u32::from_le_bytes(template_hdr[16..20].try_into().unwrap());
-    let old_next_fid = u16::from_le_bytes(template_hdr[20..22].try_into().unwrap());
+        .map_err(|_| "truncated MDF page header".to_string())?;
+    let old_prev_pid = read_u32_le(&template_hdr, 8);
+    let old_prev_fid = read_u16_le(&template_hdr, 12);
+    let old_next_pid = read_u32_le(&template_hdr, 16);
+    let old_next_fid = read_u16_le(&template_hdr, 20);
 
     let mut all_recs: Vec<Vec<u8>> = read_page_records(&image.pages[left_pid])
         .into_iter()
@@ -682,7 +708,7 @@ fn split_btree_leaf_and_insert(
             .iter()
             .position(|(_, r)| {
                 r.len() >= child_off + 4
-                    && u32::from_le_bytes(r[child_off..child_off + 4].try_into().unwrap())
+                    && read_u32_le(r, child_off)
                         == left_pid as u32
             })
             .map(|pos| pos + 1)
@@ -1163,18 +1189,18 @@ fn insert_syssingleobjref(
     let ref_rec = encode_syssingleobjref(class, depid, depsubid, indepid, indepsubid);
     insert_into_btree_leaf(image, SYS_SINGLEOBJREFS_OBJ, 1, 1, &ref_rec, |r| {
         let cls = r[4];
-        let dep = i32::from_le_bytes(r[5..9].try_into().unwrap());
-        let depsub = i32::from_le_bytes(r[9..13].try_into().unwrap());
+        let dep = read_i32_le(r, 5);
+        let depsub = read_i32_le(r, 9);
         (dep, cls, depsub)
     })?;
 
     let ref_nc = encode_syssingleobjref_nc(class, depid, depsubid, indepid, indepsubid);
     insert_into_btree_leaf(image, SYS_SINGLEOBJREFS_OBJ, 2, 2, &ref_nc, |r| {
-        let indep = i32::from_le_bytes(r[1..5].try_into().unwrap());
+        let indep = read_i32_le(r, 1);
         let cls = r[5];
-        let indepsub = i32::from_le_bytes(r[6..10].try_into().unwrap());
-        let dep = i32::from_le_bytes(r[10..14].try_into().unwrap());
-        let depsub = i32::from_le_bytes(r[14..18].try_into().unwrap());
+        let indepsub = read_i32_le(r, 6);
+        let dep = read_i32_le(r, 10);
+        let depsub = read_i32_le(r, 14);
         (indep, cls, indepsub, dep, depsub)
     })
 }
@@ -1249,13 +1275,13 @@ pub fn inject_custom_schema(
 
     let bin_rec = encode_sysbinobj_schema(schema_id, schema_name);
     insert_into_btree_leaf(image, SYS_BINOBJS_OBJ, 1, 1, &bin_rec, |r| {
-        (r[4], i32::from_le_bytes(r[5..9].try_into().unwrap()))
+        (r[4], read_i32_le(r, 5))
     })?;
 
     let bin_nc = encode_sysbinobj_nc(schema_id, schema_name);
     insert_into_btree_leaf(image, SYS_BINOBJS_OBJ, 2, 2, &bin_nc, |r| {
         let cls = r[1];
-        let id = i32::from_le_bytes(r[2..6].try_into().unwrap());
+        let id = read_i32_le(r, 2);
         let name = extract_nc_varcol0_lower(r, 6);
         (name, cls, id)
     })?;
@@ -1290,31 +1316,31 @@ fn insert_sysschobj_indexes(
     name: &str,
 ) -> Result<(), String> {
     insert_into_btree_leaf(image, SYS_SCHOBJS_OBJ, 1, 1, sch_rec, |r| {
-        i32::from_le_bytes(r[4..8].try_into().unwrap())
+        read_i32_le(r, 4)
     })?;
 
     let nc1 = encode_sysschobj_nc1(nsid, obj_id, name);
     insert_into_btree_leaf(image, SYS_SCHOBJS_OBJ, 2, 2, &nc1, |r| {
         let nsclass = r[1];
-        let n = i32::from_le_bytes(r[2..6].try_into().unwrap());
+        let n = read_i32_le(r, 2);
         let nm = extract_nc_varcol0_lower(r, 10);
         (nsclass, n, nm)
     })?;
 
     let nc2 = encode_sysschobj_nc2(nsid, obj_id, name);
     insert_into_btree_leaf(image, SYS_SCHOBJS_OBJ, 3, 2, &nc2, |r| {
-        let n = i32::from_le_bytes(r[1..5].try_into().unwrap());
+        let n = read_i32_le(r, 1);
         let nsclass = r[5];
-        let id = i32::from_le_bytes(r[6..10].try_into().unwrap());
+        let id = read_i32_le(r, 6);
         let nm = extract_nc_varcol0_lower(r, 10);
         (nm, n, nsclass, id)
     })?;
 
     let nc3 = encode_sysschobj_nc3(pid, obj_id);
     insert_into_btree_leaf(image, SYS_SCHOBJS_OBJ, 4, 2, &nc3, |r| {
-        let p = i32::from_le_bytes(r[1..5].try_into().unwrap());
+        let p = read_i32_le(r, 1);
         let pclass = r[5];
-        let id = i32::from_le_bytes(r[6..10].try_into().unwrap());
+        let id = read_i32_le(r, 6);
         (p, pclass, id)
     })
 }
@@ -1338,16 +1364,16 @@ fn insert_syscolpar_indexes(
         lay,
     );
     insert_into_btree_leaf(image, SYS_COLPARS_OBJ, 1, 1, &cp, |r| {
-        let tid = i32::from_le_bytes(r[4..8].try_into().unwrap());
-        let num = i16::from_le_bytes(r[8..10].try_into().unwrap());
-        let cid = i32::from_le_bytes(r[10..14].try_into().unwrap());
+        let tid = read_i32_le(r, 4);
+        let num = read_i16_le(r, 8);
+        let cid = read_i32_le(r, 10);
         (tid, num, cid)
     })?;
 
     let cp_nc = encode_syscolpar_nc(obj_id, lay.colid, &col.name);
     insert_into_btree_leaf(image, SYS_COLPARS_OBJ, 2, 2, &cp_nc, |r| {
-        let tid = i32::from_le_bytes(r[1..5].try_into().unwrap());
-        let num = i16::from_le_bytes(r[5..7].try_into().unwrap());
+        let tid = read_i32_le(r, 1);
+        let num = read_i16_le(r, 5);
         let nm = extract_nc_varcol0_lower(r, 14);
         (tid, num, nm)
     })
@@ -1362,9 +1388,9 @@ fn insert_sysobjvalue_sql(
     let ov_rec = encode_sysobjvalue_sql(obj_id, subobjid, definition_sql);
     insert_into_btree_leaf(image, SYS_OBJVALUES_OBJ, 1, 1, &ov_rec, |r| {
         let vc = r[4];
-        let oid = i32::from_le_bytes(r[5..9].try_into().unwrap());
-        let sub = i32::from_le_bytes(r[9..13].try_into().unwrap());
-        let vnum = i32::from_le_bytes(r[13..17].try_into().unwrap());
+        let oid = read_i32_le(r, 5);
+        let sub = read_i32_le(r, 9);
+        let vnum = read_i32_le(r, 13);
         (vc, oid, sub, vnum)
     })
 }
@@ -1380,15 +1406,15 @@ fn insert_sysidxstat(
 ) -> Result<(), String> {
     let is_rec = encode_sysidxstat_named(obj_id, indid, status, idx_type, rowset_id, name);
     insert_into_btree_leaf(image, SYS_IDXSTATS_OBJ, 1, 1, &is_rec, |r| {
-        let tid = i32::from_le_bytes(r[4..8].try_into().unwrap());
-        let iid = i32::from_le_bytes(r[8..12].try_into().unwrap());
+        let tid = read_i32_le(r, 4);
+        let iid = read_i32_le(r, 8);
         (tid, iid)
     })?;
 
     let is_nc = encode_sysidxstat_nc(obj_id, indid, name);
     insert_into_btree_leaf(image, SYS_IDXSTATS_OBJ, 2, 2, &is_nc, |r| {
-        let tid = i32::from_le_bytes(r[1..5].try_into().unwrap());
-        let iid = i32::from_le_bytes(r[5..9].try_into().unwrap());
+        let tid = read_i32_le(r, 1);
+        let iid = read_i32_le(r, 5);
         let is_null_name = (r[0] & 0x20) == 0;
         let nm = if is_null_name {
             None
@@ -1408,18 +1434,18 @@ fn insert_sysiscol(
 ) -> Result<(), String> {
     let rec = encode_sysiscol_rec(obj_id, indid, subid, colid);
     insert_into_btree_leaf(image, SYS_ISCOLS_OBJ, 1, 1, &rec, |r| {
-        let tid = i32::from_le_bytes(r[4..8].try_into().unwrap());
-        let iid = i32::from_le_bytes(r[8..12].try_into().unwrap());
-        let sid = i32::from_le_bytes(r[12..16].try_into().unwrap());
+        let tid = read_i32_le(r, 4);
+        let iid = read_i32_le(r, 8);
+        let sid = read_i32_le(r, 12);
         (tid, iid, sid)
     })?;
 
     let nc = encode_sysiscol_nc_rec(obj_id, colid, subid, indid);
     insert_into_btree_leaf(image, SYS_ISCOLS_OBJ, 2, 2, &nc, |r| {
-        let tid = i32::from_le_bytes(r[1..5].try_into().unwrap());
-        let cid = i32::from_le_bytes(r[5..9].try_into().unwrap());
-        let sid = i32::from_le_bytes(r[9..13].try_into().unwrap());
-        let iid = i32::from_le_bytes(r[13..17].try_into().unwrap());
+        let tid = read_i32_le(r, 1);
+        let cid = read_i32_le(r, 5);
+        let sid = read_i32_le(r, 9);
+        let iid = read_i32_le(r, 13);
         (tid, cid, sid, iid)
     })
 }
@@ -1867,7 +1893,7 @@ pub fn inject_user_table_with_indexes(
             bt.min_int_len,
         );
         insert_into_btree_leaf(image, SYS_ROWSETS_OBJ, 0, 1, &rs_rec, |r| {
-            i64::from_le_bytes(r[4..12].try_into().unwrap())
+            read_i64_le(r, 4)
         })?;
         let au_rec = encode_sysallocunit(
             auid,
@@ -1881,13 +1907,13 @@ pub fn inject_user_table_with_indexes(
             pcreserved,
         );
         insert_into_btree_leaf(image, SYS_ALLOCUNITS_OBJ, 0, 1, &au_rec, |r| {
-            u64::from_le_bytes(r[4..12].try_into().unwrap())
+            read_u64_le(r, 4)
         })?;
         let au_nc = encode_sysallocunit_nc(rowset_id, 1, auid);
         insert_into_btree_leaf(image, SYS_ALLOCUNITS_OBJ, 2, 2, &au_nc, |r| {
-            let owner = i64::from_le_bytes(r[1..9].try_into().unwrap());
+            let owner = read_i64_le(r, 1);
             let typ = r[9];
-            let a = u64::from_le_bytes(r[10..18].try_into().unwrap());
+            let a = read_u64_le(r, 10);
             (owner, typ, a)
         })?;
 
@@ -1932,7 +1958,7 @@ pub fn inject_user_table_with_indexes(
             0,
         );
         insert_into_btree_leaf(image, SYS_ROWSETS_OBJ, 0, 1, &rs_rec, |r| {
-            i64::from_le_bytes(r[4..12].try_into().unwrap())
+            read_i64_le(r, 4)
         })?;
         let au_rec = encode_sysallocunit(
             auid,
@@ -1946,13 +1972,13 @@ pub fn inject_user_table_with_indexes(
             pcreserved,
         );
         insert_into_btree_leaf(image, SYS_ALLOCUNITS_OBJ, 0, 1, &au_rec, |r| {
-            u64::from_le_bytes(r[4..12].try_into().unwrap())
+            read_u64_le(r, 4)
         })?;
         let au_nc = encode_sysallocunit_nc(rowset_id, 1, auid);
         insert_into_btree_leaf(image, SYS_ALLOCUNITS_OBJ, 2, 2, &au_nc, |r| {
-            let owner = i64::from_le_bytes(r[1..9].try_into().unwrap());
+            let owner = read_i64_le(r, 1);
             let typ = r[9];
-            let a = u64::from_le_bytes(r[10..18].try_into().unwrap());
+            let a = read_u64_le(r, 10);
             (owner, typ, a)
         })?;
     }
@@ -2065,8 +2091,8 @@ pub fn inject_user_table_with_indexes(
             lay.bit_pos,
         );
         insert_into_btree_leaf(image, SYS_RSCOLS_OBJ, 0, 1, &rsc, |r| {
-            let rs = i64::from_le_bytes(r[4..12].try_into().unwrap());
-            let hbcolid = i32::from_le_bytes(r[16..20].try_into().unwrap());
+            let rs = read_i64_le(r, 4);
+            let hbcolid = read_i32_le(r, 16);
             (rs, hbcolid)
         })?;
     }
@@ -2113,13 +2139,13 @@ pub fn inject_user_table_with_indexes(
             lob_res,
         );
         insert_into_btree_leaf(image, SYS_ALLOCUNITS_OBJ, 0, 1, &lob_rec, |r| {
-            u64::from_le_bytes(r[4..12].try_into().unwrap())
+            read_u64_le(r, 4)
         })?;
         let lob_nc = encode_sysallocunit_nc(rowset_id, 2, lob_auid);
         insert_into_btree_leaf(image, SYS_ALLOCUNITS_OBJ, 2, 2, &lob_nc, |r| {
-            let owner = i64::from_le_bytes(r[1..9].try_into().unwrap());
+            let owner = read_i64_le(r, 1);
             let typ = r[9];
-            let a = u64::from_le_bytes(r[10..18].try_into().unwrap());
+            let a = read_u64_le(r, 10);
             (owner, typ, a)
         })?;
     }
@@ -2240,7 +2266,7 @@ pub fn inject_user_table_with_indexes(
             bt.min_int_len,
         );
         insert_into_btree_leaf(image, SYS_ROWSETS_OBJ, 0, 1, &rs_rec, |r| {
-            i64::from_le_bytes(r[4..12].try_into().unwrap())
+            read_i64_le(r, 4)
         })?;
 
         let nc_pcused = (bt.total_page_count + 1) as i64;
@@ -2257,13 +2283,13 @@ pub fn inject_user_table_with_indexes(
             nc_pcreserved,
         );
         insert_into_btree_leaf(image, SYS_ALLOCUNITS_OBJ, 0, 1, &au_rec, |r| {
-            u64::from_le_bytes(r[4..12].try_into().unwrap())
+            read_u64_le(r, 4)
         })?;
         let au_nc = encode_sysallocunit_nc(nc_rsid, 1, nc_auid);
         insert_into_btree_leaf(image, SYS_ALLOCUNITS_OBJ, 2, 2, &au_nc, |r| {
-            let owner = i64::from_le_bytes(r[1..9].try_into().unwrap());
+            let owner = read_i64_le(r, 1);
             let typ = r[9];
-            let a = u64::from_le_bytes(r[10..18].try_into().unwrap());
+            let a = read_u64_le(r, 10);
             (owner, typ, a)
         })?;
 
@@ -2292,8 +2318,8 @@ pub fn inject_user_table_with_indexes(
                 lay.bit_pos,
             );
             insert_into_btree_leaf(image, SYS_RSCOLS_OBJ, 0, 1, &rsc, |r| {
-                let rs = i64::from_le_bytes(r[4..12].try_into().unwrap());
-                let hbcolid = i32::from_le_bytes(r[16..20].try_into().unwrap());
+                let rs = read_i64_le(r, 4);
+                let hbcolid = read_i32_le(r, 16);
                 (rs, hbcolid)
             })?;
         }
@@ -2496,9 +2522,9 @@ mod tests {
         let mqci_pos = ref_bytes.windows(4).rposition(|w| w == b"SCIN").unwrap();
         let scin = &ref_bytes[mqci_pos..];
         let read_lsn = |off: usize| SqlLsn {
-            vlf: u32::from_le_bytes(scin[off..off + 4].try_into().unwrap()),
-            blk: u32::from_le_bytes(scin[off + 4..off + 8].try_into().unwrap()),
-            slot: u16::from_le_bytes(scin[off + 8..off + 10].try_into().unwrap()),
+            vlf: read_u32_le(scin, off),
+            blk: read_u32_le(scin, off + 4),
+            slot: read_u16_le(scin, off + 8),
         };
         let binding_id = Uuid::from_bytes_le(scin[0x7C..0x8C].try_into().unwrap());
         let recovery_fork_id = Uuid::from_bytes_le(scin[0x9C..0xAC].try_into().unwrap());
@@ -2506,7 +2532,7 @@ mod tests {
         let mut o = 0usize;
         while o + 8 <= scin.len() {
             let tag = &scin[o..o + 4];
-            let l = u32::from_le_bytes(scin[o + 4..o + 8].try_into().unwrap()) as usize;
+            let l = read_u32_le(scin, o + 4) as usize;
             if tag == b"SFIN" {
                 sfin_guids.push(Uuid::from_bytes_le(scin[o + 0xBA..o + 0xCA].try_into().unwrap()));
             }
@@ -2516,12 +2542,12 @@ mod tests {
             o += l;
         }
         let mqtl_hdr_pos = ref_bytes.windows(4).position(|w| w == b"MQTL").unwrap();
-        let mqtl_len = u64::from_le_bytes(ref_bytes[mqtl_hdr_pos + 8..mqtl_hdr_pos + 16].try_into().unwrap()) as usize;
+        let mqtl_len = read_u64_le(&ref_bytes, mqtl_hdr_pos + 8) as usize;
         let log_payload = ref_bytes[mqtl_hdr_pos + 22 + 2..mqtl_hdr_pos + 22 + mqtl_len].to_vec();
         let mstl_pos = ref_bytes.windows(4).position(|w| w == b"MSTL").unwrap();
-        let active_start = u64::from_le_bytes(ref_bytes[mstl_pos + 0x3C..mstl_pos + 0x44].try_into().unwrap());
-        let active_end = u64::from_le_bytes(ref_bytes[mstl_pos + 0x44..mstl_pos + 0x4C].try_into().unwrap());
-        let vlf_seq = u32::from_le_bytes(ref_bytes[mstl_pos + 0x5C..mstl_pos + 0x60].try_into().unwrap());
+        let active_start = read_u64_le(&ref_bytes, mstl_pos + 0x3C);
+        let active_end = read_u64_le(&ref_bytes, mstl_pos + 0x44);
+        let vlf_seq = read_u32_le(&ref_bytes, mstl_pos + 0x5C);
 
         let now = NaiveDateTime::new(
             NaiveDate::from_ymd_opt(2026, 12, 16).unwrap(),
@@ -2797,9 +2823,9 @@ mod tests {
         let mqci_pos = ref_bytes.windows(4).rposition(|w| w == b"SCIN").unwrap();
         let scin = &ref_bytes[mqci_pos..];
         let read_lsn = |off: usize| SqlLsn {
-            vlf: u32::from_le_bytes(scin[off..off + 4].try_into().unwrap()),
-            blk: u32::from_le_bytes(scin[off + 4..off + 8].try_into().unwrap()),
-            slot: u16::from_le_bytes(scin[off + 8..off + 10].try_into().unwrap()),
+            vlf: read_u32_le(scin, off),
+            blk: read_u32_le(scin, off + 4),
+            slot: read_u16_le(scin, off + 8),
         };
         let binding_id = Uuid::from_bytes_le(scin[0x7C..0x8C].try_into().unwrap());
         let recovery_fork_id = Uuid::from_bytes_le(scin[0x9C..0xAC].try_into().unwrap());
@@ -2807,7 +2833,7 @@ mod tests {
         let mut o = 0usize;
         while o + 8 <= scin.len() {
             let tag = &scin[o..o + 4];
-            let l = u32::from_le_bytes(scin[o + 4..o + 8].try_into().unwrap()) as usize;
+            let l = read_u32_le(scin, o + 4) as usize;
             if tag == b"SFIN" {
                 sfin_guids.push(Uuid::from_bytes_le(scin[o + 0xBA..o + 0xCA].try_into().unwrap()));
             }
@@ -2817,12 +2843,12 @@ mod tests {
             o += l;
         }
         let mqtl_hdr_pos = ref_bytes.windows(4).position(|w| w == b"MQTL").unwrap();
-        let mqtl_len = u64::from_le_bytes(ref_bytes[mqtl_hdr_pos + 8..mqtl_hdr_pos + 16].try_into().unwrap()) as usize;
+        let mqtl_len = read_u64_le(&ref_bytes, mqtl_hdr_pos + 8) as usize;
         let log_payload = ref_bytes[mqtl_hdr_pos + 22 + 2..mqtl_hdr_pos + 22 + mqtl_len].to_vec();
         let mstl_pos = ref_bytes.windows(4).position(|w| w == b"MSTL").unwrap();
-        let active_start = u64::from_le_bytes(ref_bytes[mstl_pos + 0x3C..mstl_pos + 0x44].try_into().unwrap());
-        let active_end = u64::from_le_bytes(ref_bytes[mstl_pos + 0x44..mstl_pos + 0x4C].try_into().unwrap());
-        let vlf_seq = u32::from_le_bytes(ref_bytes[mstl_pos + 0x5C..mstl_pos + 0x60].try_into().unwrap());
+        let active_start = read_u64_le(&ref_bytes, mstl_pos + 0x3C);
+        let active_end = read_u64_le(&ref_bytes, mstl_pos + 0x44);
+        let vlf_seq = read_u32_le(&ref_bytes, mstl_pos + 0x5C);
 
         let now = NaiveDateTime::new(
             NaiveDate::from_ymd_opt(2026, 12, 16).unwrap(),
@@ -3041,9 +3067,9 @@ mod tests {
         let (rec, lvl, pmin) = build_system_root_record(SYS_RSCOLS_OBJ, 0, false, &rsc, 42).unwrap();
         assert_eq!(lvl, 1);
         assert_eq!(pmin, 19);
-        assert_eq!(u64::from_le_bytes(rec[1..9].try_into().unwrap()), 0xABCD_0000_0001);
-        assert_eq!(i32::from_le_bytes(rec[9..13].try_into().unwrap()), 7);
-        assert_eq!(u32::from_le_bytes(rec[13..17].try_into().unwrap()), 42);
+        assert_eq!(read_u64_le(&rec, 1), 0xABCD_0000_0001);
+        assert_eq!(read_i32_le(&rec, 9), 7);
+        assert_eq!(read_u32_le(&rec, 13), 42);
 
         // obj=41 idx=1 (syscolpars clustered) extracts 10-byte key at 4..14, level 0, pmin 17
         let mut cp = vec![0u8; 40];
@@ -3055,7 +3081,7 @@ mod tests {
         assert_eq!(lvl2, 0);
         assert_eq!(pmin2, 17);
         assert_eq!(&rec2[1..11], &cp[4..14]);
-        assert_eq!(u32::from_le_bytes(rec2[11..15].try_into().unwrap()), 88);
+        assert_eq!(read_u32_le(&rec2, 11), 88);
 
         // Unknown system index returns descriptive Err
         assert!(build_system_root_record(9999, 1, false, &cp, 1).is_err());
@@ -3105,19 +3131,19 @@ mod tests {
                 for s in 0..slot_cnt {
                     let sp = MDF_PAGE_SIZE - 2 * (s + 1);
                     let off = u16::from_le_bytes([pg[sp], pg[sp + 1]]) as usize;
-                    let auid = u64::from_le_bytes(pg[off + 4..off + 12].try_into().unwrap());
+                    let auid = read_u64_le(pg, off + 4);
                     if auid == target_auid {
                         // True SQL Server sys.sysallocunits fixed layout:
                         // pgfirst: 27..33 (pid 27..31, fid 31..33)
                         // pgroot: 33..39 (pid 33..37, fid 37..39)
                         // pgfirstiam: 39..45 (pid 39..43, fid 43..45)
                         // pcused: 45..53, pcdata: 53..61, pcreserved: 61..69
-                        let pgfirst_fid = u16::from_le_bytes(pg[off + 31..off + 33].try_into().unwrap());
-                        let pgroot_fid = u16::from_le_bytes(pg[off + 37..off + 39].try_into().unwrap());
-                        let pgiam_fid = u16::from_le_bytes(pg[off + 43..off + 45].try_into().unwrap());
-                        let pcused = i64::from_le_bytes(pg[off + 45..off + 53].try_into().unwrap());
-                        let pcdata = i64::from_le_bytes(pg[off + 53..off + 61].try_into().unwrap());
-                        let pcres = i64::from_le_bytes(pg[off + 61..off + 69].try_into().unwrap());
+                        let pgfirst_fid = read_u16_le(pg, off + 31);
+                        let pgroot_fid = read_u16_le(pg, off + 37);
+                        let pgiam_fid = read_u16_le(pg, off + 43);
+                        let pcused = read_i64_le(pg, off + 45);
+                        let pcdata = read_i64_le(pg, off + 53);
+                        let pcres = read_i64_le(pg, off + 61);
                         return (pgfirst_fid, pgroot_fid, pgiam_fid, pcused, pcdata, pcres);
                     }
                 }

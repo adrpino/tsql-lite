@@ -68,6 +68,12 @@ impl<'a> MutationExecutor<'a> {
         table_id: u32,
         ctx: &super::context::ExecutionContext<'_>,
     ) {
+        if ctx.frame.trancount > 0 && ctx.frame.xact_state == -1 {
+            // SQL Server 2019: an unhandled error inside a trigger while an outer transaction
+            // is active dooms the transaction (XACT_STATE() = -1) without immediately rolling
+            // back the triggering statement; changes remain visible until explicit ROLLBACK.
+            return;
+        }
         if let Some(snap) = snap {
             let preserve_ids: std::collections::HashSet<u32> = ctx
                 .session
@@ -301,7 +307,13 @@ impl<'a> MutationExecutor<'a> {
                 }
 
                 let rolled_back_in_trigger = trigger_ctx.frame.script_tx.rolled_back;
-                res?;
+                let res_err = res.err();
+                if let Some(e) = res_err {
+                    if !rolled_back_in_trigger && e.number() != 3609 && outer_trancount > 0 {
+                        ctx.frame.xact_state = -1;
+                    }
+                    return Err(e);
+                }
                 if rolled_back_in_trigger {
                     ctx.frame.trancount = 0;
                     ctx.frame.xact_state = 0;

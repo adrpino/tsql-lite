@@ -5792,6 +5792,117 @@ const TRIGGER_SEMANTICS_CASES: &[MegaCase] = &[
               END CATCH;",
         ordered: true,
     },
+    MegaCase {
+        name: "trigger_insert_throw_in_tx_dooms_and_rolls_back_on_rollback",
+        sql: "CREATE TABLE dbo.T7 (Id INT, V INT);
+              CREATE TABLE dbo.T7Outer (Id INT);
+              GO
+              CREATE TRIGGER TR_T7 ON dbo.T7 AFTER INSERT AS BEGIN
+                  IF EXISTS (SELECT 1 FROM inserted WHERE V < 0)
+                      THROW 50002, 'neg', 1;
+              END;
+              GO
+              BEGIN TRAN;
+              INSERT INTO dbo.T7Outer VALUES (1);
+              BEGIN TRY
+                  INSERT INTO dbo.T7 VALUES (1, -1);
+              END TRY
+              BEGIN CATCH
+                  IF XACT_STATE() = -1 AND @@TRANCOUNT = 1 AND (SELECT COUNT(*) FROM dbo.T7) = 1 AND (SELECT COUNT(*) FROM dbo.T7Outer) = 1 AND ERROR_NUMBER() = 50002
+                      ROLLBACK TRAN;
+              END CATCH;
+              SELECT @@TRANCOUNT, (SELECT COUNT(*) FROM dbo.T7), (SELECT COUNT(*) FROM dbo.T7Outer);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_insert_throw_autocommit_rolls_back_immediately",
+        sql: "CREATE TABLE dbo.T7A (Id INT, V INT);
+              GO
+              CREATE TRIGGER TR_T7A ON dbo.T7A AFTER INSERT AS BEGIN
+                  IF EXISTS (SELECT 1 FROM inserted WHERE V < 0)
+                      THROW 50002, 'neg', 1;
+              END;
+              GO
+              BEGIN TRY
+                  INSERT INTO dbo.T7A VALUES (2, -1);
+                  SELECT -1, -1, -1;
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER(), @@TRANCOUNT, (SELECT COUNT(*) FROM dbo.T7A);
+              END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_update_throw_in_tx_dooms_until_rollback",
+        sql: "CREATE TABLE dbo.T7U (Id INT, V INT);
+              INSERT INTO dbo.T7U VALUES (10, 100);
+              GO
+              CREATE TRIGGER TR_T7U ON dbo.T7U AFTER UPDATE AS BEGIN
+                  IF EXISTS (SELECT 1 FROM inserted WHERE V = -99)
+                      THROW 50003, 'bad upd', 1;
+              END;
+              GO
+              DECLARE @res TABLE (Err INT, Xs INT, CatchV INT);
+              BEGIN TRAN;
+              BEGIN TRY
+                  UPDATE dbo.T7U SET V = -99 WHERE Id = 10;
+              END TRY
+              BEGIN CATCH
+                  INSERT INTO @res SELECT ERROR_NUMBER(), XACT_STATE(), V FROM dbo.T7U WHERE Id = 10;
+              END CATCH;
+              IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+              SELECT r.Err, r.Xs, r.CatchV, (SELECT V FROM dbo.T7U WHERE Id = 10) FROM @res r;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_delete_throw_in_tx_dooms_until_rollback",
+        sql: "CREATE TABLE dbo.T7D (Id INT, V INT);
+              INSERT INTO dbo.T7D VALUES (20, 77);
+              GO
+              CREATE TRIGGER TR_T7D ON dbo.T7D AFTER DELETE AS BEGIN
+                  IF EXISTS (SELECT 1 FROM deleted WHERE V = 77)
+                      THROW 50004, 'bad del', 1;
+              END;
+              GO
+              DECLARE @res TABLE (Err INT, Xs INT, CatchCnt INT);
+              BEGIN TRAN;
+              BEGIN TRY
+                  DELETE FROM dbo.T7D WHERE Id = 20;
+              END TRY
+              BEGIN CATCH
+                  INSERT INTO @res SELECT ERROR_NUMBER(), XACT_STATE(), (SELECT COUNT(*) FROM dbo.T7D WHERE Id = 20);
+              END CATCH;
+              IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+              SELECT r.Err, r.Xs, r.CatchCnt, (SELECT COUNT(*) FROM dbo.T7D WHERE Id = 20) FROM @res r;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_throw_in_tx_commit_fails_msg_3930",
+        sql: "CREATE TABLE dbo.T7C (Id INT, V INT);
+              INSERT INTO dbo.T7C VALUES (20, 77);
+              GO
+              CREATE TRIGGER TR_T7C ON dbo.T7C AFTER DELETE AS BEGIN
+                  IF EXISTS (SELECT 1 FROM deleted WHERE V = 77)
+                      THROW 50004, 'bad del', 1;
+              END;
+              GO
+              DECLARE @res TABLE (CErr INT, Xs INT);
+              BEGIN TRAN;
+              BEGIN TRY
+                  DELETE FROM dbo.T7C WHERE Id = 20;
+              END TRY
+              BEGIN CATCH
+                  BEGIN TRY
+                      COMMIT TRAN;
+                  END TRY
+                  BEGIN CATCH
+                      INSERT INTO @res VALUES (ERROR_NUMBER(), XACT_STATE());
+                  END CATCH;
+              END CATCH;
+              IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+              SELECT CErr, Xs FROM @res;",
+        ordered: true,
+    },
 ];
 
 #[test]

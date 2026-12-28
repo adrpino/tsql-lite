@@ -681,6 +681,16 @@ pub(crate) fn eval_datefromparts(
     Ok(Value::Date(date))
 }
 
+fn invalid_fromparts_err(type_name: &str) -> DbError {
+    DbError::Custom {
+        class: 16,
+        number: 289,
+        message: format!(
+            "Cannot construct data type {type_name}, some of the arguments have values which are not valid."
+        ),
+    }
+}
+
 pub(crate) fn eval_datetimefromparts(
     args: &[Expr],
     row: &[ContextTable],
@@ -703,12 +713,10 @@ pub(crate) fn eval_datetimefromparts(
         vals.push(v.to_integer_i64().unwrap_or(0));
     }
     if !(1753..=9999).contains(&vals[0]) {
-        return Err(DbError::Execution(
-            "Cannot construct data type datetime, some of the arguments have values which are not valid.".into(),
-        ));
+        return Err(invalid_fromparts_err("datetime"));
     }
     let date = chrono::NaiveDate::from_ymd_opt(vals[0] as i32, vals[1] as u32, vals[2] as u32)
-        .ok_or_else(|| DbError::Execution("Invalid date arguments to DATETIMEFROMPARTS".into()))?;
+        .ok_or_else(|| invalid_fromparts_err("datetime"))?;
     let dt = date
         .and_hms_milli_opt(
             vals[3] as u32,
@@ -716,7 +724,7 @@ pub(crate) fn eval_datetimefromparts(
             vals[5] as u32,
             vals[6] as u32,
         )
-        .ok_or_else(|| DbError::Execution("Invalid time arguments to DATETIMEFROMPARTS".into()))?;
+        .ok_or_else(|| invalid_fromparts_err("datetime"))?;
     Ok(Value::DateTime(dt))
 }
 
@@ -752,11 +760,11 @@ pub(crate) fn eval_datetime2fromparts(
     }
     vals.push(prec_i);
     let date = chrono::NaiveDate::from_ymd_opt(vals[0] as i32, vals[1] as u32, vals[2] as u32)
-        .ok_or_else(|| DbError::Execution("Invalid date arguments to DATETIME2FROMPARTS".into()))?;
+        .ok_or_else(|| invalid_fromparts_err("datetime2"))?;
     let nanos = scale_fraction_to_nanos(vals[6], vals[7])?;
     let dt = date
         .and_hms_nano_opt(vals[3] as u32, vals[4] as u32, vals[5] as u32, nanos)
-        .ok_or_else(|| DbError::Execution("Invalid time arguments to DATETIME2FROMPARTS".into()))?;
+        .ok_or_else(|| invalid_fromparts_err("datetime2"))?;
     Ok(Value::DateTime2(dt))
 }
 
@@ -1075,7 +1083,7 @@ pub(crate) fn eval_timefromparts(
     let (h, m, s, frac) = (vals[0], vals[1], vals[2], vals[3]);
     let nanos = scale_fraction_to_nanos(frac, prec)?;
     let time = chrono::NaiveTime::from_hms_nano_opt(h as u32, m as u32, s as u32, nanos)
-        .ok_or_else(|| DbError::Execution("Cannot construct time from invalid parts".into()))?;
+        .ok_or_else(|| invalid_fromparts_err("time"))?;
     Ok(Value::Time(time))
 }
 
@@ -1104,16 +1112,13 @@ pub(crate) fn eval_smalldatetimefromparts(
     }
     let (y, mo, d, h, mi) = (vals[0], vals[1], vals[2], vals[3], vals[4]);
     if !(1900..=2079).contains(&y) {
-        return Err(DbError::Execution(
-            "SMALLDATETIMEFROMPARTS year out of range (1900..=2079)".into(),
-        ));
+        return Err(invalid_fromparts_err("smalldatetime"));
     }
-    let date = NaiveDate::from_ymd_opt(y as i32, mo as u32, d as u32).ok_or_else(|| {
-        DbError::Execution("Cannot construct smalldatetime from invalid date parts".into())
-    })?;
-    let dt = date.and_hms_opt(h as u32, mi as u32, 0).ok_or_else(|| {
-        DbError::Execution("Cannot construct smalldatetime from invalid time parts".into())
-    })?;
+    let date = NaiveDate::from_ymd_opt(y as i32, mo as u32, d as u32)
+        .ok_or_else(|| invalid_fromparts_err("smalldatetime"))?;
+    let dt = date
+        .and_hms_opt(h as u32, mi as u32, 0)
+        .ok_or_else(|| invalid_fromparts_err("smalldatetime"))?;
     Ok(Value::SmallDateTime(dt))
 }
 
@@ -1160,13 +1165,10 @@ pub(crate) fn eval_datetimeoffsetfromparts(
         ));
     }
     let nanos = scale_fraction_to_nanos(frac, prec)?;
-    let date = NaiveDate::from_ymd_opt(y as i32, mo as u32, d as u32).ok_or_else(|| {
-        DbError::Execution("Cannot construct datetimeoffset from invalid date parts".into())
-    })?;
+    let date = NaiveDate::from_ymd_opt(y as i32, mo as u32, d as u32)
+        .ok_or_else(|| invalid_fromparts_err("datetimeoffset"))?;
     let time = chrono::NaiveTime::from_hms_nano_opt(h as u32, mi as u32, s as u32, nanos)
-        .ok_or_else(|| {
-            DbError::Execution("Cannot construct datetimeoffset from invalid time parts".into())
-        })?;
+        .ok_or_else(|| invalid_fromparts_err("datetimeoffset"))?;
     let sign = if total_off_min < 0 { '-' } else { '+' };
     let abs_h = (total_off_min.abs()) / 60;
     let abs_m = (total_off_min.abs()) % 60;

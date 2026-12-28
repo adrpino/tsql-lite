@@ -59,6 +59,69 @@ pub(crate) fn eval_constant_expr(
 const MAX_RECURSION_DEPTH: usize = 256;
 
 #[inline]
+fn infer_numeric_peer_value(expr: &Expr, row: &[ContextTable], ctx: &ExecutionContext) -> Option<Value> {
+    let dt_to_peer = |dt: &crate::types::DataType| match dt {
+        crate::types::DataType::TinyInt => Some(Value::TinyInt(0)),
+        crate::types::DataType::SmallInt => Some(Value::SmallInt(0)),
+        crate::types::DataType::Int => Some(Value::Int(0)),
+        crate::types::DataType::BigInt => Some(Value::BigInt(0)),
+        crate::types::DataType::Bit => Some(Value::Bit(false)),
+        crate::types::DataType::Float => Some(Value::Float(0.0f64.to_bits())),
+        crate::types::DataType::Decimal { scale, .. } => Some(Value::Decimal(0, *scale)),
+        crate::types::DataType::Money => Some(Value::Money(0)),
+        crate::types::DataType::SmallMoney => Some(Value::SmallMoney(0)),
+        _ => None,
+    };
+    match expr {
+        Expr::Cast { target, .. }
+        | Expr::TryCast { target, .. }
+        | Expr::Convert { target, .. }
+        | Expr::TryConvert { target, .. } => match target {
+            crate::ast::data_types::DataTypeSpec::TinyInt => Some(Value::TinyInt(0)),
+            crate::ast::data_types::DataTypeSpec::SmallInt => Some(Value::SmallInt(0)),
+            crate::ast::data_types::DataTypeSpec::Int => Some(Value::Int(0)),
+            crate::ast::data_types::DataTypeSpec::BigInt => Some(Value::BigInt(0)),
+            crate::ast::data_types::DataTypeSpec::Bit => Some(Value::Bit(false)),
+            crate::ast::data_types::DataTypeSpec::Float => Some(Value::Float(0.0f64.to_bits())),
+            crate::ast::data_types::DataTypeSpec::Decimal(_, scale)
+            | crate::ast::data_types::DataTypeSpec::Numeric(_, scale) => {
+                Some(Value::Decimal(0, *scale))
+            }
+            crate::ast::data_types::DataTypeSpec::Money => Some(Value::Money(0)),
+            crate::ast::data_types::DataTypeSpec::SmallMoney => Some(Value::SmallMoney(0)),
+            _ => None,
+        },
+        Expr::Identifier(name) if name.starts_with('@') => {
+            ctx.session.get_var(name).and_then(|(ty, _)| dt_to_peer(ty))
+        }
+        Expr::Identifier(name) => row
+            .iter()
+            .find_map(|ct| {
+                ct.table
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .map(|c| &c.data_type)
+            })
+            .and_then(dt_to_peer),
+        Expr::QualifiedIdentifier(parts) if parts.len() >= 2 => {
+            let col = parts.last()?;
+            let qual = &parts[parts.len() - 2];
+            row.iter()
+                .find(|ct| ct.matches_qualifier(qual))
+                .and_then(|ct| {
+                    ct.table
+                        .columns
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(col))
+                        .map(|c| &c.data_type)
+                })
+                .and_then(dt_to_peer)
+        }
+        _ => None,
+    }
+}
+
 pub fn eval_expr(
     expr: &Expr,
     row: &[ContextTable],
@@ -387,53 +450,31 @@ fn eval_expr_inner(
             } else {
                 (None, None)
             };
-            if matches!(op, crate::ast::BinaryOp::Add) {
-                let numeric_cast_null = |expr: &Expr, v: &Value| -> Option<Value> {
-                    if !v.is_null() {
-                        return None;
-                    }
-                    let dt = match expr {
-                        Expr::Cast { target, .. }
-                        | Expr::TryCast { target, .. }
-                        | Expr::Convert { target, .. }
-                        | Expr::TryConvert { target, .. } => target,
-                        _ => return None,
-                    };
-                    match dt {
-                        crate::ast::data_types::DataTypeSpec::TinyInt => Some(Value::TinyInt(0)),
-                        crate::ast::data_types::DataTypeSpec::SmallInt => Some(Value::SmallInt(0)),
-                        crate::ast::data_types::DataTypeSpec::Int => Some(Value::Int(0)),
-                        crate::ast::data_types::DataTypeSpec::BigInt => Some(Value::BigInt(0)),
-                        crate::ast::data_types::DataTypeSpec::Bit => Some(Value::Bit(false)),
-                        crate::ast::data_types::DataTypeSpec::Float => {
-                            Some(Value::Float(0.0f64.to_bits()))
-                        }
-                        crate::ast::data_types::DataTypeSpec::Decimal(_, scale)
-                        | crate::ast::data_types::DataTypeSpec::Numeric(_, scale) => {
-                            Some(Value::Decimal(0, *scale))
-                        }
-                        crate::ast::data_types::DataTypeSpec::Money => Some(Value::Money(0)),
-                        crate::ast::data_types::DataTypeSpec::SmallMoney => {
-                            Some(Value::SmallMoney(0))
-                        }
-                        _ => None,
-                    }
-                };
+            if matches!(
+                op,
+                crate::ast::BinaryOp::Add
+                    | crate::ast::BinaryOp::Subtract
+                    | crate::ast::BinaryOp::Multiply
+                    | crate::ast::BinaryOp::Divide
+                    | crate::ast::BinaryOp::Modulo
+            ) && (lv.is_null() || rv.is_null())
+                && !(lv.is_null() && rv.is_null())
+            {
                 let is_str = |v: &Value| {
                     matches!(
                         v,
                         Value::Char(_) | Value::VarChar(_) | Value::NChar(_) | Value::NVarChar(_)
                     )
                 };
-                if let Some(peer) = numeric_cast_null(left, &lv) {
-                    if is_str(&rv) {
+                if lv.is_null() && is_str(&rv) {
+                    if let Some(peer) = infer_numeric_peer_value(left, row, ctx) {
                         let _ = crate::executor::operators::coerce_mixed_numeric_strings(
                             peer,
                             rv.clone(),
                         )?;
                     }
-                } else if let Some(peer) = numeric_cast_null(right, &rv) {
-                    if is_str(&lv) {
+                } else if rv.is_null() && is_str(&lv) {
+                    if let Some(peer) = infer_numeric_peer_value(right, row, ctx) {
                         let _ = crate::executor::operators::coerce_mixed_numeric_strings(
                             lv.clone(),
                             peer,

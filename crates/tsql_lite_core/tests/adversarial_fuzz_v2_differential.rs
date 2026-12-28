@@ -6364,6 +6364,9 @@ const LIVE_SWEEP_V0381_SCALAR_BOUNDARY_CASES: &[MegaCase] = &[
     MegaCase { name: "space_str_plus_int", sql: "SELECT '   ' + 1;", ordered: true },
     MegaCase { name: "cast_null_int_plus_bad_str_245", sql: "SELECT CAST(NULL AS INT) + 'abc';", ordered: true },
     MegaCase { name: "cast_null_int_plus_num_str", sql: "SELECT CAST(NULL AS INT) + '123';", ordered: true },
+    MegaCase { name: "var_null_int_plus_bad_str_245", sql: "DECLARE @x INT = NULL; SELECT @x + 'abc';", ordered: true },
+    MegaCase { name: "col_null_int_plus_bad_str_245", sql: "CREATE TABLE dbo.NpCol (n INT NULL); INSERT INTO dbo.NpCol VALUES (NULL); SELECT n + 'abc' FROM dbo.NpCol;", ordered: true },
+    MegaCase { name: "cast_null_int_sub_bad_str_245", sql: "SELECT CAST(NULL AS INT) - 'abc';", ordered: true },
     MegaCase { name: "bitwise_not_bit_zero", sql: "SELECT ~CAST(0 AS BIT);", ordered: true },
     MegaCase { name: "bitwise_not_bit_one", sql: "SELECT ~CAST(1 AS BIT);", ordered: true },
     MegaCase { name: "left_neg_len_536", sql: "SELECT LEFT('abc', -1);", ordered: true },
@@ -6377,6 +6380,11 @@ const LIVE_SWEEP_V0381_SCALAR_BOUNDARY_CASES: &[MegaCase] = &[
     MegaCase { name: "power_float_overflow_8115", sql: "SELECT POWER(10.0, 400);", ordered: true },
     MegaCase { name: "power_int_overflow_232", sql: "SELECT POWER(2, 31);", ordered: true },
     MegaCase { name: "datefromparts_invalid_289", sql: "SELECT DATEFROMPARTS(2023, 2, 29);", ordered: true },
+    MegaCase { name: "datetimefromparts_invalid_289", sql: "SELECT DATETIMEFROMPARTS(2023, 2, 29, 0, 0, 0, 0);", ordered: true },
+    MegaCase { name: "datetimefromparts_year_oob_289", sql: "SELECT DATETIMEFROMPARTS(1752, 1, 1, 0, 0, 0, 0);", ordered: true },
+    MegaCase { name: "timefromparts_invalid_289", sql: "SELECT TIMEFROMPARTS(25, 0, 0, 0, 0);", ordered: true },
+    MegaCase { name: "smalldatetimefromparts_invalid_289", sql: "SELECT SMALLDATETIMEFROMPARTS(1899, 1, 1, 0, 0);", ordered: true },
+    MegaCase { name: "datetimeoffsetfromparts_invalid_289", sql: "SELECT DATETIMEOFFSETFROMPARTS(2023, 2, 29, 0, 0, 0, 0, 0, 0, 0);", ordered: true },
     MegaCase { name: "json_value_bad_json_13609", sql: "SELECT JSON_VALUE('{bad', '$.a');", ordered: true },
     MegaCase { name: "json_query_scalar_strict_13624", sql: "SELECT JSON_QUERY('{\"a\":1}', 'strict $.a');", ordered: true },
     MegaCase { name: "cast_bad_guid_8169", sql: "SELECT CAST('not-a-guid' AS UNIQUEIDENTIFIER);", ordered: true },
@@ -6384,6 +6392,10 @@ const LIVE_SWEEP_V0381_SCALAR_BOUNDARY_CASES: &[MegaCase] = &[
 
 const LIVE_SWEEP_V0381_NEGATIVE_CLAUSE_CASES: &[MegaCase] = &[
     MegaCase { name: "iif_null_cond_4145", sql: "SELECT IIF(NULL, 'a', 'b');", ordered: true },
+    MegaCase { name: "iif_int_cond_4145", sql: "SELECT IIF(1, 'a', 'b');", ordered: true },
+    MegaCase { name: "iif_bit_cast_cond_4145", sql: "SELECT IIF(CAST(1 AS BIT), 'a', 'b');", ordered: true },
+    MegaCase { name: "iif_cast_null_int_cond_4145", sql: "SELECT IIF(CAST(NULL AS INT), 'a', 'b');", ordered: true },
+    MegaCase { name: "iif_bool_unknown_false_branch", sql: "SELECT IIF(NULL = 1, 'a', 'b');", ordered: true },
     MegaCase { name: "order_by_ordinal_oob_108", sql: "SELECT 1 AS a ORDER BY 2;", ordered: true },
     MegaCase { name: "order_by_ordinal_zero_108", sql: "SELECT 1 AS a ORDER BY 0;", ordered: true },
     MegaCase { name: "group_by_ordinal_164", sql: "CREATE TABLE dbo.NcG (a INT); SELECT a FROM dbo.NcG GROUP BY 1;", ordered: true },
@@ -6450,6 +6462,16 @@ const LIVE_SWEEP_V0381_DDL_DML_PROC_CASES: &[MegaCase] = &[
     MegaCase {
         name: "exec_too_many_args_8144",
         sql: "CREATE PROCEDURE dbo.DdProc2 @a INT AS SELECT @a;\nGO\nEXEC dbo.DdProc2 1, 2;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "exec_unknown_param_required_missing_201",
+        sql: "CREATE PROCEDURE dbo.DdProc3 @a INT AS SELECT @a;\nGO\nEXEC dbo.DdProc3 @nope = 1;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "exec_unknown_param_optional_8145",
+        sql: "CREATE PROCEDURE dbo.DdProc4 @a INT = 1 AS SELECT @a;\nGO\nEXEC dbo.DdProc4 @nope = 1;",
         ordered: true,
     },
     MegaCase {

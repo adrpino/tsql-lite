@@ -236,6 +236,7 @@ impl<'a> ScriptExecutor<'a> {
         let result = (|| {
             let mut bound_args: Vec<Option<&crate::ast::ExecArgument>> = vec![None; params.len()];
             let mut seen_named = false;
+            let mut unknown_param: Option<&str> = None;
             for (pos, arg) in stmt.args.iter().enumerate() {
                 if let Some(ref arg_name) = arg.name {
                     seen_named = true;
@@ -245,10 +246,10 @@ impl<'a> ScriptExecutor<'a> {
                             .trim_start_matches('@')
                             .eq_ignore_ascii_case(norm_arg)
                     }) else {
-                        return Err(DbError::Execution(format!(
-                            "unknown parameter '{}' for procedure '{}.{}'",
-                            arg_name, routine_schema, routine_name
-                        )));
+                        if unknown_param.is_none() {
+                            unknown_param = Some(arg_name.as_str());
+                        }
+                        continue;
                     };
                     if bound_args[param_idx].is_some() {
                         return Err(DbError::Execution(format!(
@@ -449,6 +450,13 @@ impl<'a> ScriptExecutor<'a> {
                         });
                     }
                 }
+            }
+            if let Some(arg_name) = unknown_param {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 8145,
+                    message: format!("{arg_name} is not a parameter for procedure {routine_name}."),
+                });
             }
 
             // Isolate callee variable scope from caller while preserving @@ system keys.

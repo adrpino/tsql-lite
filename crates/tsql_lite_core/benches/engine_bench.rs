@@ -1161,3 +1161,61 @@ fn bench_41_persistent_db_varchar_index_seek_1000_rows(bencher: divan::Bencher) 
         )
     });
 }
+
+#[divan::bench]
+fn bench_43_try_catch_in_tx_50_loops_no_triggers(bencher: divan::Bencher) {
+    let mut sql = String::from("BEGIN TRAN;\n");
+    for _ in 0..50 {
+        sql.push_str(
+            "BEGIN TRY SELECT 1 AS Ok; END TRY BEGIN CATCH SELECT 0 AS Err; END CATCH;\n",
+        );
+    }
+    sql.push_str("COMMIT TRAN;\n");
+    bencher
+        .with_inputs(|| {
+            let (db, sid) = new_db_and_session();
+            let mut ddl = String::new();
+            for t in 0..50 {
+                ddl.push_str(&format!(
+                    "CREATE TABLE dbo.TcB_{t} (Id INT PRIMARY KEY, Val VARCHAR(32) NOT NULL);\n"
+                ));
+            }
+            exec_sql(&db, sid, &ddl);
+            (db, sid)
+        })
+        .bench_refs(|(db, sid)| {
+            exec_sql(db, *sid, &sql);
+        });
+}
+
+#[divan::bench]
+fn bench_44_try_catch_in_tx_50_loops_persistent_no_triggers(bencher: divan::Bencher) {
+    let mut sql = String::from("BEGIN TRAN;\n");
+    for _ in 0..50 {
+        sql.push_str(
+            "BEGIN TRY SELECT 1 AS Ok; END TRY BEGIN CATCH SELECT 0 AS Err; END CATCH;\n",
+        );
+    }
+    sql.push_str("COMMIT TRAN;\n");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = tsql_lite_core::PersistentDatabase::new_persistent(dir.path()).expect("open db");
+    let sid = db.create_session();
+    let mut ddl = String::new();
+    for t in 0..20 {
+        ddl.push_str(&format!(
+            "CREATE TABLE dbo.PTcB_{t} (Id INT PRIMARY KEY, Val VARCHAR(32) NOT NULL);\n"
+        ));
+    }
+    db.execute_session_batch_sql(sid, &ddl).expect("ddl");
+    for t in 0..20 {
+        let vals: Vec<String> = (0..50).map(|r| format!("({r}, 'payload_{r}')")).collect();
+        db.execute_session_batch_sql(
+            sid,
+            &format!("INSERT INTO dbo.PTcB_{t} VALUES {};", vals.join(",")),
+        )
+        .expect("insert");
+    }
+    bencher.bench_local(|| {
+        db.execute_session_batch_sql(sid, &sql).expect("exec");
+    });
+}

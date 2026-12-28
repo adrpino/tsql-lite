@@ -359,6 +359,38 @@ where
     out
 }
 
+fn body_may_rollback_or_create_trigger(stmts: &[Statement]) -> bool {
+    stmts.iter().any(|s| match s {
+        Statement::Transaction(crate::ast::TransactionStatement::Rollback(None)) => true,
+        Statement::Procedural(crate::ast::ProceduralStatement::CreateTrigger(_)) => true,
+        Statement::Ddl(ddl) => matches!(
+            ddl.as_ref(),
+            crate::ast::DdlStatement::AlterTable(alter)
+                if matches!(
+                    alter.action,
+                    crate::ast::AlterTableAction::ToggleTrigger { enable: true, .. }
+                )
+        ),
+        Statement::Procedural(crate::ast::ProceduralStatement::BeginEnd(inner)) => {
+            body_may_rollback_or_create_trigger(inner)
+        }
+        Statement::Procedural(crate::ast::ProceduralStatement::If(i)) => {
+            body_may_rollback_or_create_trigger(&i.then_body)
+                || i.else_body
+                    .as_deref()
+                    .is_some_and(body_may_rollback_or_create_trigger)
+        }
+        Statement::Procedural(crate::ast::ProceduralStatement::While(w)) => {
+            body_may_rollback_or_create_trigger(&w.body)
+        }
+        Statement::Procedural(crate::ast::ProceduralStatement::TryCatch(tc)) => {
+            body_may_rollback_or_create_trigger(&tc.try_body)
+                || body_may_rollback_or_create_trigger(&tc.catch_body)
+        }
+        _ => false,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_dirty_read_without_transaction<C, S>(
     state: &SharedState<C, S>,
@@ -656,14 +688,16 @@ where
         let workspace = workspace_slot.as_mut().ok_or_else(|| {
             DbError::Execution("internal error: missing transaction workspace".into())
         })?;
-        // Seed `script_tx.root_snapshot` from the pre-tx base storage for TRY...CATCH blocks
-        // executing inside an active outer transaction so a `ROLLBACK` inside a trigger or
-        // procedural frame is immediately visible inside the CATCH block (SQL Server 2019).
+        // Seed `script_tx.root_snapshot` from the pre-tx base storage only when a TRY...CATCH
+        // block executes inside an active outer transaction AND can actually trigger a full
+        // ROLLBACK (enabled trigger exists, or the TRY body contains ROLLBACK / CREATE TRIGGER).
         let seeded_tx_snapshot = tx_manager.depth > 0
             && ctx.frame.script_tx.root_snapshot.is_none()
             && matches!(
                 stmt,
-                Statement::Procedural(crate::ast::ProceduralStatement::TryCatch(_))
+                Statement::Procedural(crate::ast::ProceduralStatement::TryCatch(tc))
+                    if workspace.catalog.get_triggers().iter().any(|t| t.enabled)
+                        || body_may_rollback_or_create_trigger(&tc.try_body)
             );
         if seeded_tx_snapshot {
             let snap = if let Some(fast) = workspace.base_storage.take_fast_snapshot() {

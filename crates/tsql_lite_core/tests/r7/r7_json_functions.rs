@@ -89,11 +89,17 @@ fn test_json_modify_simple() {
     let mut engine = Engine::new();
     let result = query(
         &mut engine,
-        r#"SELECT JSON_MODIFY('{"name": "old"}', 'name', 'new')"#,
+        r#"SELECT JSON_MODIFY('{"name": "old"}', '$.name', 'new')"#,
     );
     assert!(matches!(result.rows[0][0], Value::NVarChar(_)));
     let val = result.rows[0][0].to_string_value();
     assert!(val.contains("new"));
+    let err = engine
+        .execute(
+            parse_sql(r#"SELECT JSON_MODIFY('{"name": "old"}', 'name', 'new')"#).expect("parse"),
+        )
+        .expect_err("SQL Server raises Msg 13607 for invalid JSON path");
+    assert_eq!(err.number(), 13607);
 }
 
 #[test]

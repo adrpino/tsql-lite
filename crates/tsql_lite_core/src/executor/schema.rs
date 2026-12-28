@@ -106,4 +106,12 @@ impl<'a> SchemaExecutor<'a> {
     pub(crate) fn alter_table(&mut self, stmt: AlterTableStmt) -> Result<(), DbError> {
         schema_parts::alter_table(self, stmt)
     }
+
+    pub(crate) fn alter_table_with_default_fill(
+        &mut self,
+        stmt: AlterTableStmt,
+        add_col_fill: Option<crate::types::Value>,
+    ) -> Result<(), DbError> {
+        schema_parts::alter_table_with_default_fill(self, stmt, add_col_fill)
+    }
 }

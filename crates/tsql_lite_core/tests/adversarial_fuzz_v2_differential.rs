@@ -6609,6 +6609,21 @@ const LIVE_SWEEP_V0382_PROC_IDENTITY_TX_CASES: &[MegaCase] = &[
 ];
 
 const LIVE_SWEEP_V0382_DDL_JSON_HASH_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "alter_add_default_nullability_rules",
+        sql: "CREATE TABLE ad1 (id INT); INSERT INTO ad1 VALUES (1), (2); ALTER TABLE ad1 ADD c_nn_def INT NOT NULL DEFAULT 7; ALTER TABLE ad1 ADD c_n_def INT NULL DEFAULT 9; ALTER TABLE ad1 ADD c_n_nodef INT NULL; SELECT id, c_nn_def, c_n_def, c_n_nodef FROM ad1 ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alter_add_default_expr_and_with_values",
+        sql: "CREATE TABLE ad2 (id INT); INSERT INTO ad2 VALUES (1), (2); ALTER TABLE ad2 ADD c_expr INT NOT NULL DEFAULT (2 + 3); ALTER TABLE ad2 ADD c_wv INT NULL DEFAULT 42 WITH VALUES; SELECT id, c_expr, c_wv FROM ad2 ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alter_add_volatile_newid_distinct",
+        sql: "CREATE TABLE ad3 (id INT); INSERT INTO ad3 VALUES (1), (2), (3); ALTER TABLE ad3 ADD g UNIQUEIDENTIFIER NOT NULL DEFAULT NEWID(); SELECT COUNT(DISTINCT g) FROM ad3;",
+        ordered: true,
+    },
     MegaCase { name: "alter_col_not_null_with_null_515", sql: "CREATE TABLE acn (id INT NULL); INSERT INTO acn VALUES (NULL); ALTER TABLE acn ALTER COLUMN id INT NOT NULL;", ordered: true },
     MegaCase { name: "drop_col_with_default_5074", sql: "CREATE TABLE dcd (id INT, c INT DEFAULT 1); ALTER TABLE dcd DROP COLUMN c;", ordered: true },
     MegaCase {

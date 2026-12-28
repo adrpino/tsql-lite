@@ -673,6 +673,14 @@ pub(crate) fn alter_table(
     executor: &mut SchemaExecutor<'_>,
     stmt: AlterTableStmt,
 ) -> Result<(), DbError> {
+    alter_table_with_default_fill(executor, stmt, None)
+}
+
+pub(crate) fn alter_table_with_default_fill(
+    executor: &mut SchemaExecutor<'_>,
+    stmt: AlterTableStmt,
+    add_col_fill: Option<crate::types::Value>,
+) -> Result<(), DbError> {
     let schema_name = stmt.table.schema_or_dbo().to_string();
     if let AlterTableAction::ToggleTrigger {
         trigger_name,
@@ -721,7 +729,11 @@ pub(crate) fn alter_table(
                     .set_column_mask(table_id, &col_name, Some(mask));
             }
 
-            schema_physical::add_null_column_to_table(executor, table_id)?;
+            schema_physical::add_column_value_to_table(
+                executor,
+                table_id,
+                add_col_fill.unwrap_or(crate::types::Value::Null),
+            )?;
         }
         AlterTableAction::SetColumnMask {
             column,
@@ -909,14 +921,16 @@ pub(crate) fn alter_table(
                     .find(|(_, c)| c.name.eq_ignore_ascii_case(&name))
                     .map(|(i, c)| (i, c.nullable));
                 if let Some((col_idx, true)) = col_check {
-                    let has_null = executor
-                        .storage
-                        .get_rows(table_id)?
-                        .into_iter()
-                        .any(|r| {
-                            !r.deleted
-                                && matches!(r.values.get(col_idx), Some(crate::types::Value::Null))
-                        });
+                    let mut has_null = false;
+                    for row in executor.storage.scan_rows(table_id)? {
+                        let r = row?;
+                        if !r.deleted
+                            && matches!(r.values.get(col_idx), Some(crate::types::Value::Null))
+                        {
+                            has_null = true;
+                            break;
+                        }
+                    }
                     if has_null {
                         return Err(DbError::Custom {
                             class: 16,

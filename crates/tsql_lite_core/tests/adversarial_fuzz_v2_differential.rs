@@ -5666,6 +5666,132 @@ const TRIGGER_SEMANTICS_CASES: &[MegaCase] = &[
               SELECT UpdA, UpdB FROM dbo.T4Log;",
         ordered: true,
     },
+    MegaCase {
+        name: "trigger_savepoint_rollback_no_msg_3609",
+        sql: "CREATE TABLE dbo.C1 (Id INT);
+              CREATE TABLE dbo.C1Log (V INT);
+              GO
+              CREATE TRIGGER TR_C1 ON dbo.C1 AFTER INSERT AS BEGIN
+                  SAVE TRAN tsp;
+                  INSERT INTO dbo.C1Log VALUES (1);
+                  ROLLBACK TRAN tsp;
+                  INSERT INTO dbo.C1Log VALUES (2);
+              END;
+              GO
+              INSERT INTO dbo.C1 VALUES (10);
+              SELECT (SELECT COUNT(*) FROM dbo.C1), (SELECT V FROM dbo.C1Log), @@TRANCOUNT;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_instead_of_rollback_msg_3609",
+        sql: "CREATE TABLE dbo.C2 (Id INT);
+              GO
+              CREATE TRIGGER TR_C2 ON dbo.C2 INSTEAD OF INSERT AS BEGIN
+                  ROLLBACK TRANSACTION;
+              END;
+              GO
+              BEGIN TRY
+                  INSERT INTO dbo.C2 VALUES (1);
+                  SELECT -1, -1;
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER(), @@TRANCOUNT;
+              END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_multi_first_rollback_aborts_second",
+        sql: "CREATE TABLE dbo.C3 (Id INT);
+              CREATE TABLE dbo.C3Log (N INT);
+              GO
+              CREATE TRIGGER TR_C3_A ON dbo.C3 AFTER INSERT AS BEGIN
+                  INSERT INTO dbo.C3Log VALUES (1);
+                  ROLLBACK TRANSACTION;
+              END;
+              GO
+              CREATE TRIGGER TR_C3_B ON dbo.C3 AFTER INSERT AS BEGIN
+                  INSERT INTO dbo.C3Log VALUES (2);
+              END;
+              GO
+              BEGIN TRY
+                  INSERT INTO dbo.C3 VALUES (1);
+                  SELECT -1, -1;
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER(), (SELECT COUNT(*) FROM dbo.C3Log);
+              END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_zero_row_insert_still_fires",
+        sql: "CREATE TABLE dbo.C4 (Id INT);
+              CREATE TABLE dbo.C4Log (Cnt INT);
+              GO
+              CREATE TRIGGER TR_C4 ON dbo.C4 AFTER INSERT AS BEGIN
+                  INSERT INTO dbo.C4Log SELECT COUNT(*) FROM inserted;
+              END;
+              GO
+              INSERT INTO dbo.C4 SELECT 1 WHERE 1=0;
+              SELECT COUNT(*), ISNULL(MIN(Cnt), -1) FROM dbo.C4Log;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_pingpong_nestlevel_32_msg_217",
+        sql: "CREATE TABLE dbo.C5A (Id INT);
+              CREATE TABLE dbo.C5B (Id INT);
+              GO
+              CREATE TRIGGER TR_C5A ON dbo.C5A AFTER INSERT AS BEGIN
+                  INSERT INTO dbo.C5B SELECT Id FROM inserted;
+              END;
+              GO
+              CREATE TRIGGER TR_C5B ON dbo.C5B AFTER INSERT AS BEGIN
+                  INSERT INTO dbo.C5A SELECT Id FROM inserted;
+              END;
+              GO
+              BEGIN TRY
+                  INSERT INTO dbo.C5A VALUES (1);
+                  SELECT -1, -1;
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER(), @@TRANCOUNT;
+              END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_insert_update_bit_is_1",
+        sql: "CREATE TABLE dbo.C6 (Id INT, A INT);
+              CREATE TABLE dbo.C6Log (UpdA INT);
+              GO
+              CREATE TRIGGER TR_C6 ON dbo.C6 AFTER INSERT AS BEGIN
+                  INSERT INTO dbo.C6Log VALUES (CASE WHEN UPDATE(A) THEN 1 ELSE 0 END);
+              END;
+              GO
+              INSERT INTO dbo.C6 VALUES (1, NULL);
+              SELECT UpdA FROM dbo.C6Log;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_rollback_inside_try_in_trigger_msg_3609",
+        sql: "CREATE TABLE dbo.C8 (Id INT);
+              GO
+              CREATE TRIGGER TR_C8 ON dbo.C8 AFTER INSERT AS BEGIN
+                  BEGIN TRY
+                      ROLLBACK TRANSACTION;
+                  END TRY
+                  BEGIN CATCH
+                      SELECT 99;
+                  END CATCH;
+              END;
+              GO
+              BEGIN TRY
+                  INSERT INTO dbo.C8 VALUES (1);
+                  SELECT -1, -1;
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER(), @@TRANCOUNT;
+              END CATCH;",
+        ordered: true,
+    },
 ];
 
 #[test]

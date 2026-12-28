@@ -170,7 +170,7 @@ pub(crate) fn execute_system_procedure(
         for arg in &stmt.args {
             if arg.is_output {
                 if let crate::ast::Expr::Identifier(ref var_name) = arg.expr {
-                    if let Some((ty, val)) = ctx.session.variables.get_mut(var_name) {
+                    if let Some((ty, val)) = ctx.session.get_var_mut(var_name) {
                         *val = crate::executor::value_ops::coerce_value_to_type_with_dateformat(
                             Value::Int(0),
                             ty,

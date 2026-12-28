@@ -16,9 +16,89 @@ use crate::catalog::Catalog;
 use crate::error::{DbError, StmtOutcome, StmtResult};
 use crate::storage::Storage;
 
+pub(crate) const DECL_ANY: u8 = 1;
+pub(crate) const DECL_CUSTOM: u8 = 2;
+pub(crate) const DECL_NESTED: u8 = 4;
+
+/// Single-pass scan classifying DECLARE presence in `stmts` so callers skip
+/// duplicate-declare validation, hoisting, and catalog `RwLock` acquisition
+/// on batches without matching declarations.
+#[inline]
+pub(crate) fn scan_batch_declare_flags(stmts: &[Statement]) -> u8 {
+    let mut flags = 0u8;
+    for stmt in stmts {
+        if let Statement::Procedural(proc_stmt) = stmt {
+            match proc_stmt {
+                ProceduralStatement::Declare(decl) => {
+                    flags |= DECL_ANY;
+                    if decl.custom_type.is_some() {
+                        flags |= DECL_CUSTOM;
+                    }
+                }
+                ProceduralStatement::DeclareTableVar(_) => {
+                    flags |= DECL_ANY;
+                }
+                ProceduralStatement::If(if_stmt) => {
+                    let sub = scan_batch_declare_flags(&if_stmt.then_body)
+                        | if_stmt
+                            .else_body
+                            .as_deref()
+                            .map_or(0, scan_batch_declare_flags);
+                    if sub != 0 {
+                        flags |= sub | DECL_NESTED;
+                    }
+                }
+                ProceduralStatement::While(w) => {
+                    let sub = scan_batch_declare_flags(&w.body);
+                    if sub != 0 {
+                        flags |= sub | DECL_NESTED;
+                    }
+                }
+                ProceduralStatement::BeginEnd(body) => {
+                    let sub = scan_batch_declare_flags(body);
+                    if sub != 0 {
+                        flags |= sub | DECL_NESTED;
+                    }
+                }
+                ProceduralStatement::TryCatch(tc) => {
+                    let sub = scan_batch_declare_flags(&tc.try_body)
+                        | scan_batch_declare_flags(&tc.catch_body);
+                    if sub != 0 {
+                        flags |= sub | DECL_NESTED;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if flags == (DECL_ANY | DECL_CUSTOM | DECL_NESTED) {
+            break;
+        }
+    }
+    flags
+}
+
 pub(crate) fn hoist_batch_declarations(
     stmts: &[Statement],
     catalog: &dyn Catalog,
+    ctx: &mut ExecutionContext<'_>,
+) {
+    if scan_batch_declare_flags(stmts) & DECL_NESTED == 0 {
+        return;
+    }
+    hoist_batch_declarations_inner(stmts, Some(catalog), ctx);
+}
+
+pub(crate) fn hoist_batch_declarations_opt(
+    stmts: &[Statement],
+    catalog: Option<&dyn Catalog>,
+    ctx: &mut ExecutionContext<'_>,
+) {
+    hoist_batch_declarations_inner(stmts, catalog, ctx);
+}
+
+fn hoist_batch_declarations_inner(
+    stmts: &[Statement],
+    catalog: Option<&dyn Catalog>,
     ctx: &mut ExecutionContext<'_>,
 ) {
     for stmt in stmts {
@@ -31,36 +111,39 @@ pub(crate) fn hoist_batch_declarations(
                     continue;
                 }
                 let ty = if let Some(ref custom_type) = decl.custom_type {
+                    let Some(cat) = catalog else {
+                        continue;
+                    };
                     let Some(scalar_def) =
-                        catalog.find_scalar_type(custom_type.schema_or_dbo(), &custom_type.name)
+                        cat.find_scalar_type(custom_type.schema_or_dbo(), &custom_type.name)
                     else {
                         // Table types and unknown custom types are handled at execution time.
                         continue;
                     };
                     scalar_def.base_type.clone()
+                } else if let Some(cat) = catalog {
+                    crate::executor::type_mapping::resolve_data_type_spec(&decl.data_type, cat)
                 } else {
-                    crate::executor::type_mapping::resolve_data_type_spec(&decl.data_type, catalog)
+                    crate::executor::type_mapping::data_type_spec_to_runtime(&decl.data_type)
                 };
-                ctx.session
-                    .variables
-                    .insert(decl.name.clone(), (ty, crate::types::Value::Null));
+                ctx.session.insert_var(&decl.name, ty, crate::types::Value::Null);
                 ctx.register_declared_var(&decl.name);
             }
             ProceduralStatement::If(if_stmt) => {
-                hoist_batch_declarations(&if_stmt.then_body, catalog, ctx);
+                hoist_batch_declarations_inner(&if_stmt.then_body, catalog, ctx);
                 if let Some(ref else_body) = if_stmt.else_body {
-                    hoist_batch_declarations(else_body, catalog, ctx);
+                    hoist_batch_declarations_inner(else_body, catalog, ctx);
                 }
             }
             ProceduralStatement::While(w) => {
-                hoist_batch_declarations(&w.body, catalog, ctx);
+                hoist_batch_declarations_inner(&w.body, catalog, ctx);
             }
             ProceduralStatement::BeginEnd(body) => {
-                hoist_batch_declarations(body, catalog, ctx);
+                hoist_batch_declarations_inner(body, catalog, ctx);
             }
             ProceduralStatement::TryCatch(tc) => {
-                hoist_batch_declarations(&tc.try_body, catalog, ctx);
-                hoist_batch_declarations(&tc.catch_body, catalog, ctx);
+                hoist_batch_declarations_inner(&tc.try_body, catalog, ctx);
+                hoist_batch_declarations_inner(&tc.catch_body, catalog, ctx);
             }
             _ => {}
         }

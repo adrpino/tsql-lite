@@ -33,19 +33,23 @@ pub(crate) fn eval_case(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<Value, DbError> {
-    let all_null_results = when_clauses.iter().all(|c| matches!(c.result, Expr::Null))
-        && else_result.is_none_or(|e| matches!(e, Expr::Null));
-    if all_null_results {
-        return Err(DbError::Custom {
-            class: 15,
-            number: 8133,
-            message: "At least one of the result expressions in a CASE specification must be an expression other than the NULL constant.".into(),
-        });
-    }
-
     let operand_val = match operand {
         Some(e) => Some(eval_expr(e, row, ctx, catalog, storage, clock)?),
         None => None,
+    };
+
+    let check_all_null = || -> Result<(), DbError> {
+        let all_null = when_clauses.iter().all(|c| matches!(c.result, Expr::Null))
+            && else_result.is_none_or(|e| matches!(e, Expr::Null));
+        if all_null {
+            Err(DbError::Custom {
+                class: 15,
+                number: 8133,
+                message: "At least one of the result expressions in a CASE specification must be an expression other than the NULL constant.".into(),
+            })
+        } else {
+            Ok(())
+        }
     };
 
     for clause in when_clauses {
@@ -62,13 +66,24 @@ pub(crate) fn eval_case(
         };
 
         if match_found {
+            if matches!(clause.result, Expr::Null) {
+                check_all_null()?;
+                return Ok(Value::Null);
+            }
             return eval_expr(&clause.result, row, ctx, catalog, storage, clock);
         }
     }
 
     match else_result {
+        Some(Expr::Null) => {
+            check_all_null()?;
+            Ok(Value::Null)
+        }
         Some(expr) => eval_expr(expr, row, ctx, catalog, storage, clock),
-        None => Ok(Value::Null),
+        None => {
+            check_all_null()?;
+            Ok(Value::Null)
+        }
     }
 }
 

@@ -428,7 +428,7 @@ pub(super) fn bind_inline_tvf(
         for arg_val in evaluated_args {
             match arg_val {
                 TvfArgValue::Scalar { name, ty, val } => {
-                    ctx.session.variables.insert(name.clone(), (ty, val));
+                    ctx.session.insert_var(&name, ty, val);
                     ctx.register_declared_var(&name);
                 }
                 TvfArgValue::Tvp {

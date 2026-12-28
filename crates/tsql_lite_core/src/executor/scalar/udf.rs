@@ -97,9 +97,7 @@ pub(crate) fn eval_user_scalar_function(
     let out = {
         ctx.enter_scope();
         for (param_name, ty, coerced) in evaluated_params {
-            ctx.session
-                .variables
-                .insert(param_name.clone(), (ty, coerced));
+            ctx.session.insert_var(&param_name, ty, coerced);
             ctx.register_declared_var(&param_name);
         }
         let out = match body.as_ref() {

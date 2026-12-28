@@ -179,11 +179,19 @@ impl RowIterator for NestedLoopJoinIterator {
                         let can_move_left =
                             is_last_right && (self.matched_current_left || !needs_unmatched_left);
                         let mut candidate = if can_move_left {
-                            let mut left_row = self.current_left.take().unwrap();
+                            let Some(mut left_row) = self.current_left.take() else {
+                                return Err(DbError::Execution(
+                                    "join iterator lost current left row".into(),
+                                ));
+                            };
                             left_row.reserve(right_row.len());
                             left_row
                         } else {
-                            let left_row = self.current_left.as_ref().unwrap();
+                            let Some(left_row) = self.current_left.as_ref() else {
+                                return Err(DbError::Execution(
+                                    "join iterator missing current left row".into(),
+                                ));
+                            };
                             let mut buf = Vec::with_capacity(left_row.len() + right_row.len());
                             buf.extend(left_row.iter().cloned());
                             buf
@@ -240,7 +248,11 @@ impl RowIterator for NestedLoopJoinIterator {
             }
 
             while let Some(right_row) = self.right.next_row(ctx, catalog, storage, clock)? {
-                let left_row = self.current_left.as_ref().unwrap();
+                let Some(left_row) = self.current_left.as_ref() else {
+                    return Err(DbError::Execution(
+                        "join iterator missing current left row".into(),
+                    ));
+                };
                 let mut candidate = Vec::with_capacity(left_row.len() + right_row.len());
                 candidate.extend_from_slice(left_row);
                 candidate.extend(right_row);
@@ -258,7 +270,9 @@ impl RowIterator for NestedLoopJoinIterator {
             }
 
             // Exhausted right side for current_left
-            let left_row = self.current_left.take().unwrap();
+            let Some(left_row) = self.current_left.take() else {
+                continue;
+            };
             if !self.matched_current_left && needs_unmatched_left {
                 let mut candidate = left_row;
                 candidate.extend(self.right_shape.iter().map(ContextTable::null_row));
@@ -388,7 +402,10 @@ impl RowIterator for HashJoinIterator {
                         value_at_slot(&right_row, slot)
                     } else {
                         evaluated = Some(eval_expr(rexpr, &right_row, ctx, catalog, storage, clock)?);
-                        evaluated.as_ref().unwrap()
+                        match evaluated.as_ref() {
+                            Some(v) => v,
+                            None => &Value::Null,
+                        }
                     };
                     if !val_ref.is_null() {
                         let nk = SqlHashKey::from_value(val_ref);
@@ -403,7 +420,9 @@ impl RowIterator for HashJoinIterator {
                         self.single_hash_map.entry(nk).or_default().push(ri);
                     }
                     if rslot.is_none() {
-                        self.single_right_raw_keys.push(evaluated.unwrap());
+                        if let Some(ev) = evaluated {
+                            self.single_right_raw_keys.push(ev);
+                        }
                     }
                     self.right_materialized.push(right_row);
                     self.right_matched.push(false);
@@ -456,7 +475,11 @@ impl RowIterator for HashJoinIterator {
                     self.current_match_idx = 0;
 
                     if is_single_key {
-                        let left_row = self.current_left.as_ref().unwrap();
+                        let Some(left_row) = self.current_left.as_ref() else {
+                            return Err(DbError::Execution(
+                                "hash join missing current left row".into(),
+                            ));
+                        };
                         let evaluated: Option<Value>;
                         let val_ref: &Value = if let Some(slot) = self.left_key_slots[0] {
                             value_at_slot(left_row, slot)
@@ -469,7 +492,10 @@ impl RowIterator for HashJoinIterator {
                                 storage,
                                 clock,
                             )?);
-                            evaluated.as_ref().unwrap()
+                            match evaluated.as_ref() {
+                                Some(v) => v,
+                                None => &Value::Null,
+                            }
                         };
                         if !val_ref.is_null() {
                             let nk = SqlHashKey::from_value(val_ref);
@@ -504,9 +530,14 @@ impl RowIterator for HashJoinIterator {
                             }
                         }
                     } else {
+                        let Some(left_row) = self.current_left.as_ref() else {
+                            return Err(DbError::Execution(
+                                "hash join missing current left row".into(),
+                            ));
+                        };
                         let raw_key = eval_key(
                             &self.left_keys,
-                            self.current_left.as_ref().unwrap(),
+                            left_row,
                             ctx,
                             catalog,
                             storage,
@@ -556,11 +587,19 @@ impl RowIterator for HashJoinIterator {
                             || !needs_unmatched_left);
                     let right_row = &self.right_materialized[ri];
                     let mut candidate = if can_move_left {
-                        let mut left_row = self.current_left.take().unwrap();
+                        let Some(mut left_row) = self.current_left.take() else {
+                            return Err(DbError::Execution(
+                                "hash join lost current left row".into(),
+                            ));
+                        };
                         left_row.reserve(right_row.len());
                         left_row
                     } else {
-                        let left_row = self.current_left.as_ref().unwrap();
+                        let Some(left_row) = self.current_left.as_ref() else {
+                            return Err(DbError::Execution(
+                                "hash join missing current left row".into(),
+                            ));
+                        };
                         let mut buf = Vec::with_capacity(left_row.len() + right_row.len());
                         buf.extend(left_row.iter().cloned());
                         buf

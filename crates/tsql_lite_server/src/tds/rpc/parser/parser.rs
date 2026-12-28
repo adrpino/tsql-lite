@@ -56,7 +56,7 @@ impl<'a> RpcFrameParser<'a> {
                 RpcProc::CursorPrepExec => CursorOp::PrepExec,
                 RpcProc::CursorUnprepare => CursorOp::Unprepare,
                 RpcProc::CursorOption => CursorOp::Option,
-                _ => unreachable!(),
+                _ => return Ok(None),
             };
             return self.parse_cursor_rpc(cursor_op);
         }

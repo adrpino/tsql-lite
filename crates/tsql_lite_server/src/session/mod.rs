@@ -138,7 +138,9 @@ pub(crate) fn highlight_sql_keywords(text: &str) -> String {
 
     while idx < text.len() {
         let rest = &text[idx..];
-        let ch = rest.chars().next().unwrap();
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
         let ch_len = ch.len_utf8();
 
         if !prev_word && is_word_char(ch) {

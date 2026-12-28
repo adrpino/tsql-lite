@@ -924,21 +924,29 @@ pub(crate) fn decode_bcp_value(
         );
 
     if is_max {
-        if pos.checked_add(8).is_none_or(|e| e > data.len()) {
-            return Err("Truncated BCP MAX length".to_string());
-        }
-        let total = u64::from_le_bytes(data[*pos..*pos + 8].try_into().unwrap());
-        *pos += 8;
+        let end = pos
+            .checked_add(8)
+            .filter(|&e| e <= data.len())
+            .ok_or_else(|| "Truncated BCP MAX length".to_string())?;
+        let arr: [u8; 8] = data[*pos..end]
+            .try_into()
+            .map_err(|_| "Truncated BCP MAX length".to_string())?;
+        let total = u64::from_le_bytes(arr);
+        *pos = end;
         if total == u64::MAX {
             return Ok(Value::Null);
         }
         let mut payload = Vec::new();
         loop {
-            if pos.checked_add(4).is_none_or(|e| e > data.len()) {
-                return Err("Truncated BCP MAX chunk length".to_string());
-            }
-            let chunk_len = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap()) as usize;
-            *pos += 4;
+            let len_end = pos
+                .checked_add(4)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| "Truncated BCP MAX chunk length".to_string())?;
+            let len_arr: [u8; 4] = data[*pos..len_end]
+                .try_into()
+                .map_err(|_| "Truncated BCP MAX chunk length".to_string())?;
+            let chunk_len = u32::from_le_bytes(len_arr) as usize;
+            *pos = len_end;
             if chunk_len == 0 {
                 break;
             }
@@ -1046,20 +1054,23 @@ pub(crate) fn decode_bcp_value(
         DataType::TinyInt if len >= 1 => Ok(Value::TinyInt(b[0])),
         DataType::SmallInt if len >= 2 => Ok(Value::SmallInt(i16::from_le_bytes([b[0], b[1]]))),
         DataType::Int if len >= 4 => Ok(Value::Int(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))),
-        DataType::BigInt if len >= 8 => {
-            Ok(Value::BigInt(i64::from_le_bytes(b[..8].try_into().unwrap())))
-        }
+        DataType::BigInt if len >= 8 => Ok(Value::BigInt(i64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))),
         DataType::Float if len == 4 => {
             let f = f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64;
             Ok(Value::Float(f.to_bits()))
         }
-        DataType::Float if len >= 8 => {
-            Ok(Value::Float(u64::from_le_bytes(b[..8].try_into().unwrap())))
-        }
+        DataType::Float if len >= 8 => Ok(Value::Float(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))),
         DataType::Decimal { .. } if len >= 19 => {
             let scale = b[1];
             let sign = b[2];
-            let raw_mag = u128::from_le_bytes(b[3..19].try_into().unwrap());
+            let arr: [u8; 16] = b[3..19]
+                .try_into()
+                .map_err(|_| "Truncated BCP DECIMAL payload".to_string())?;
+            let raw_mag = u128::from_le_bytes(arr);
             let mag = i128::try_from(raw_mag)
                 .map_err(|_| "BCP DECIMAL magnitude exceeds i128 range".to_string())?;
             let val = if sign == 0 {

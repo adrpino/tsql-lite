@@ -365,15 +365,19 @@ pub(crate) fn decode_sql_variant(bytes: &[u8]) -> Value {
         56 if body.len() >= 4 => {
             Value::Int(i32::from_le_bytes([body[0], body[1], body[2], body[3]]))
         }
-        127 if body.len() >= 8 => Value::BigInt(i64::from_le_bytes(body[..8].try_into().unwrap())),
+        127 if body.len() >= 8 => Value::BigInt(i64::from_le_bytes([
+            body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
+        ])),
         59 if body.len() >= 4 => {
             let f = f32::from_le_bytes([body[0], body[1], body[2], body[3]]) as f64;
             Value::Float(f.to_bits())
         }
-        62 if body.len() >= 8 => Value::Float(u64::from_le_bytes(body[..8].try_into().unwrap())),
-        60 if body.len() >= 8 => {
-            Value::Money(i64::from_le_bytes(body[..8].try_into().unwrap()) as i128)
-        }
+        62 if body.len() >= 8 => Value::Float(u64::from_le_bytes([
+            body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
+        ])),
+        60 if body.len() >= 8 => Value::Money(i64::from_le_bytes([
+            body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
+        ]) as i128),
         122 if body.len() >= 4 => {
             Value::SmallMoney(i32::from_le_bytes([body[0], body[1], body[2], body[3]]) as i64)
         }
@@ -461,8 +465,10 @@ pub(crate) fn decode_sql_variant(bytes: &[u8]) -> Value {
                 None => return Value::Null,
             }
         }
-        36 if body.len() >= 16 => {
-            let arr: [u8; 16] = body[..16].try_into().unwrap();
+        36 => {
+            let Ok(arr): Result<[u8; 16], _> = body.get(..16).unwrap_or(&[]).try_into() else {
+                return Value::Null;
+            };
             Value::UniqueIdentifier(Uuid::from_bytes_le(arr))
         }
         167 if body.len() >= 6 => Value::VarChar(decode_cp1252(&body[6..])),

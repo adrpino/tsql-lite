@@ -8,7 +8,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.3.83"
+version = "0.3.84"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/adrpino/tsql-lite"
@@ -22,6 +22,7 @@ strip = "symbols"
 [profile.dist]
 inherits = "release"
 lto = "thin"
+panic = "abort"
 
 [profile.release-wasm]
 inherits = "release"

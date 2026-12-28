@@ -55,9 +55,11 @@ pub(crate) fn eval_substring(
     let start_i = start.to_integer_i64().unwrap_or(1);
     let len_i = length.to_integer_i64().unwrap_or(0);
     if len_i < 0 {
-        return Err(DbError::Execution(
-            "Invalid length parameter passed to the substring function.".into(),
-        ));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 536,
+            message: "Invalid length parameter passed to the substring function.".into(),
+        });
     }
 
     if let Value::Binary(ref bytes) | Value::VarBinary(ref bytes) = val {

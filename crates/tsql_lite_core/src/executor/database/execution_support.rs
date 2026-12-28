@@ -432,6 +432,30 @@ where
         clock.as_ref(),
         options,
     );
+    let exec_res = if tx_manager.xact_state == -1 && tx_manager.depth > 0 {
+        transaction_exec::force_xact_abort(
+            state,
+            session_id,
+            tx_manager,
+            journal.as_mut(),
+            workspace,
+            &mut ctx,
+            options,
+        );
+        tx_manager.xact_state = 0;
+        ctx.frame.xact_state = 0;
+        ctx.frame.trancount = 0;
+        match exec_res {
+            Err(e) => Err(e),
+            Ok(()) => Err(DbError::Custom {
+                class: 16,
+                number: 3998,
+                message: "Uncommittable transaction is detected at the end of the batch. The transaction is rolled back.".into(),
+            }),
+        }
+    } else {
+        exec_res
+    };
     let current_database = ctx.metadata.database.clone();
 
     let dropped_physical = ctx.leave_scope_collect_table_vars();
@@ -475,6 +499,11 @@ where
         session_id,
         session,
         |ctx, state, session_id, tx_manager, journal, workspace, clock, options| {
+            {
+                let storage_guard = state.storage.read();
+                let (cat, _) = storage_guard.get_refs();
+                crate::executor::script::hoist_batch_declarations(stmts, cat, ctx);
+            }
             execute_stmt_loop(
                 state,
                 session_id,
@@ -486,7 +515,9 @@ where
                 ctx,
                 stmts,
                 |item| {
-                    last_res = item.result;
+                    if let Some(res) = item.result {
+                        last_res = Some(res);
+                    }
                 },
             )
         },

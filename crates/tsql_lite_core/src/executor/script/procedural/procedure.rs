@@ -385,7 +385,7 @@ impl<'a> ScriptExecutor<'a> {
                                     if !bare.starts_with('@') {
                                         Value::VarChar(bare.clone())
                                     } else {
-                                        return Err(DbError::invalid_identifier(bare));
+                                        return Err(DbError::undeclared_variable(bare));
                                     }
                                 } else {
                                     return Err(DbError::Execution(
@@ -612,7 +612,7 @@ impl<'a> ScriptExecutor<'a> {
             *out_var = coerce_value_to_type_with_dateformat(value, ty, &ctx.options.dateformat)?;
             return Ok(());
         }
-        Err(DbError::invalid_identifier(return_variable))
+        Err(DbError::undeclared_variable(return_variable))
     }
 
     fn execute_xp_qv(

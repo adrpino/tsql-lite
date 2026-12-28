@@ -17,6 +17,13 @@ pub(crate) fn eval_concat(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<Value, DbError> {
+    if args.len() < 2 || args.len() > 254 {
+        return Err(DbError::Custom {
+            class: 15,
+            number: 189,
+            message: "The concat function requires 2 to 254 arguments.".into(),
+        });
+    }
     let mut result = String::new();
     for arg in args {
         let val = eval_expr(arg, row, ctx, catalog, storage, clock)?;
@@ -40,10 +47,12 @@ pub(crate) fn eval_concat_ws(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<Value, DbError> {
-    if args.len() < 2 {
-        return Err(DbError::Execution(
-            "CONCAT_WS requires at least 2 arguments".into(),
-        ));
+    if args.len() < 3 || args.len() > 254 {
+        return Err(DbError::Custom {
+            class: 15,
+            number: 189,
+            message: "The concat_ws function requires 3 to 254 arguments.".into(),
+        });
     }
     let sep_val = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
     // SQL Server CONCAT_WS treats a NULL separator as an empty string (does not return NULL).
@@ -234,6 +243,7 @@ pub(crate) fn eval_isnumeric(
                     .trim_start_matches('$');
                 !stripped.is_empty()
                     && (no_commas.parse::<f64>().is_ok()
+                        || no_commas.replace(['d', 'D'], "e").parse::<f64>().is_ok()
                         || crate::executor::value_ops::coercion::numeric::parse_money_string(t)
                             .is_ok())
             }

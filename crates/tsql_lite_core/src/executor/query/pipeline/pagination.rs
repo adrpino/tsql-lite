@@ -20,10 +20,12 @@ pub(crate) fn apply_pagination(
 ) -> Result<Vec<Vec<crate::types::Value>>, DbError> {
     if let Some(top) = query.pagination.top.clone() {
         if top.with_ties && query.sort.order_by.is_empty() {
-            return Err(DbError::Execution(
-                "The TOP N WITH TIES clause is not allowed without a corresponding ORDER BY clause."
+            return Err(DbError::Custom {
+                class: 15,
+                number: 1062,
+                message: "The TOP N WITH TIES clause is not allowed without a corresponding ORDER BY clause."
                     .into(),
-            ));
+            });
         }
         let mut n = eval_top_count(
             &top,

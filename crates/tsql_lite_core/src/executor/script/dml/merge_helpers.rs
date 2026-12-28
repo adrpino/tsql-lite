@@ -260,7 +260,7 @@ pub(crate) fn merge_apply_update_action(
                     &ctx.options.dateformat,
                 )?;
             } else {
-                return Err(DbError::invalid_identifier(&assign.column));
+                return Err(DbError::undeclared_variable(&assign.column));
             }
             continue;
         }

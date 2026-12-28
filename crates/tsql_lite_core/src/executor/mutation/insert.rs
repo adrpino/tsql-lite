@@ -342,9 +342,12 @@ impl<'a> MutationExecutor<'a> {
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<StoredRow, DbError> {
         if insert_columns.len() != values.len() {
-            return Err(DbError::Execution(
-                "insert column count does not match values count".to_string(),
-            ));
+            return Err(DbError::Custom {
+                class: 16,
+                number: 213,
+                message: "Column name or number of supplied values does not match table definition."
+                    .to_string(),
+            });
         }
 
         let mut final_values = vec![Value::Null; table.columns.len()];
@@ -500,6 +503,21 @@ impl<'a> MutationExecutor<'a> {
                             table.name
                         ),
                     });
+                }
+                let explicit_val = match &final_values[idx] {
+                    Value::TinyInt(v) => Some(*v as i64),
+                    Value::SmallInt(v) => Some(*v as i64),
+                    Value::Int(v) => Some(*v as i64),
+                    Value::BigInt(v) => Some(*v),
+                    Value::Decimal(raw, scale) => {
+                        let divisor = 10_i128.pow(*scale as u32);
+                        Some((*raw / divisor) as i64)
+                    }
+                    _ => None,
+                };
+                if let Some(v) = explicit_val {
+                    self.catalog
+                        .record_explicit_identity_value(table.id, &col.name, v)?;
                 }
             }
         }

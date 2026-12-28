@@ -6513,3 +6513,150 @@ fn adversarial_ddl_dml_proc_v0381_differential() {
         "tsql_lite_dd_v0381",
     ));
 }
+
+// ── Live Sweep V0.3.82: 35+ parity fixes & generalized matrices ─────────
+
+const LIVE_SWEEP_V0382_SCALAR_COERCION_CASES: &[MegaCase] = &[
+    MegaCase { name: "bitwise_not_tinyint_0", sql: "SELECT ~CAST(0 AS TINYINT);", ordered: true },
+    MegaCase { name: "bitwise_not_tinyint_5", sql: "SELECT ~CAST(5 AS TINYINT);", ordered: true },
+    MegaCase { name: "bitwise_not_tinyint_255", sql: "SELECT ~CAST(255 AS TINYINT);", ordered: true },
+    MegaCase { name: "bitwise_not_smallint_5", sql: "SELECT ~CAST(5 AS SMALLINT);", ordered: true },
+    MegaCase { name: "bitwise_not_int_0", sql: "SELECT ~CAST(0 AS INT);", ordered: true },
+    MegaCase { name: "bitwise_not_bigint_0", sql: "SELECT ~CAST(0 AS BIGINT);", ordered: true },
+    MegaCase { name: "abs_tinyint_basetype", sql: "SELECT ABS(CAST(5 AS TINYINT)), CAST(SQL_VARIANT_PROPERTY(ABS(CAST(5 AS TINYINT)), 'BaseType') AS VARCHAR(20));", ordered: true },
+    MegaCase { name: "abs_smallint_min_widens_int", sql: "SELECT ABS(CAST(-32768 AS SMALLINT)), CAST(SQL_VARIANT_PROPERTY(ABS(CAST(-32768 AS SMALLINT)), 'BaseType') AS VARCHAR(20));", ordered: true },
+    MegaCase { name: "abs_bigint_basetype", sql: "SELECT ABS(CAST(-5 AS BIGINT)), CAST(SQL_VARIANT_PROPERTY(ABS(CAST(-5 AS BIGINT)), 'BaseType') AS VARCHAR(20));", ordered: true },
+    MegaCase { name: "abs_bigint_min_8115", sql: "SELECT ABS(CAST(-9223372036854775807 - CAST(1 AS BIGINT) AS BIGINT));", ordered: true },
+    MegaCase { name: "radians_tinyint_trunc", sql: "SELECT RADIANS(CAST(180 AS TINYINT)), CAST(SQL_VARIANT_PROPERTY(RADIANS(CAST(180 AS TINYINT)), 'BaseType') AS VARCHAR(20));", ordered: true },
+    MegaCase { name: "radians_smallint_trunc", sql: "SELECT RADIANS(CAST(180 AS SMALLINT)), CAST(SQL_VARIANT_PROPERTY(RADIANS(CAST(180 AS SMALLINT)), 'BaseType') AS VARCHAR(20));", ordered: true },
+    MegaCase { name: "radians_int_trunc", sql: "SELECT RADIANS(180), CAST(SQL_VARIANT_PROPERTY(RADIANS(180), 'BaseType') AS VARCHAR(20));", ordered: true },
+    MegaCase { name: "radians_bigint_trunc", sql: "SELECT RADIANS(CAST(180 AS BIGINT)), CAST(SQL_VARIANT_PROPERTY(RADIANS(CAST(180 AS BIGINT)), 'BaseType') AS VARCHAR(20));", ordered: true },
+    MegaCase { name: "radians_decimal_float", sql: "SELECT RADIANS(180.0);", ordered: true },
+    MegaCase { name: "degrees_int_trunc", sql: "SELECT DEGREES(1), CAST(SQL_VARIANT_PROPERTY(DEGREES(1), 'BaseType') AS VARCHAR(20));", ordered: true },
+    MegaCase { name: "degrees_bigint_trunc", sql: "SELECT DEGREES(CAST(1 AS BIGINT)), CAST(SQL_VARIANT_PROPERTY(DEGREES(CAST(1 AS BIGINT)), 'BaseType') AS VARCHAR(20));", ordered: true },
+    MegaCase { name: "exp_overflow_8115", sql: "SELECT EXP(1000);", ordered: true },
+    MegaCase { name: "cast_tinyint_to_varchar_star", sql: "SELECT CAST(CAST(200 AS TINYINT) AS VARCHAR(2));", ordered: true },
+    MegaCase { name: "cast_smallint_to_varchar_star", sql: "SELECT CAST(CAST(12345 AS SMALLINT) AS VARCHAR(3));", ordered: true },
+    MegaCase { name: "cast_int_to_varchar_star", sql: "SELECT CAST(12345 AS VARCHAR(3));", ordered: true },
+    MegaCase { name: "cast_int_to_char_star", sql: "SELECT CAST(12345 AS CHAR(3));", ordered: true },
+    MegaCase { name: "cast_bigint_to_varchar_8115", sql: "SELECT CAST(CAST(12345 AS BIGINT) AS VARCHAR(3));", ordered: true },
+    MegaCase { name: "cast_int_to_nvarchar_8115", sql: "SELECT CAST(12345 AS NVARCHAR(3));", ordered: true },
+    MegaCase { name: "isnull_tinyint_bad_str_245", sql: "SELECT ISNULL(CAST(NULL AS TINYINT), 'abc');", ordered: true },
+    MegaCase { name: "isnull_smallint_bad_str_245", sql: "SELECT ISNULL(CAST(NULL AS SMALLINT), 'abc');", ordered: true },
+    MegaCase { name: "isnull_int_bad_str_245", sql: "SELECT ISNULL(CAST(NULL AS INT), 'abc');", ordered: true },
+    MegaCase { name: "isnull_bit_bad_str_245", sql: "SELECT ISNULL(CAST(NULL AS BIT), 'abc');", ordered: true },
+    MegaCase { name: "isnull_bigint_bad_str_8114", sql: "SELECT ISNULL(CAST(NULL AS BIGINT), 'abc');", ordered: true },
+    MegaCase { name: "isnull_decimal_bad_str_8114", sql: "SELECT ISNULL(CAST(NULL AS DECIMAL(10,2)), 'abc');", ordered: true },
+    MegaCase { name: "isnull_float_bad_str_8114", sql: "SELECT ISNULL(CAST(NULL AS FLOAT), 'abc');", ordered: true },
+    MegaCase { name: "isnull_money_bad_str_235", sql: "SELECT ISNULL(CAST(NULL AS MONEY), 'abc');", ordered: true },
+    MegaCase { name: "isnull_int_num_str_coerces", sql: "SELECT ISNULL(CAST(NULL AS INT), '42');", ordered: true },
+    MegaCase { name: "isdate_min_boundary", sql: "SELECT ISDATE('1752-12-31'), ISDATE('1753-01-01'), ISDATE('2024-02-29'), ISDATE('2023-02-29'), ISDATE(''), ISDATE(NULL);", ordered: true },
+    MegaCase { name: "isnumeric_fortran_d_and_edges", sql: "SELECT ISNUMERIC('1d5'), ISNUMERIC('1D5'), ISNUMERIC('1e5'), ISNUMERIC('$10'), ISNUMERIC('1,000'), ISNUMERIC('+'), ISNUMERIC('-'), ISNUMERIC('.'), ISNUMERIC(''), ISNUMERIC('abc');", ordered: true },
+    MegaCase { name: "substring_len_neg_536", sql: "SELECT SUBSTRING('abc', 1, -1);", ordered: true },
+];
+
+const LIVE_SWEEP_V0382_CLAUSE_ARITY_CASES: &[MegaCase] = &[
+    MegaCase { name: "concat_1_arg_189", sql: "SELECT CONCAT('a');", ordered: true },
+    MegaCase { name: "concat_ws_2_args_189", sql: "SELECT CONCAT_WS(',', 'a');", ordered: true },
+    MegaCase { name: "coalesce_1_arg_102", sql: "SELECT COALESCE(1);", ordered: true },
+    MegaCase { name: "coalesce_all_null_4127", sql: "SELECT COALESCE(NULL, NULL);", ordered: true },
+    MegaCase { name: "iif_both_null_8133", sql: "SELECT IIF(1=1, NULL, NULL);", ordered: true },
+    MegaCase { name: "case_all_null_8133", sql: "SELECT CASE WHEN 1=1 THEN NULL ELSE NULL END;", ordered: true },
+    MegaCase { name: "ntile_null_bucket_4116", sql: "CREATE TABLE wnn (k INT); INSERT INTO wnn VALUES (1); SELECT NTILE(NULL) OVER (ORDER BY k) FROM wnn;", ordered: true },
+    MegaCase { name: "nested_window_4109", sql: "CREATE TABLE wn (k INT); SELECT ROW_NUMBER() OVER (ORDER BY ROW_NUMBER() OVER (ORDER BY k)) FROM wn;", ordered: true },
+    MegaCase { name: "top_with_ties_no_order_by_1062", sql: "CREATE TABLE ttn (a INT); SELECT TOP (1) WITH TIES a FROM ttn;", ordered: true },
+    MegaCase { name: "union_order_by_non_output_104", sql: "CREATE TABLE uo (a INT, b INT); SELECT a FROM uo UNION SELECT a FROM uo ORDER BY b;", ordered: true },
+    MegaCase { name: "insert_col_count_mismatch_213", sql: "CREATE TABLE icm (a INT, b INT); INSERT INTO icm VALUES (1, 2, 3);", ordered: true },
+];
+
+const LIVE_SWEEP_V0382_PROC_IDENTITY_TX_CASES: &[MegaCase] = &[
+    MegaCase { name: "undeclared_var_set_137", sql: "SET @nope = 1;", ordered: true },
+    MegaCase { name: "sp_executesql_cant_see_caller_var_137", sql: "DECLARE @x INT = 5; EXEC sp_executesql N'SELECT @x';", ordered: true },
+    MegaCase { name: "declare_batch_scoped_in_if", sql: "IF 1 = 0 DECLARE @y INT = 10; SELECT @y;", ordered: true },
+    MegaCase { name: "select_var_where_false_keeps", sql: "DECLARE @x INT = 1; SELECT @x = 2 WHERE 1 = 0; SELECT @x;", ordered: true },
+    MegaCase {
+        name: "scope_identity_vs_at_identity_trigger",
+        sql: "CREATE TABLE si_p (id INT IDENTITY(1,1), v INT); CREATE TABLE si_c (id INT IDENTITY(100,1), v INT);\nGO\nCREATE TRIGGER tr_si ON si_p AFTER INSERT AS INSERT INTO si_c (v) VALUES (1);\nGO\nINSERT INTO si_p (v) VALUES (10); SELECT SCOPE_IDENTITY(), @@IDENTITY;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "identity_insert_advances_seed",
+        sql: "CREATE TABLE iia (id INT IDENTITY(1,1), v INT); SET IDENTITY_INSERT iia ON; INSERT INTO iia (id, v) VALUES (10, 1); SET IDENTITY_INSERT iia OFF; INSERT INTO iia (v) VALUES (2); SELECT id, v FROM iia ORDER BY id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "xact_state_on_trailing_rollback",
+        sql: "SET XACT_ABORT ON; BEGIN TRY BEGIN TRAN; SELECT 1/0; END TRY BEGIN CATCH SELECT XACT_STATE(); IF @@TRANCOUNT > 0 ROLLBACK; END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "xact_state_off_trailing_rollback",
+        sql: "SET XACT_ABORT OFF; BEGIN TRY BEGIN TRAN; SELECT 1/0; END TRY BEGIN CATCH SELECT XACT_STATE(); IF @@TRANCOUNT > 0 ROLLBACK; END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "uncommittable_tx_batch_end_3998",
+        sql: "SET XACT_ABORT ON; BEGIN TRY BEGIN TRAN; SELECT 1/0; END TRY BEGIN CATCH SELECT XACT_STATE(); END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "msg137_xact_abort_off_keeps_tx_committable",
+        sql: "SET XACT_ABORT OFF; BEGIN TRAN; EXEC('SELECT @nope'); DECLARE @xs INT = XACT_STATE(); ROLLBACK; SELECT @xs;",
+        ordered: true,
+    },
+];
+
+const LIVE_SWEEP_V0382_DDL_JSON_HASH_CASES: &[MegaCase] = &[
+    MegaCase { name: "alter_col_not_null_with_null_515", sql: "CREATE TABLE acn (id INT NULL); INSERT INTO acn VALUES (NULL); ALTER TABLE acn ALTER COLUMN id INT NOT NULL;", ordered: true },
+    MegaCase { name: "drop_col_with_default_5074", sql: "CREATE TABLE dcd (id INT, c INT DEFAULT 1); ALTER TABLE dcd DROP COLUMN c;", ordered: true },
+    MegaCase { name: "json_modify_strict_missing_13608", sql: "SELECT JSON_MODIFY(N'{\"a\":1}', 'strict $.nope', 2);", ordered: true },
+    MegaCase { name: "json_modify_strict_null_missing_13608", sql: "SELECT JSON_MODIFY(N'{\"a\":1}', 'strict $.nope', NULL);", ordered: true },
+    MegaCase { name: "json_value_invalid_path_13607", sql: "SELECT JSON_VALUE(N'{\"a\":1}', 'badpath');", ordered: true },
+    MegaCase { name: "hashbytes_null_lit_arg2_8116", sql: "SELECT HASHBYTES('SHA2_256', NULL);", ordered: true },
+    MegaCase { name: "hashbytes_null_lit_arg1_8116", sql: "SELECT HASHBYTES(NULL, 'abc');", ordered: true },
+    MegaCase { name: "hashbytes_typed_null_returns_null", sql: "SELECT HASHBYTES('SHA2_256', CAST(NULL AS VARCHAR(10)));", ordered: true },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_scalar_coercion_v0382_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "SCALAR COERCION V0.3.82 MATRIX",
+        LIVE_SWEEP_V0382_SCALAR_COERCION_CASES,
+        "tsql_lite_sc_v0382",
+    ));
+}
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_clause_arity_v0382_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "CLAUSE ARITY V0.3.82 MATRIX",
+        LIVE_SWEEP_V0382_CLAUSE_ARITY_CASES,
+        "tsql_lite_ca_v0382",
+    ));
+}
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_proc_identity_tx_v0382_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "PROC/IDENTITY/TX V0.3.82 MATRIX",
+        LIVE_SWEEP_V0382_PROC_IDENTITY_TX_CASES,
+        "tsql_lite_pit_v0382",
+    ));
+}
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_ddl_json_hash_v0382_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "DDL/JSON/HASH V0.3.82 MATRIX",
+        LIVE_SWEEP_V0382_DDL_JSON_HASH_CASES,
+        "tsql_lite_djh_v0382",
+    ));
+}

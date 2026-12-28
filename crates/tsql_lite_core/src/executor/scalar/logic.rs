@@ -17,10 +17,19 @@ pub(crate) fn eval_coalesce(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<Value, DbError> {
-    if args.is_empty() {
-        return Err(DbError::Execution(
-            "COALESCE requires at least one argument".into(),
-        ));
+    if args.len() < 2 {
+        return Err(DbError::Custom {
+            class: 15,
+            number: 102,
+            message: "Incorrect syntax near ')'.".into(),
+        });
+    }
+    if args.iter().all(|a| matches!(a, Expr::Null)) {
+        return Err(DbError::Custom {
+            class: 16,
+            number: 4127,
+            message: "At least one of the arguments to COALESCE must be an expression that is not the NULL constant.".into(),
+        });
     }
     let mut chosen = Value::Null;
     for arg in args {
@@ -240,6 +249,54 @@ pub(crate) fn eval_isnull(
                     return Ok(Value::VarBinary(b));
                 }
             }
+            crate::types::DataType::TinyInt
+            | crate::types::DataType::SmallInt
+            | crate::types::DataType::Int
+            | crate::types::DataType::BigInt
+            | crate::types::DataType::Bit
+            | crate::types::DataType::Float
+            | crate::types::DataType::Decimal { .. }
+            | crate::types::DataType::Money
+            | crate::types::DataType::SmallMoney => {
+                let is_str = matches!(
+                    right,
+                    Value::Char(_) | Value::VarChar(_) | Value::NChar(_) | Value::NVarChar(_)
+                );
+                let coerced = crate::executor::value_ops::coerce_value_to_type_with_dateformat(
+                    right,
+                    &target_ty,
+                    &ctx.options.dateformat,
+                );
+                return match coerced {
+                    Ok(v) => Ok(v),
+                    Err(_) if is_str => match target_ty {
+                        crate::types::DataType::BigInt => Err(DbError::Custom {
+                            class: 16,
+                            number: 8114,
+                            message: "Error converting data type varchar to bigint.".into(),
+                        }),
+                        crate::types::DataType::Decimal { .. } => Err(DbError::Custom {
+                            class: 16,
+                            number: 8114,
+                            message: "Error converting data type varchar to numeric.".into(),
+                        }),
+                        crate::types::DataType::Float => Err(DbError::Custom {
+                            class: 16,
+                            number: 8114,
+                            message: "Error converting data type varchar to float.".into(),
+                        }),
+                        crate::types::DataType::Money | crate::types::DataType::SmallMoney => {
+                            Err(DbError::Custom {
+                                class: 16,
+                                number: 235,
+                                message: "Cannot convert a char value to money. The char value has incorrect syntax.".into(),
+                            })
+                        }
+                        _ => coerced,
+                    },
+                    Err(e) => Err(e),
+                };
+            }
             _ => {}
         }
     }
@@ -290,6 +347,13 @@ pub(crate) fn eval_iif(
             class: 15,
             number: 4145,
             message: "An expression of non-boolean type specified in a context where a condition is expected.".into(),
+        });
+    }
+    if matches!(args[1], Expr::Null) && matches!(args[2], Expr::Null) {
+        return Err(DbError::Custom {
+            class: 15,
+            number: 8133,
+            message: "At least one of the result expressions in a CASE specification must be an expression other than the NULL constant.".into(),
         });
     }
     let condition = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;

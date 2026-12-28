@@ -772,6 +772,19 @@ pub(crate) fn alter_table(
                         stmt.table.name
                     ),
                 })?;
+            if table_mut.columns[col_idx].default.is_some() {
+                let dep_name = table_mut.columns[col_idx]
+                    .default_constraint_name
+                    .clone()
+                    .unwrap_or_else(|| format!("DF__{}__{}", stmt.table.name, col_name));
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 5074,
+                    message: format!(
+                        "The object '{dep_name}' is dependent on column '{col_name}'."
+                    ),
+                });
+            }
             table_mut.columns.remove(col_idx);
             executor.catalog.set_column_mask(table_id, &col_name, None);
 
@@ -796,6 +809,37 @@ pub(crate) fn alter_table(
                 )));
             }
             let resolved_dt = resolve_data_type_spec(&data_type, executor.catalog);
+            if nullable == Some(false) {
+                let col_check = executor
+                    .catalog
+                    .find_table(&schema_name, &stmt.table.name)
+                    .ok_or_else(|| DbError::table_not_found(&schema_name, &stmt.table.name))?
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| c.name.eq_ignore_ascii_case(&name))
+                    .map(|(i, c)| (i, c.nullable));
+                if let Some((col_idx, true)) = col_check {
+                    let has_null = executor
+                        .storage
+                        .get_rows(table_id)?
+                        .into_iter()
+                        .any(|r| {
+                            !r.deleted
+                                && matches!(r.values.get(col_idx), Some(crate::types::Value::Null))
+                        });
+                    if has_null {
+                        return Err(DbError::Custom {
+                            class: 16,
+                            number: 515,
+                            message: format!(
+                                "Cannot insert the value NULL into column '{name}', table '{}'; column does not allow nulls. ALTER TABLE fails.",
+                                stmt.table.name
+                            ),
+                        });
+                    }
+                }
+            }
             let table_mut = executor
                 .catalog
                 .find_table_mut(&schema_name, &stmt.table.name)

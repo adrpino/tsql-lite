@@ -60,7 +60,7 @@ static SYSTEM_VARIABLES: &[SystemVariable] = &[
     },
     SystemVariable {
         name: "@@IDENTITY",
-        handler: |ctx| match ctx.current_scope_identity().or(*ctx.session.last_identity) {
+        handler: |ctx| match *ctx.session.last_identity {
             Some(id) => Value::Decimal(id as i128, 0),
             None => Value::Null,
         },

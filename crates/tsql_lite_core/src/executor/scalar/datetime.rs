@@ -631,7 +631,9 @@ pub(crate) fn eval_isdate(
     if s.trim().is_empty() {
         return Ok(Value::Int(0));
     }
-    let is_valid = parse_datetime_parts(&s, &ctx.options.dateformat).is_ok();
+    let is_valid = parse_datetime_parts(&s, &ctx.options.dateformat)
+        .map(|(y, _, _, _, _, _)| (1753..=9999).contains(&y))
+        .unwrap_or(false);
     Ok(Value::Int(if is_valid { 1 } else { 0 }))
 }
 

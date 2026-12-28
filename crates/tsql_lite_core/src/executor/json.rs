@@ -156,6 +156,16 @@ fn strip_prefix_word_ci<'a>(s: &'a str, word: &str) -> Option<&'a str> {
 pub fn json_value(json_str: &str, path: &str) -> Result<Value, DbError> {
     let json = parse_json(json_str)?;
     let mods = split_json_path_modifiers(path);
+    if !mods.rest.starts_with('$') {
+        let ch = mods.rest.chars().next().unwrap_or(' ');
+        return Err(DbError::Custom {
+            class: 16,
+            number: 13607,
+            message: format!(
+                "JSON path is not properly formatted. Unexpected character '{ch}' is found at position 0."
+            ),
+        });
+    }
     let normalized_path = normalize_json_path(mods.rest);
 
     let result = json_value_at_path(&json, &normalized_path);
@@ -272,15 +282,25 @@ pub fn json_modify_value(
     if new_val.is_null() {
         if mods.strict {
             if json_value_at_path(&json, &normalized_path).is_none() {
-                return Err(DbError::Execution(
-                    "Property cannot be found on the specified JSON path.".into(),
-                ));
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 13608,
+                    message: "Property cannot be found on the specified JSON path.".into(),
+                });
             }
             set_json_value(&mut json, &normalized_path, JsonValue::Null);
         } else {
             delete_json_value(&mut json, &normalized_path);
         }
         return Ok(Value::NVarChar(json_to_string(&json)));
+    }
+
+    if mods.strict && json_value_at_path(&json, &normalized_path).is_none() {
+        return Err(DbError::Custom {
+            class: 16,
+            number: 13608,
+            message: "Property cannot be found on the specified JSON path.".into(),
+        });
     }
 
     let jv = sql_value_to_json_value(new_val, embed_raw_json);

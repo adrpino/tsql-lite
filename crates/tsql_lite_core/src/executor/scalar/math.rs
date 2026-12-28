@@ -269,14 +269,8 @@ pub(crate) fn eval_abs(
         return Ok(Value::Null);
     }
     match &val {
-        Value::TinyInt(v) => Ok(Value::TinyInt(*v)),
-        Value::SmallInt(v) => v.checked_abs().map(Value::SmallInt).ok_or_else(|| {
-            DbError::Custom {
-                class: 16,
-                number: 8115,
-                message: "Arithmetic overflow error converting expression to data type smallint.".into(),
-            }
-        }),
+        Value::TinyInt(v) => Ok(Value::Int(*v as i32)),
+        Value::SmallInt(v) => Ok(Value::Int((*v as i32).abs())),
         Value::Int(v) => v.checked_abs().map(Value::Int).ok_or_else(|| {
             DbError::Custom {
                 class: 16,
@@ -666,9 +660,11 @@ pub(crate) fn eval_exp(
     let f = value_to_f64(&val)?;
     let result = f.exp();
     if !result.is_finite() {
-        return Err(DbError::Execution(
-            "Arithmetic overflow error converting expression to data type float.".into(),
-        ));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 8115,
+            message: "Arithmetic overflow error converting expression to data type float.".into(),
+        });
     }
     Ok(Value::Float(result.to_bits()))
 }
@@ -840,7 +836,7 @@ pub(crate) fn eval_degrees(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<Value, DbError> {
-    eval_math_unary_float(args, row, ctx, catalog, storage, clock, "DEGREES", |f| {
+    eval_angle_conv(args, row, ctx, catalog, storage, clock, "DEGREES", |f| {
         f.to_degrees()
     })
 }
@@ -853,9 +849,36 @@ pub(crate) fn eval_radians(
     storage: &dyn Storage,
     clock: &dyn Clock,
 ) -> Result<Value, DbError> {
-    eval_math_unary_float(args, row, ctx, catalog, storage, clock, "RADIANS", |f| {
+    eval_angle_conv(args, row, ctx, catalog, storage, clock, "RADIANS", |f| {
         f.to_radians()
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_angle_conv(
+    args: &[Expr],
+    row: &[ContextTable],
+    ctx: &mut ExecutionContext,
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+    name: &str,
+    op: impl FnOnce(f64) -> f64,
+) -> Result<Value, DbError> {
+    if args.len() != 1 {
+        return Err(DbError::Execution(format!("{name} expects 1 argument")));
+    }
+    let val = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+    if val.is_null() {
+        return Ok(Value::Null);
+    }
+    let f = value_to_f64(&val)?;
+    let out = op(f);
+    match val {
+        Value::TinyInt(_) | Value::SmallInt(_) | Value::Int(_) => Ok(Value::Int(out as i32)),
+        Value::BigInt(_) => Ok(Value::BigInt(out as i64)),
+        _ => Ok(Value::Float(out.to_bits())),
+    }
 }
 
 pub(crate) fn eval_rand(

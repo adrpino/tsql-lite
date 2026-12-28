@@ -721,13 +721,8 @@ const BUILTIN_NULL_MATRIX: &[(&str, NullSpec)] = &[
     ("VECTOR_NORMALIZE", NullSpec::Exempt),
     ("VECTORPROPERTY", NullSpec::Exempt),
     // --- Crypto / Compression ---
-    (
-        "HASHBYTES",
-        NullSpec::Strict {
-            sample_args: &["'SHA2_256'", "'abc'"],
-            strict_positions: &[0, 1],
-        },
-    ),
+    // Untyped NULL literal raises Msg 8116 in SQL Server; typed NULL propagates NULL.
+    ("HASHBYTES", NullSpec::Exempt),
     (
         "COMPRESS",
         NullSpec::Strict {

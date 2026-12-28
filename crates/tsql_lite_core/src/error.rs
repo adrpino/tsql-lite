@@ -518,6 +518,15 @@ impl DbError {
         }
     }
 
+    pub fn undeclared_variable(variable: impl Into<String>) -> Self {
+        let name = variable.into();
+        DbError::Custom {
+            class: 15,
+            number: 137,
+            message: format!("Must declare the scalar variable \"{name}\"."),
+        }
+    }
+
     pub fn trigger_not_found(schema: impl Into<String>, trigger: impl Into<String>) -> Self {
         DbError::TriggerNotFound {
             schema: schema.into(),

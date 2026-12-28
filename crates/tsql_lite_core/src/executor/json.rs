@@ -1,13 +1,49 @@
+use std::cell::RefCell;
+
 use serde_json::Value as JsonValue;
 
 use crate::error::DbError;
 use crate::types::Value;
+
+const JSON_CACHE_MAX_BYTES: usize = 64 * 1024;
+
+thread_local! {
+    static LAST_PARSED_JSON: RefCell<Option<(String, JsonValue)>> = const { RefCell::new(None) };
+}
 
 pub fn parse_json(s: &str) -> Result<JsonValue, DbError> {
     serde_json::from_str(s).map_err(|e| DbError::Custom {
         class: 16,
         number: 13609,
         message: format!("JSON text is not properly formatted. {e}"),
+    })
+}
+
+/// Runs `f` with a parsed DOM for `s`, reusing a 1-slot thread-local cache when
+/// consecutive calls reference the same JSON text (e.g. `JSON_VALUE`, `JSON_QUERY`,
+/// and `JSON_MODIFY` reading the same column in one row).
+fn with_parsed_json<R>(s: &str, f: impl FnOnce(&JsonValue) -> Result<R, DbError>) -> Result<R, DbError> {
+    if s.len() > JSON_CACHE_MAX_BYTES {
+        let parsed = parse_json(s)?;
+        return f(&parsed);
+    }
+    LAST_PARSED_JSON.with(|cell| {
+        {
+            let borrowed = cell.borrow();
+            if let Some((ref cached_raw, ref cached_dom)) = *borrowed {
+                if cached_raw == s {
+                    return f(cached_dom);
+                }
+            }
+        }
+        let parsed = parse_json(s)?;
+        let mut slot = cell.borrow_mut();
+        *slot = Some((s.to_owned(), parsed));
+        if let Some((_, ref dom)) = *slot {
+            f(dom)
+        } else {
+            Err(DbError::Execution("JSON cache slot unexpectedly empty".into()))
+        }
     })
 }
 
@@ -219,74 +255,77 @@ fn validate_json_path(path: &str) -> Result<JsonPathModifiers<'_>, DbError> {
 }
 
 pub fn json_value(json_str: &str, path: &str) -> Result<Value, DbError> {
-    let json = parse_json(json_str)?;
     let mods = validate_json_path(path)?;
     let normalized_path = normalize_json_path(mods.rest);
 
-    let result = json_value_at_path(&json, &normalized_path);
-    match result {
-        None => {
-            if mods.strict {
-                Err(DbError::Custom {
-                    class: 16,
-                    number: 13608,
-                    message: "Property cannot be found on the specified JSON path.".into(),
-                })
-            } else {
-                Ok(Value::Null)
+    with_parsed_json(json_str, |json| {
+        let result = json_value_at_path(json, &normalized_path);
+        match result {
+            None => {
+                if mods.strict {
+                    Err(DbError::Custom {
+                        class: 16,
+                        number: 13608,
+                        message: "Property cannot be found on the specified JSON path.".into(),
+                    })
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            Some(JsonValue::Null) => Ok(Value::Null),
+            Some(JsonValue::String(s)) => Ok(Value::NVarChar(s.clone())),
+            Some(JsonValue::Number(n)) => Ok(Value::NVarChar(n.to_string())),
+            Some(JsonValue::Bool(b)) => Ok(Value::NVarChar(
+                if *b { "true" } else { "false" }.to_string(),
+            )),
+            Some(JsonValue::Object(_) | JsonValue::Array(_)) => {
+                if mods.strict {
+                    Err(DbError::Execution(
+                        "Scalar value cannot be found in the specified JSON path.".into(),
+                    ))
+                } else {
+                    Ok(Value::Null)
+                }
             }
         }
-        Some(JsonValue::Null) => Ok(Value::Null),
-        Some(JsonValue::String(s)) => Ok(Value::NVarChar(s.clone())),
-        Some(JsonValue::Number(n)) => Ok(Value::NVarChar(n.to_string())),
-        Some(JsonValue::Bool(b)) => Ok(Value::NVarChar(
-            if *b { "true" } else { "false" }.to_string(),
-        )),
-        Some(JsonValue::Object(_) | JsonValue::Array(_)) => {
-            if mods.strict {
-                Err(DbError::Execution(
-                    "Scalar value cannot be found in the specified JSON path.".into(),
-                ))
-            } else {
-                Ok(Value::Null)
-            }
-        }
-    }
+    })
 }
 
 pub fn json_query(json_str: &str, path: &str) -> Result<Value, DbError> {
-    let json = parse_json(json_str)?;
     let mods = validate_json_path(path)?;
     let normalized_path = normalize_json_path(mods.rest);
 
-    let result = json_value_at_path(&json, &normalized_path);
-    match result {
-        None => {
-            if mods.strict {
-                Err(DbError::Custom {
-                    class: 16,
-                    number: 13608,
-                    message: "Property cannot be found on the specified JSON path.".into(),
-                })
-            } else {
-                Ok(Value::Null)
+    with_parsed_json(json_str, |json| {
+        let result = json_value_at_path(json, &normalized_path);
+        match result {
+            None => {
+                if mods.strict {
+                    Err(DbError::Custom {
+                        class: 16,
+                        number: 13608,
+                        message: "Property cannot be found on the specified JSON path.".into(),
+                    })
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            Some(v @ (JsonValue::Object(_) | JsonValue::Array(_))) => {
+                Ok(Value::NVarChar(json_to_string(v)))
+            }
+            Some(_) => {
+                if mods.strict {
+                    Err(DbError::Custom {
+                        class: 16,
+                        number: 13624,
+                        message: "Object or array cannot be found in the specified JSON path."
+                            .into(),
+                    })
+                } else {
+                    Ok(Value::Null)
+                }
             }
         }
-        Some(v @ (JsonValue::Object(_) | JsonValue::Array(_))) => {
-            Ok(Value::NVarChar(json_to_string(v)))
-        }
-        Some(_) => {
-            if mods.strict {
-                Err(DbError::Custom {
-                    class: 16,
-                    number: 13624,
-                    message: "Object or array cannot be found in the specified JSON path.".into(),
-                })
-            } else {
-                Ok(Value::Null)
-            }
-        }
-    }
+    })
 }
 
 fn sql_value_to_json_value(val: &Value, embed_raw_json: bool) -> JsonValue {
@@ -324,7 +363,7 @@ pub fn json_modify_value(
     new_val: &Value,
     embed_raw_json: bool,
 ) -> Result<Value, DbError> {
-    let mut json = parse_json(json_str)?;
+    let mut json = with_parsed_json(json_str, |dom| Ok(dom.clone()))?;
     let mods = validate_json_path(path)?;
     let normalized_path = normalize_json_path(mods.rest);
 
@@ -364,7 +403,7 @@ pub fn json_modify_value(
 }
 
 pub fn json_modify(json_str: &str, path: &str, new_value: &str) -> Result<Value, DbError> {
-    let mut json = parse_json(json_str)?;
+    let mut json = with_parsed_json(json_str, |dom| Ok(dom.clone()))?;
     let mods = validate_json_path(path)?;
     let normalized_path = normalize_json_path(mods.rest);
 
@@ -924,5 +963,26 @@ mod tests {
         assert_eq!(result, Value::NVarChar(r#"{"name":"new"}"#.to_string()));
         let err = json_modify(json, "name", "new").unwrap_err();
         assert_eq!(err.number(), 13607);
+    }
+
+    #[test]
+    fn test_json_cache_does_not_leak_mutations() {
+        let json = r#"{"name":"orig","meta":{"score":1}}"#;
+        assert_eq!(
+            json_value(json, "$.name").unwrap(),
+            Value::NVarChar("orig".to_string())
+        );
+        assert_eq!(
+            json_modify_value(json, "$.meta.score", &Value::Int(99), false).unwrap(),
+            Value::NVarChar(r#"{"meta":{"score":99},"name":"orig"}"#.to_string())
+        );
+        assert_eq!(
+            json_value(json, "$.meta.score").unwrap(),
+            Value::NVarChar("1".to_string())
+        );
+        assert_eq!(
+            json_query(json, "$.meta").unwrap(),
+            Value::NVarChar(r#"{"score":1}"#.to_string())
+        );
     }
 }

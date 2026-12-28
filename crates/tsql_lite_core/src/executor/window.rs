@@ -118,6 +118,20 @@ impl<'a> WindowExecutor<'a> {
             self.collect_window_exprs(&item.expr, &mut window_specs);
         }
 
+        if rows.is_empty() {
+            for (_, exprs) in &window_specs {
+                for expr in exprs {
+                    if let Expr::WindowFunction(wf) = expr {
+                        for arg in &wf.args {
+                            if !super::aggregates::expr_has_column_ref(arg) {
+                                let _ = eval_expr(arg, &[], ctx, self.catalog, self.storage, self.clock)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Map to store calculated values: results_map[window_expr_debug_string][row_idx] = value
         let mut results_map: HashMap<String, Vec<Value>> = HashMap::new();
 
@@ -151,44 +165,46 @@ impl<'a> WindowExecutor<'a> {
             }
 
             // 1. Pre-evaluate all partition and order expressions (Schwartzian Transform)
-            let mut window_rows: Vec<WindowRow> = rows
-                .iter()
-                .enumerate()
-                .map(|(idx, row)| {
-                    if let Some(gs) = groups {
-                        ctx.row.current_group = Some(gs[idx].clone());
+            let mut window_rows: Vec<WindowRow> = Vec::with_capacity(rows.len());
+            for (idx, row) in rows.iter().enumerate() {
+                if let Some(gs) = groups {
+                    ctx.row.current_group = Some(gs[idx].clone());
+                }
+                let p_vals = if is_partitionless {
+                    Vec::new()
+                } else {
+                    let mut v = Vec::with_capacity(spec.partition_by.len());
+                    for e in &spec.partition_by {
+                        let res = eval_expr(e, row, ctx, self.catalog, self.storage, self.clock);
+                        if res.is_err() {
+                            ctx.row.current_group = None;
+                        }
+                        v.push(res?);
                     }
-                    let p_vals = if is_partitionless {
-                        Vec::new()
-                    } else {
-                        spec.partition_by
-                            .iter()
-                            .map(|e| {
-                                eval_expr(e, row, ctx, self.catalog, self.storage, self.clock)
-                                    .unwrap_or(Value::Null)
-                            })
-                            .collect()
-                    };
-                    let o_vals = if is_const_order {
-                        Vec::new()
-                    } else {
-                        spec.order_by
-                            .iter()
-                            .map(|o| {
-                                eval_expr(&o.expr, row, ctx, self.catalog, self.storage, self.clock)
-                                    .unwrap_or(Value::Null)
-                            })
-                            .collect()
-                    };
+                    v
+                };
+                let o_vals = if is_const_order {
+                    Vec::new()
+                } else {
+                    let mut v = Vec::with_capacity(spec.order_by.len());
+                    for o in &spec.order_by {
+                        let res =
+                            eval_expr(&o.expr, row, ctx, self.catalog, self.storage, self.clock);
+                        if res.is_err() {
+                            ctx.row.current_group = None;
+                        }
+                        v.push(res?);
+                    }
+                    v
+                };
 
-                    WindowRow {
-                        original_idx: idx,
-                        row,
-                        partition_values: p_vals,
-                        order_values: o_vals,
-                    }
-                })
-                .collect();
+                window_rows.push(WindowRow {
+                    original_idx: idx,
+                    row,
+                    partition_values: p_vals,
+                    order_values: o_vals,
+                });
+            }
             ctx.row.current_group = None;
 
             // 2. Sort rows based on cached PARTITION BY and ORDER BY values
@@ -500,66 +516,47 @@ impl<'a> WindowExecutor<'a> {
             }
             WindowFunc::Lag => {
                 let offset = parse_lag_lead_offset(args.get(1))?;
+                let mut vals = Vec::with_capacity(n);
+                for w_row in partition {
+                    vals.push(eval_expr(
+                        &args[0],
+                        w_row.row,
+                        ctx,
+                        self.catalog,
+                        self.storage,
+                        self.clock,
+                    )?);
+                }
                 let mut out = Vec::with_capacity(n);
                 if ignore_nulls && offset > 0 {
-                    // O(n): evaluate args[0] once per row and track non-null values in a stack.
-                    let mut non_nulls: Vec<Value> = Vec::new();
-                    for w_row in partition {
+                    let mut non_nulls: Vec<&Value> = Vec::new();
+                    for (i, w_row) in partition.iter().enumerate() {
                         let found = if non_nulls.len() >= offset {
                             Some(non_nulls[non_nulls.len() - offset].clone())
                         } else {
                             None
                         };
-                        let cur_v = eval_expr(
-                            &args[0],
-                            w_row.row,
-                            ctx,
-                            self.catalog,
-                            self.storage,
-                            self.clock,
-                        )
-                        .unwrap_or(Value::Null);
-                        if !cur_v.is_null() {
-                            non_nulls.push(cur_v);
+                        if !vals[i].is_null() {
+                            non_nulls.push(&vals[i]);
                         }
                         let val = match found {
                             Some(v) => v,
-                            None => self.eval_lag_lead_default(args, w_row.row, ctx),
+                            None => self.eval_lag_lead_default(args, w_row.row, ctx)?,
                         };
                         out.push(val);
                     }
                 } else {
                     for (i, w_row) in partition.iter().enumerate() {
                         let found = if offset == 0 {
-                            Some(
-                                eval_expr(
-                                    &args[0],
-                                    w_row.row,
-                                    ctx,
-                                    self.catalog,
-                                    self.storage,
-                                    self.clock,
-                                )
-                                .unwrap_or(Value::Null),
-                            )
+                            Some(vals[i].clone())
                         } else if i >= offset {
-                            Some(
-                                eval_expr(
-                                    &args[0],
-                                    partition[i - offset].row,
-                                    ctx,
-                                    self.catalog,
-                                    self.storage,
-                                    self.clock,
-                                )
-                                .unwrap_or(Value::Null),
-                            )
+                            Some(vals[i - offset].clone())
                         } else {
                             None
                         };
                         out.push(match found {
                             Some(v) => v,
-                            None => self.eval_lag_lead_default(args, w_row.row, ctx),
+                            None => self.eval_lag_lead_default(args, w_row.row, ctx)?,
                         });
                     }
                 }
@@ -567,10 +564,20 @@ impl<'a> WindowExecutor<'a> {
             }
             WindowFunc::Lead => {
                 let offset = parse_lag_lead_offset(args.get(1))?;
+                let mut vals = Vec::with_capacity(n);
+                for w_row in partition {
+                    vals.push(eval_expr(
+                        &args[0],
+                        w_row.row,
+                        ctx,
+                        self.catalog,
+                        self.storage,
+                        self.clock,
+                    )?);
+                }
                 if ignore_nulls && offset > 0 {
-                    // O(n): reverse scan tracking non-null values seen ahead.
                     let mut out = vec![Value::Null; n];
-                    let mut non_nulls: Vec<Value> = Vec::new();
+                    let mut non_nulls: Vec<&Value> = Vec::new();
                     for i in (0..n).rev() {
                         let w_row = &partition[i];
                         let found = if non_nulls.len() >= offset {
@@ -578,21 +585,12 @@ impl<'a> WindowExecutor<'a> {
                         } else {
                             None
                         };
-                        let cur_v = eval_expr(
-                            &args[0],
-                            w_row.row,
-                            ctx,
-                            self.catalog,
-                            self.storage,
-                            self.clock,
-                        )
-                        .unwrap_or(Value::Null);
-                        if !cur_v.is_null() {
-                            non_nulls.push(cur_v);
+                        if !vals[i].is_null() {
+                            non_nulls.push(&vals[i]);
                         }
                         out[i] = match found {
                             Some(v) => v,
-                            None => self.eval_lag_lead_default(args, w_row.row, ctx),
+                            None => self.eval_lag_lead_default(args, w_row.row, ctx)?,
                         };
                     }
                     Ok(out)
@@ -600,52 +598,34 @@ impl<'a> WindowExecutor<'a> {
                     let mut out = Vec::with_capacity(n);
                     for (i, w_row) in partition.iter().enumerate() {
                         let found = if offset == 0 {
-                            Some(
-                                eval_expr(
-                                    &args[0],
-                                    w_row.row,
-                                    ctx,
-                                    self.catalog,
-                                    self.storage,
-                                    self.clock,
-                                )
-                                .unwrap_or(Value::Null),
-                            )
+                            Some(vals[i].clone())
                         } else if i + offset < n {
-                            Some(
-                                eval_expr(
-                                    &args[0],
-                                    partition[i + offset].row,
-                                    ctx,
-                                    self.catalog,
-                                    self.storage,
-                                    self.clock,
-                                )
-                                .unwrap_or(Value::Null),
-                            )
+                            Some(vals[i + offset].clone())
                         } else {
                             None
                         };
                         out.push(match found {
                             Some(v) => v,
-                            None => self.eval_lag_lead_default(args, w_row.row, ctx),
+                            None => self.eval_lag_lead_default(args, w_row.row, ctx)?,
                         });
                     }
                     Ok(out)
                 }
             }
             WindowFunc::FirstValue => {
+                let mut vals = Vec::with_capacity(n);
+                for w_row in partition {
+                    vals.push(eval_expr(
+                        &args[0],
+                        w_row.row,
+                        ctx,
+                        self.catalog,
+                        self.storage,
+                        self.clock,
+                    )?);
+                }
                 let mut out = Vec::with_capacity(n);
                 if ignore_nulls {
-                    // Pre-evaluate args[0] once and build next_non_null index array in O(n)
-                    // so every frame [start, end) resolves its first non-null in O(1)!
-                    let vals: Vec<Value> = partition
-                        .iter()
-                        .map(|w| {
-                            eval_expr(&args[0], w.row, ctx, self.catalog, self.storage, self.clock)
-                                .unwrap_or(Value::Null)
-                        })
-                        .collect();
                     let mut next_non_null = vec![n; n + 1];
                     for i in (0..n).rev() {
                         next_non_null[i] = if !vals[i].is_null() {
@@ -675,34 +655,26 @@ impl<'a> WindowExecutor<'a> {
                         if s >= e {
                             out.push(Value::Null);
                         } else {
-                            out.push(
-                                eval_expr(
-                                    &args[0],
-                                    partition[s].row,
-                                    ctx,
-                                    self.catalog,
-                                    self.storage,
-                                    self.clock,
-                                )
-                                .unwrap_or(Value::Null),
-                            );
+                            out.push(vals[s].clone());
                         }
                     }
                 }
                 Ok(out)
             }
             WindowFunc::LastValue => {
+                let mut vals = Vec::with_capacity(n);
+                for w_row in partition {
+                    vals.push(eval_expr(
+                        &args[0],
+                        w_row.row,
+                        ctx,
+                        self.catalog,
+                        self.storage,
+                        self.clock,
+                    )?);
+                }
                 let mut out = Vec::with_capacity(n);
                 if ignore_nulls {
-                    // Pre-evaluate args[0] once and build prev_non_null index array in O(n)
-                    // so every frame [start, end) resolves its last non-null in O(1)!
-                    let vals: Vec<Value> = partition
-                        .iter()
-                        .map(|w| {
-                            eval_expr(&args[0], w.row, ctx, self.catalog, self.storage, self.clock)
-                                .unwrap_or(Value::Null)
-                        })
-                        .collect();
                     let mut prev_non_null: Vec<Option<usize>> = vec![None; n];
                     let mut last_seen = None;
                     for i in 0..n {
@@ -730,17 +702,7 @@ impl<'a> WindowExecutor<'a> {
                         if s >= e {
                             out.push(Value::Null);
                         } else {
-                            out.push(
-                                eval_expr(
-                                    &args[0],
-                                    partition[e - 1].row,
-                                    ctx,
-                                    self.catalog,
-                                    self.storage,
-                                    self.clock,
-                                )
-                                .unwrap_or(Value::Null),
-                            );
+                            out.push(vals[e - 1].clone());
                         }
                     }
                 }
@@ -824,13 +786,11 @@ impl<'a> WindowExecutor<'a> {
         args: &[Expr],
         row: &JoinedRow,
         ctx: &mut ExecutionContext,
-    ) -> Value {
-        args.get(2)
-            .map(|e| {
-                eval_expr(e, row, ctx, self.catalog, self.storage, self.clock)
-                    .unwrap_or(Value::Null)
-            })
-            .unwrap_or(Value::Null)
+    ) -> Result<Value, DbError> {
+        match args.get(2) {
+            Some(e) => eval_expr(e, row, ctx, self.catalog, self.storage, self.clock),
+            None => Ok(Value::Null),
+        }
     }
 
     fn are_peers(&self, a: &WindowRow, b: &WindowRow) -> bool {

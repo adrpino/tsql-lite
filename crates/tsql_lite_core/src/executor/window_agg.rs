@@ -285,7 +285,7 @@ fn eval_partition_arg_values(
         }
     }
     for row in rows {
-        let v = eval_expr(expr, row, ctx, catalog, storage, clock).unwrap_or(Value::Null);
+        let v = eval_expr(expr, row, ctx, catalog, storage, clock)?;
         vals.push(v);
     }
     Ok(vals)

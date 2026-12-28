@@ -82,8 +82,9 @@ def main() -> int:
     base_bin, head_bin = sys.argv[1], sys.argv[2]
     rounds = int(os.environ.get("BENCH_ROUNDS", "3"))
     sample_count = int(os.environ.get("BENCH_SAMPLE_COUNT", "10"))
-    rel_limit = float(os.environ.get("BENCH_REL_THRESHOLD", "1.35"))
-    persistent_rel_limit = float(os.environ.get("BENCH_PERSISTENT_REL_THRESHOLD", "1.50"))
+    rel_limit = float(os.environ.get("BENCH_REL_THRESHOLD", "1.15"))
+    persistent_rel_limit = float(os.environ.get("BENCH_PERSISTENT_REL_THRESHOLD", "1.25"))
+    warn_rel_limit = float(os.environ.get("BENCH_WARN_REL_THRESHOLD", "1.07"))
     abs_floor_ns = float(os.environ.get("BENCH_ABS_FLOOR_US", "50")) * 1_000.0
 
     base_samples: dict[str, list[float]] = {}
@@ -108,6 +109,7 @@ def main() -> int:
 
     rows: list[tuple[str, float, float, float, str]] = []
     regressions: list[str] = []
+    warnings: list[str] = []
 
     for name in common:
         bs = base_samples[name]
@@ -121,10 +123,18 @@ def main() -> int:
             for bv, hv in zip(bs, hs)
             if hv > bv * limit and (hv - bv) > abs_floor_ns
         )
+        warn_hits = sum(
+            1
+            for bv, hv in zip(bs, hs)
+            if hv > bv * warn_rel_limit and (hv - bv) > abs_floor_ns
+        )
         ratio = h_med / b_med if b_med > 0 else 1.0
         if round_hits >= majority and h_med > b_med * limit and (h_med - b_med) > abs_floor_ns:
             status = f"FAIL ({round_hits}/{rounds})"
             regressions.append(name)
+        elif warn_hits >= majority and h_med > b_med * warn_rel_limit and (h_med - b_med) > abs_floor_ns:
+            status = f"WARN +{((ratio - 1) * 100):.0f}% ({warn_hits}/{rounds})"
+            warnings.append(name)
         elif ratio <= 0.85 and (b_med - h_med) > abs_floor_ns:
             status = f"{b_med / h_med:.2f}x faster"
         else:
@@ -133,7 +143,7 @@ def main() -> int:
 
     md_lines = [
         "### Benchmark A/B vs base (`divan`, interleaved)",
-        f"- Rounds: `{rounds}`, sample-count: `{sample_count}`, thresholds: `>{(rel_limit - 1)*100:.0f}%` (`>{(persistent_rel_limit - 1)*100:.0f}%` persistent) AND `>{abs_floor_ns/1000:.0f} µs` in `≥{majority}/{rounds}` rounds",
+        f"- Rounds: `{rounds}`, sample-count: `{sample_count}`, fail: `>{(rel_limit - 1)*100:.0f}%` (`>{(persistent_rel_limit - 1)*100:.0f}%` persistent), warn: `>{(warn_rel_limit - 1)*100:.0f}%`, abs floor: `>{abs_floor_ns/1000:.0f} µs` in `≥{majority}/{rounds}` rounds",
         "",
         "| Benchmark | Base median | Head median | Ratio | Status |",
         "| --- | ---: | ---: | ---: | --- |",
@@ -154,6 +164,8 @@ def main() -> int:
         with Path(summary_path).open("a", encoding="utf-8") as f:
             f.write(summary)
 
+    if warnings:
+        print(f"PERF WARNINGS ({len(warnings)}): {', '.join(warnings)}", file=sys.stderr)
     if regressions:
         print(f"REGRESSIONS DETECTED ({len(regressions)}): {', '.join(regressions)}", file=sys.stderr)
         return 1

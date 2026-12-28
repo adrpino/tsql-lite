@@ -35,9 +35,9 @@ fn test_state_restoration_on_savepoint_rollback() {
     // 6. Rollback to savepoint
     engine.exec("ROLLBACK TRANSACTION sp1").unwrap();
 
-    // 7. Verify state is restored to step 4
+    // 7. Verify table/identity restored to step 4 while local scalar @x is not rolled back (SQL Server)
     let r = engine.query("SELECT @x, SCOPE_IDENTITY()").unwrap();
-    assert_eq!(r.rows[0][0], Value::Int(20));
+    assert_eq!(r.rows[0][0], Value::Int(30));
     assert_eq!(r.rows[0][1], Value::Decimal(1, 0));
 
     // 8. Verify table content
@@ -57,8 +57,9 @@ fn test_state_restoration_on_full_rollback() {
     engine.exec("SET @x = 20").unwrap();
     engine.exec("ROLLBACK TRANSACTION").unwrap();
 
+    // In SQL Server, local scalar @variables are not rolled back by ROLLBACK.
     let r = engine.query("SELECT @x").unwrap();
-    assert_eq!(r.rows[0][0], Value::Int(10));
+    assert_eq!(r.rows[0][0], Value::Int(20));
 }
 
 #[test]
@@ -103,8 +104,9 @@ fn test_nested_begin_transaction_state_restoration() {
         engine.query("SELECT @@TRANCOUNT").unwrap().rows[0][0],
         Value::Int(0)
     );
+    // In SQL Server, local scalar @variables are not rolled back by ROLLBACK.
     assert_eq!(
         engine.query("SELECT @x").unwrap().rows[0][0],
-        Value::Int(10)
+        Value::Int(30)
     );
 }

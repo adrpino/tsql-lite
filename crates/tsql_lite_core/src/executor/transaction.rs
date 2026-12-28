@@ -175,22 +175,35 @@ where
         extra: &mut X,
     ) -> Result<bool, DbError> {
         let Some(tx) = self.active.as_mut() else {
-            return Err(DbError::Execution(
-                "ROLLBACK without active transaction".into(),
-            ));
+            return Err(DbError::Custom {
+                class: 16,
+                number: 3903,
+                message: "The ROLLBACK TRANSACTION request has no corresponding BEGIN TRANSACTION."
+                    .to_string(),
+            });
         };
 
         if let Some(sp_name) = savepoint {
+            if self.xact_state == -1 {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 3931,
+                    message: "The current transaction cannot be committed and cannot be rolled back to a savepoint. Roll back the entire transaction.".to_string(),
+                });
+            }
             // Savepoint rollback: restore from snapshot
             let Some(pos) = tx
                 .savepoints
                 .iter()
                 .rposition(|sp| sp.name.eq_ignore_ascii_case(&sp_name))
             else {
-                return Err(DbError::Execution(format!(
-                    "savepoint '{}' not found",
-                    sp_name
-                )));
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 6401,
+                    message: format!(
+                        "Cannot roll back {sp_name}. No transaction or savepoint of that name was found."
+                    ),
+                });
             };
             let snapshot = tx.savepoints[pos].clone();
             *catalog = snapshot.catalog_snapshot;

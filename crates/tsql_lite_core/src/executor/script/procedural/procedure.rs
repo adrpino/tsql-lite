@@ -482,6 +482,7 @@ impl<'a> ScriptExecutor<'a> {
             }
 
             hoist_procedure_declares(&body, ctx);
+            let entry_trancount = ctx.frame.trancount;
             let saved_last_proc_result = ctx.frame.last_proc_result.take();
             let proc_result = self.execute_batch(&body, ctx);
             let captured_proc_result = ctx.frame.last_proc_result.take();
@@ -538,6 +539,16 @@ impl<'a> ScriptExecutor<'a> {
                 Ok(crate::error::StmtOutcome::Ok(r)) => (r.or(captured_proc_result), Value::Int(0)),
                 Err(e) => return Err(e),
             };
+            if ctx.frame.trancount != entry_trancount {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 266,
+                    message: format!(
+                        "Transaction count after EXECUTE indicates a mismatching number of BEGIN and COMMIT statements. Previous count = {entry_trancount}, current count = {}.",
+                        ctx.frame.trancount
+                    ),
+                });
+            }
             self.assign_exec_return_value(&stmt.return_variable, return_value.clone(), ctx)?;
             let mut final_result = result;
             if let Some(res) = &mut final_result {

@@ -58,8 +58,9 @@ fn test_savepoint_rollback() {
     assert_eq!(r.rows.len(), 1);
     assert_eq!(r.rows[0][0], Value::Int(1));
 
+    // In SQL Server, local scalar @variables are not rolled back by ROLLBACK TO savepoint.
     let r = engine.query("SELECT @x").unwrap();
-    assert_eq!(r.rows[0][0], Value::Int(1));
+    assert_eq!(r.rows[0][0], Value::Int(2));
 
     engine.exec("COMMIT").unwrap();
 }
@@ -181,8 +182,9 @@ fn test_variable_rollback() {
 
     engine.exec("ROLLBACK").unwrap();
 
+    // In SQL Server, local scalar @variables are not rolled back by ROLLBACK.
     let r = engine.query("SELECT @x").unwrap();
-    assert_eq!(r.rows[0][0], Value::Int(10));
+    assert_eq!(r.rows[0][0], Value::Int(20));
 }
 
 #[test]

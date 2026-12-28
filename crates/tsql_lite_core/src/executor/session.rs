@@ -329,6 +329,8 @@ pub struct SessionExtras {
     /// Per-row cache so multiple `NEXT VALUE FOR seq` references in the same SELECT row
     /// return the same sequence value (SQL Server increments a sequence once per row).
     pub(crate) row_sequence_cache: Option<Vec<(String, String, i64)>>,
+    /// Lowercased savepoint names currently owned by the outer session transaction manager.
+    pub(crate) outer_savepoints: Vec<String>,
 }
 
 impl SessionExtras {
@@ -346,6 +348,7 @@ impl SessionExtras {
             virtual_table_cache: None,
             query_subquery_cache: None,
             row_sequence_cache: None,
+            outer_savepoints: Vec::new(),
         }
     }
 
@@ -362,6 +365,7 @@ impl SessionExtras {
         self.virtual_table_cache = None;
         self.query_subquery_cache = None;
         self.row_sequence_cache = None;
+        self.outer_savepoints.clear();
     }
 }
 

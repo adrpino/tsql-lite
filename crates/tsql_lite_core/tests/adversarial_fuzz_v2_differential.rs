@@ -1919,20 +1919,48 @@ fn build_deep_relational_queries(seed: u64, count: usize) -> Vec<(String, String
                 ("CTE_APPLY_CORR".to_string(), sql, true)
             }
             3 => {
-                // Set-op chain with NULLs, duplicates, and mixed numeric/string columns
+                // Set-op chain with NULLs, duplicates, and mixed numeric/string columns.
+                // Exercise both derived-table-wrapped and top-level/parenthesized forms so both
+                // query/executor and script/dml SetOp precedence paths are fuzz-tested.
                 let op1 = rng.pick(&set_ops);
                 let op2 = rng.pick(&set_ops);
-                let sql = format!(
-                    "SELECT q.k, q.v FROM (
-                         SELECT dept_id AS k, grade AS v FROM dbo.r_emp
-                         {op1}
-                         SELECT id AS k, 2 AS v FROM dbo.r_dept
-                         {op2}
-                         SELECT dept_id AS k, 3 AS v FROM dbo.r_proj
-                     ) q
-                     ORDER BY COALESCE(q.k, -99), COALESCE(q.v, -99);"
-                );
-                ("SET_OP_CHAIN".to_string(), sql, true)
+                let (sql, ordered) = match rng.usize(3) {
+                    0 => (
+                        format!(
+                            "SELECT q.k, q.v FROM (
+                                 SELECT dept_id AS k, grade AS v FROM dbo.r_emp
+                                 {op1}
+                                 SELECT id AS k, 2 AS v FROM dbo.r_dept
+                                 {op2}
+                                 SELECT dept_id AS k, 3 AS v FROM dbo.r_proj
+                             ) q
+                             ORDER BY COALESCE(q.k, -99), COALESCE(q.v, -99);"
+                        ),
+                        true,
+                    ),
+                    1 => (
+                        format!(
+                            "SELECT dept_id AS k, grade AS v FROM dbo.r_emp
+                             {op1}
+                             SELECT id AS k, 2 AS v FROM dbo.r_dept
+                             {op2}
+                             SELECT dept_id AS k, 3 AS v FROM dbo.r_proj
+                             ORDER BY k, v;"
+                        ),
+                        true,
+                    ),
+                    _ => (
+                        format!(
+                            "(SELECT dept_id AS k, grade AS v FROM dbo.r_emp)
+                             {op1}
+                             (SELECT id AS k, 2 AS v FROM dbo.r_dept)
+                             {op2}
+                             (SELECT dept_id AS k, 3 AS v FROM dbo.r_proj);"
+                        ),
+                        false,
+                    ),
+                };
+                ("SET_OP_CHAIN".to_string(), sql, ordered)
             }
             4 => {
                 // Window functions over joined rows inside CTE + outer filter
@@ -5982,4 +6010,350 @@ fn adversarial_binding_edge_cases_differential() {
         BINDING_EDGE_CASES,
         "tsql_lite_bind_edge",
     ));
+}
+
+const LIVE_PARITY_V0379_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "top_level_union_intersect_precedence",
+        sql: "SELECT 1 AS x UNION SELECT 2 INTERSECT SELECT 2;",
+        ordered: false,
+    },
+    MegaCase {
+        name: "parenthesized_union_intersect_precedence",
+        sql: "(SELECT 1 AS x) UNION (SELECT 2) INTERSECT (SELECT 2);",
+        ordered: false,
+    },
+    MegaCase {
+        name: "scalar_variable_survives_rollback",
+        sql: "DECLARE @x INT = 10; BEGIN TRAN; SET @x = 20; ROLLBACK; SELECT @x AS x_after;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "scalar_variable_survives_savepoint_rollback",
+        sql: "CREATE TABLE dbo.LpSp (Id INT);
+              DECLARE @x INT = 0;
+              BEGIN TRAN;
+              SET @x = 1;
+              INSERT INTO dbo.LpSp VALUES (@x);
+              SAVE TRAN sp1;
+              SET @x = 2;
+              INSERT INTO dbo.LpSp VALUES (@x);
+              ROLLBACK TRAN sp1;
+              COMMIT;
+              SELECT (SELECT COUNT(*) FROM dbo.LpSp) AS cnt, @x AS x_after;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "nested_rollback_in_proc_raises_266_and_zeroes_trancount",
+        sql: "CREATE TABLE dbo.LpProcT (Id INT);
+              GO
+              CREATE PROCEDURE dbo.LpRbProc AS
+              BEGIN
+                  BEGIN TRAN;
+                  INSERT INTO dbo.LpProcT VALUES (1);
+                  ROLLBACK TRAN;
+              END;
+              GO
+              DECLARE @err INT = 0;
+              BEGIN TRAN;
+              BEGIN TRY
+                  EXEC dbo.LpRbProc;
+              END TRY
+              BEGIN CATCH
+                  SET @err = ERROR_NUMBER();
+              END CATCH;
+              SELECT @err AS err, @@TRANCOUNT AS tc, (SELECT COUNT(*) FROM dbo.LpProcT) AS cnt;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "commit_without_tx_raises_3902",
+        sql: "BEGIN TRY COMMIT TRAN; END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS err; END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "rollback_without_tx_raises_3903",
+        sql: "BEGIN TRY ROLLBACK TRAN; END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS err; END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "rollback_missing_savepoint_raises_6401",
+        sql: "BEGIN TRAN;
+              DECLARE @err INT = 0;
+              BEGIN TRY ROLLBACK TRAN no_such_sp; END TRY BEGIN CATCH SET @err = ERROR_NUMBER(); END CATCH;
+              IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+              SELECT @err AS err;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "savepoint_rollback_in_doomed_tx_raises_3931",
+        sql: "CREATE TABLE dbo.LpDoom (Id INT PRIMARY KEY);
+              SET XACT_ABORT ON;
+              DECLARE @err INT = 0, @xs INT = 0;
+              BEGIN TRAN;
+              SAVE TRAN sp1;
+              BEGIN TRY
+                  INSERT INTO dbo.LpDoom VALUES (1);
+                  INSERT INTO dbo.LpDoom VALUES (1);
+              END TRY
+              BEGIN CATCH
+                  BEGIN TRY
+                      ROLLBACK TRAN sp1;
+                  END TRY
+                  BEGIN CATCH
+                      SET @err = ERROR_NUMBER();
+                      SET @xs = XACT_STATE();
+                  END CATCH;
+              END CATCH;
+              IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+              SELECT @err AS err, @xs AS xs;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "empty_unpivot_invalid_column_raises_207",
+        sql: "CREATE TABLE dbo.LpU (Id INT, A INT);
+              SELECT Id, K, V FROM dbo.LpU UNPIVOT (V FOR K IN (A, BogusCol)) AS P;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "ambiguous_column_empty_join_raises_209",
+        sql: "CREATE TABLE dbo.LpA (Id INT);
+              CREATE TABLE dbo.LpB (Id INT);
+              SELECT Id FROM dbo.LpA JOIN dbo.LpB ON dbo.LpA.Id = dbo.LpB.Id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "ambiguous_column_matching_join_raises_209",
+        sql: "CREATE TABLE dbo.LpA2 (Id INT);
+              CREATE TABLE dbo.LpB2 (Id INT);
+              INSERT INTO dbo.LpA2 VALUES (1);
+              INSERT INTO dbo.LpB2 VALUES (1);
+              SELECT Id FROM dbo.LpA2 JOIN dbo.LpB2 ON dbo.LpA2.Id = dbo.LpB2.Id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "lag_div0_propagates_8134",
+        sql: "CREATE TABLE dbo.LpW1 (Id INT, D INT);
+              INSERT INTO dbo.LpW1 VALUES (1, 1), (2, 0);
+              SELECT Id, LAG(10 / D, 1) OVER (ORDER BY Id) AS PrevVal FROM dbo.LpW1;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "within_group_div0_propagates_8134",
+        sql: "CREATE TABLE dbo.LpW2 (Id INT, D INT);
+              INSERT INTO dbo.LpW2 VALUES (1, 1), (2, 0);
+              SELECT STRING_AGG(CAST(Id AS VARCHAR(10)), ',') WITHIN GROUP (ORDER BY 10 / D) AS Agg FROM dbo.LpW2;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "window_sum_div0_propagates_8134",
+        sql: "CREATE TABLE dbo.LpW3 (Id INT, D INT);
+              INSERT INTO dbo.LpW3 VALUES (1, 1), (2, 0);
+              SELECT Id, SUM(10 / D) OVER () AS S FROM dbo.LpW3;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_live_parity_v0379_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "LIVE PARITY V0.3.79 REGRESSION MATRIX",
+        LIVE_PARITY_V0379_CASES,
+        "tsql_lite_lp_v0379",
+    ));
+}
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_fault_unpivot_tx_fuzz_differential() {
+    let seed: u64 = 0xFA01_7A20_2026_0379;
+    let mut rng = Rng::new(seed);
+    let report_only = std::env::var("SQLSERVER_FUZZ_REPORT_ONLY").is_ok();
+
+    let setup_sql = "
+        CREATE TABLE dbo.FzA (Id INT PRIMARY KEY, K INT, D INT, A INT, B INT);
+        CREATE TABLE dbo.FzB (Id INT PRIMARY KEY, K INT, D INT, Note VARCHAR(20));
+        CREATE TABLE dbo.FzEmpty (Id INT PRIMARY KEY, K INT, D INT, A INT, B INT);
+        CREATE TABLE dbo.FzEmpty2 (Id INT PRIMARY KEY, K INT, D INT);
+        INSERT INTO dbo.FzA VALUES (1, 10, 2, 5, NULL), (2, 20, 0, NULL, 7), (3, 30, 5, 11, 13);
+        INSERT INTO dbo.FzB VALUES (1, 10, 1, 'x'), (4, 40, 0, 'y');
+    ";
+
+    let mut cases: Vec<(String, String, bool)> = Vec::new();
+
+    // Family 1: Unqualified column ambiguity across empty, non-matching, and matching joins
+    let join_kinds = ["INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL OUTER JOIN", "CROSS JOIN"];
+    let ambig_cols = ["Id", "K", "D"];
+    let unq_pairs = [
+        ("FzA", "FzB"),
+        ("FzEmpty", "FzEmpty2"),
+        ("FzA", "FzEmpty2"),
+    ];
+    for i in 0..30 {
+        let (t1, t2) = *rng.pick(&unq_pairs);
+        let jk = *rng.pick(&join_kinds);
+        let col = *rng.pick(&ambig_cols);
+        let on = if jk == "CROSS JOIN" {
+            String::new()
+        } else {
+            " ON l.Id = r.Id".to_string()
+        };
+        let sel = if i % 5 == 0 {
+            format!("SELECT l.Id FROM dbo.{t1} l {jk} dbo.{t2} r{on} ORDER BY {col};")
+        } else {
+            format!("SELECT {col} FROM dbo.{t1} l {jk} dbo.{t2} r{on};")
+        };
+        cases.push((format!("AMBIG_{i}"), sel, true));
+    }
+
+    // Family 2: Empty & populated UNPIVOT with valid and mutated/bogus column names
+    let unpiv_tables = ["FzA", "FzEmpty"];
+    let col_sets: &[&[&str]] = &[
+        &["A", "B"],
+        &["A", "BogusCol"],
+        &["NoCol1", "NoCol2"],
+        &["B", "A"],
+    ];
+    for i in 0..24 {
+        let tbl = *rng.pick(&unpiv_tables);
+        let cols = *rng.pick(col_sets);
+        let col_list = cols.join(", ");
+        let sql = format!(
+            "SELECT Id, KName, Val FROM dbo.{tbl} UNPIVOT (Val FOR KName IN ({col_list})) AS u ORDER BY Id, KName;"
+        );
+        cases.push((format!("UNPIV_{i}"), sql, true));
+    }
+
+    // Family 3: Fault-injection expressions in window functions & WITHIN GROUP
+    let fault_exprs = ["10 / D", "1 / 0", "CAST('not_a_num' AS INT)", "10 / NULLIF(D, 0)"];
+    let win_templates = [
+        "LAG({e}, 1) OVER (ORDER BY Id)",
+        "LEAD({e}, 1) OVER (ORDER BY Id)",
+        "FIRST_VALUE({e}) OVER (ORDER BY Id)",
+        "LAST_VALUE({e}) OVER (ORDER BY Id)",
+        "SUM({e}) OVER ()",
+        "AVG({e}) OVER ()",
+        "MIN({e}) OVER (ORDER BY Id)",
+        "MAX({e}) OVER (ORDER BY Id)",
+    ];
+    for i in 0..32 {
+        let e = *rng.pick(&fault_exprs);
+        let tpl = *rng.pick(&win_templates);
+        let expr_sql = tpl.replace("{e}", e);
+        let tbl = if i % 4 == 0 { "FzEmpty" } else { "FzA" };
+        cases.push((
+            format!("WIN_FAULT_{i}"),
+            format!("SELECT Id, {expr_sql} AS v FROM dbo.{tbl} ORDER BY Id;"),
+            true,
+        ));
+    }
+    for i in 0..8 {
+        let e = *rng.pick(&fault_exprs);
+        let tbl = if i % 4 == 0 { "FzEmpty" } else { "FzA" };
+        cases.push((
+            format!("WG_FAULT_{i}"),
+            format!("SELECT STRING_AGG(CAST(Id AS VARCHAR(10)), ',') WITHIN GROUP (ORDER BY {e}) AS v FROM dbo.{tbl};"),
+            true,
+        ));
+    }
+
+    // Family 4: Randomized transaction / savepoint / @x / XACT_ABORT state-machine sequences
+    let tx_ops = [
+        "BEGIN TRAN;",
+        "SAVE TRAN sp1;",
+        "COMMIT TRAN;",
+        "ROLLBACK TRAN;",
+        "ROLLBACK TRAN sp1;",
+        "ROLLBACK TRAN missing_sp;",
+        "SET @x = @x + 1;",
+    ];
+    for i in 0..40 {
+        let xa = if i % 2 == 0 { "ON" } else { "OFF" };
+        let mut body = format!(
+            "SET XACT_ABORT {xa}; DECLARE @x INT = 0, @last_err INT = 0;\n"
+        );
+        let steps = 3 + rng.usize(4);
+        for s in 0..steps {
+            let op = if s == 2 && i % 3 == 0 {
+                "INSERT INTO dbo.FzTx VALUES (1); INSERT INTO dbo.FzTx VALUES (1);"
+            } else {
+                *rng.pick(&tx_ops)
+            };
+            body.push_str(&format!(
+                "BEGIN TRY {op} END TRY BEGIN CATCH SET @last_err = ERROR_NUMBER(); END CATCH;\n"
+            ));
+        }
+        body.push_str(
+            "DECLARE @tc INT = @@TRANCOUNT, @xs INT = XACT_STATE();\n\
+             IF @@TRANCOUNT > 0 ROLLBACK TRAN;\n\
+             SELECT @x AS x_val, @last_err AS last_err, @tc AS tc, @xs AS xs, (SELECT COUNT(*) FROM dbo.FzTx) AS cnt;",
+        );
+        cases.push((format!("TX_SM_{i}"), body, true));
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async move {
+        let cfg = LiveSqlServerConfig::from_env();
+        let mut client = connect_sqlserver(&cfg).await.expect("connect sqlserver");
+        let db_name = format!("tsql_lite_fault_tx_{}", std::process::id());
+        let drop_sql = format!(
+            "IF DB_ID('{db_name}') IS NOT NULL BEGIN ALTER DATABASE [{db_name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db_name}]; END;"
+        );
+        let _ = run_sqlserver_batch_detailed(&mut client, "USE master;").await;
+        let _ = run_sqlserver_batch_detailed(&mut client, &drop_sql).await;
+        run_sqlserver_batch_detailed(&mut client, &format!("CREATE DATABASE [{db_name}];"))
+            .await
+            .unwrap();
+        run_sqlserver_batch_detailed(&mut client, &format!("USE [{db_name}];"))
+            .await
+            .unwrap();
+        run_sqlserver_batch_detailed(&mut client, setup_sql)
+            .await
+            .unwrap();
+        run_sqlserver_batch_detailed(&mut client, "CREATE TABLE dbo.FzTx (Id INT PRIMARY KEY);")
+            .await
+            .unwrap();
+
+        let base_engine = Engine::new();
+        run_tsql_lite_batch_detailed(&base_engine, setup_sql).unwrap();
+
+        let mut pass = 0usize;
+        let mut fails: Vec<String> = Vec::new();
+        for (name, sql, ordered) in &cases {
+            let (ss_res, tl_res) = if name.starts_with("TX_SM_") {
+                let _ = run_sqlserver_batch_detailed(&mut client, "IF @@TRANCOUNT > 0 ROLLBACK TRAN; DELETE FROM dbo.FzTx;").await;
+                let ss = run_sqlserver_batch_detailed(&mut client, sql).await;
+                let _ = run_sqlserver_batch_detailed(&mut client, "IF @@TRANCOUNT > 0 ROLLBACK TRAN;").await;
+
+                let eng = Engine::new();
+                run_tsql_lite_batch_detailed(&eng, "CREATE TABLE dbo.FzTx (Id INT PRIMARY KEY);").unwrap();
+                let tl = run_tsql_lite_batch_detailed(&eng, sql);
+                (ss, tl)
+            } else {
+                let ss = run_sqlserver_batch_detailed(&mut client, sql).await;
+                let tl = run_tsql_lite_batch_detailed(&base_engine, sql);
+                (ss, tl)
+            };
+
+            match (ss_res, tl_res) {
+                (Ok(s), Ok(t)) if exact_rows_equal(&s, &t, *ordered) => pass += 1,
+                (Err(se), Err(te)) if se.code == te.code => pass += 1,
+                (sr, tr) => fails.push(format!(
+                    "[{name}] DIVERGENCE\n  sql: {sql}\n  sqlserver: {sr:?}\n  tsql-lite: {tr:?}"
+                )),
+            }
+        }
+
+        let _ = run_sqlserver_batch_detailed(&mut client, "USE master;").await;
+        let _ = run_sqlserver_batch_detailed(&mut client, &drop_sql).await;
+
+        println!("\n=== FAULT / UNPIVOT / AMBIG / TX-SM FUZZ: {pass}/{} ===", cases.len());
+        for f in &fails {
+            println!("\nFAIL: {f}");
+        }
+        if !report_only && !fails.is_empty() {
+            panic!("{} divergence(s) in fault/unpivot/ambig/tx-sm fuzz", fails.len());
+        }
+    });
 }

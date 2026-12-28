@@ -185,15 +185,31 @@ fn is_identity_pseudo_col(name: &str) -> bool {
     }
 }
 
+fn msg_209(col: &str) -> DbError {
+    DbError::Custom {
+        class: 16,
+        number: 209,
+        message: format!("Ambiguous column name '{col}'."),
+    }
+}
+
+fn count_column_matches(tables: &[ContextTable], col_name: &str) -> usize {
+    tables
+        .iter()
+        .filter(|ct| {
+            (is_identity_pseudo_col(col_name)
+                && ct.table.columns.iter().any(|c| c.identity.is_some()))
+                || ct
+                    .table
+                    .columns
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(col_name))
+        })
+        .count()
+}
+
 fn has_column(tables: &[ContextTable], col_name: &str) -> bool {
-    tables.iter().any(|ct| {
-        (is_identity_pseudo_col(col_name) && ct.table.columns.iter().any(|c| c.identity.is_some()))
-            || ct
-                .table
-                .columns
-                .iter()
-                .any(|c| c.name.eq_ignore_ascii_case(col_name))
-    })
+    count_column_matches(tables, col_name) > 0
 }
 
 fn has_qualifier(tables: &[ContextTable], qual: &str) -> bool {
@@ -213,12 +229,26 @@ fn has_qualified_column(tables: &[ContextTable], qual: &str, col_name: &str) -> 
     })
 }
 
+fn count_output_aliases(projection: &[SelectItem], name: &str) -> usize {
+    projection
+        .iter()
+        .filter(|item| {
+            if let Some(a) = item.alias.as_deref() {
+                return a.eq_ignore_ascii_case(name);
+            }
+            match &item.expr {
+                Expr::Identifier(c) => c.eq_ignore_ascii_case(name),
+                Expr::QualifiedIdentifier(parts) => {
+                    parts.last().is_some_and(|c| c.eq_ignore_ascii_case(name))
+                }
+                _ => false,
+            }
+        })
+        .count()
+}
+
 fn is_output_alias(projection: &[SelectItem], name: &str) -> bool {
-    projection.iter().any(|item| {
-        item.alias
-            .as_deref()
-            .is_some_and(|a| a.eq_ignore_ascii_case(name))
-    })
+    count_output_aliases(projection, name) == 1
 }
 
 /// Checks whether a qualified wildcard prefix exists in the local shape or any outer
@@ -270,7 +300,11 @@ pub(crate) fn validate_expr_binding(
             if projection_for_order.is_some_and(|p| is_output_alias(p, name)) {
                 return Ok(());
             }
-            if has_column(shape, name)
+            let local_matches = count_column_matches(shape, name);
+            if local_matches > 1 {
+                return Err(msg_209(name));
+            }
+            if local_matches == 1
                 || ctx.row.apply_stack.iter().any(|r| has_column(r, name))
                 || ctx.row.outer_stack.iter().any(|r| has_column(r, name))
             {

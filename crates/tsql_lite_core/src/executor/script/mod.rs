@@ -227,9 +227,12 @@ impl<'a> StatementVisitor<ExecutionContext<'_>> for ScriptExecutor<'a> {
             }
             TransactionStatement::Save(name) => {
                 if ctx.frame.trancount == 0 {
-                    return Err(DbError::Execution(
-                        "Cannot roll back or save transaction without an active transaction".into(),
-                    ));
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 628,
+                        message: "Cannot issue SAVE TRANSACTION when there is no active transaction."
+                            .to_string(),
+                    });
                 }
                 let snap = self.snapshot_transactional_tables(ctx)?;
                 ctx.frame
@@ -241,9 +244,11 @@ impl<'a> StatementVisitor<ExecutionContext<'_>> for ScriptExecutor<'a> {
             }
             TransactionStatement::Commit(_) => {
                 if ctx.frame.trancount == 0 {
-                    return Err(DbError::Execution(
-                        "COMMIT without active transaction".into(),
-                    ));
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 3902,
+                        message: "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.".to_string(),
+                    });
                 }
                 if ctx.frame.xact_state == -1 {
                     return Err(DbError::Custom {
@@ -272,15 +277,19 @@ impl<'a> StatementVisitor<ExecutionContext<'_>> for ScriptExecutor<'a> {
                         ctx.set_last_rowcount(0);
                         return Ok(StmtOutcome::Ok(None));
                     }
-                    return Err(DbError::Execution(
-                        "ROLLBACK without active transaction".into(),
-                    ));
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 3903,
+                        message: "The ROLLBACK TRANSACTION request has no corresponding BEGIN TRANSACTION.".to_string(),
+                    });
                 }
                 if let Some(ref sp_name) = savepoint {
                     if ctx.frame.xact_state == -1 {
-                        return Err(DbError::Execution(
-                            "The current transaction cannot be committed and cannot be rolled back to a savepoint. Roll back the entire transaction.".into(),
-                        ));
+                        return Err(DbError::Custom {
+                            class: 16,
+                            number: 3931,
+                            message: "The current transaction cannot be committed and cannot be rolled back to a savepoint. Roll back the entire transaction.".to_string(),
+                        });
                     }
                     let target = sp_name.to_ascii_lowercase();
                     if let Some(pos) = ctx
@@ -296,21 +305,32 @@ impl<'a> StatementVisitor<ExecutionContext<'_>> for ScriptExecutor<'a> {
                         ctx.set_last_rowcount(0);
                         return Ok(StmtOutcome::Ok(None));
                     }
-                    if ctx.frame.trancount > 0 {
+                    if ctx.frame.trancount > 0
+                        && ctx.session.extras.outer_savepoints.contains(&target)
+                    {
                         ctx.frame.script_tx.pending_savepoint_rollback = Some(sp_name.clone());
                         ctx.set_last_rowcount(0);
                         return Ok(StmtOutcome::Ok(None));
                     }
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 6401,
+                        message: format!(
+                            "Cannot roll back {sp_name}. No transaction or savepoint of that name was found."
+                        ),
+                    });
                 }
                 if let Some(root_snap) = ctx.frame.script_tx.root_snapshot.take() {
                     self.restore_transactional_tables(&root_snap, ctx)?;
                     ctx.frame.script_tx.savepoints.clear();
-                    ctx.frame.trancount = ctx.frame.script_tx.base_depth;
-                    if ctx.frame.trigger_depth > 0 {
+                    ctx.session.extras.outer_savepoints.clear();
+                    if ctx.frame.script_tx.base_depth > 0 || ctx.frame.trigger_depth > 0 {
                         ctx.frame.script_tx.rolled_back = true;
                     }
+                    ctx.frame.trancount = 0;
                 } else {
                     ctx.frame.script_tx.savepoints.clear();
+                    ctx.session.extras.outer_savepoints.clear();
                     ctx.frame.script_tx.rolled_back = true;
                     ctx.frame.trancount = 0;
                 }

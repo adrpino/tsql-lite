@@ -5915,3 +5915,71 @@ fn adversarial_trigger_semantics_differential() {
         "tsql_lite_trig_sem",
     ));
 }
+
+const BINDING_EDGE_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "empty_outer_chained_apply_and_trailing_join",
+        sql: "CREATE TABLE dbo.BeOuter (Id INT PRIMARY KEY, K INT);
+              CREATE TABLE dbo.BeMid (K INT, SubK INT);
+              CREATE TABLE dbo.BeLeaf (SubK INT, Label VARCHAR(20));
+              CREATE TABLE dbo.BeExtra (Id INT, Note VARCHAR(20));
+              SELECT o.Id, m.SubK, l.Label, e.Note
+              FROM dbo.BeOuter o
+              OUTER APPLY (SELECT MAX(x.SubK) AS SubK FROM dbo.BeMid x WHERE x.K = o.K) m
+              OUTER APPLY (SELECT MAX(y.Label) AS Label FROM dbo.BeLeaf y WHERE y.SubK = m.SubK) l
+              LEFT JOIN dbo.BeExtra e ON e.Id = o.Id;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "empty_cte_window_with_wildcard_preserves_columns",
+        sql: "CREATE TABLE dbo.BeEmptyW (Id INT PRIMARY KEY, Grp INT, Val INT);
+              WITH Ranked AS (
+                  SELECT ROW_NUMBER() OVER (PARTITION BY Grp ORDER BY Id DESC) AS Rn, *
+                  FROM dbo.BeEmptyW
+              )
+              SELECT Id, Grp, Val FROM Ranked WHERE Rn = 1;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "empty_merge_output_references_source_alias",
+        sql: "CREATE TABLE dbo.BeTarget (Id INT PRIMARY KEY, Val VARCHAR(20));
+              DECLARE @src TABLE (Seq INT, Id INT, Val VARCHAR(20));
+              DECLARE @out TABLE (Seq INT, Id INT, Act VARCHAR(10));
+              MERGE dbo.BeTarget AS T
+              USING @src AS S ON T.Id = S.Id
+              WHEN NOT MATCHED THEN INSERT (Id, Val) VALUES (S.Id, S.Val)
+              OUTPUT S.Seq, S.Id, $action INTO @out (Seq, Id, Act);
+              SELECT Seq, Id, Act FROM @out;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "not_exists_join_on_references_outer_column",
+        sql: "CREATE TABLE dbo.BeO (Id INT PRIMARY KEY, Kind INT);
+              CREATE TABLE dbo.BeA (Id INT, RefId INT);
+              CREATE TABLE dbo.BeB (Id INT, Kind INT);
+              INSERT INTO dbo.BeO VALUES (1, 10), (2, 20);
+              INSERT INTO dbo.BeA VALUES (100, 1), (200, 2);
+              INSERT INTO dbo.BeB VALUES (100, 99), (200, 20);
+              SELECT o.Id
+              FROM dbo.BeO o
+              WHERE NOT EXISTS (
+                  SELECT 1
+                  FROM dbo.BeA a
+                  JOIN dbo.BeB b ON b.Id = a.Id AND b.Kind <> o.Kind
+                  WHERE a.RefId = o.Id
+              )
+              ORDER BY o.Id;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_binding_edge_cases_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "BINDING EDGE CASES MATRIX",
+        BINDING_EDGE_CASES,
+        "tsql_lite_bind_edge",
+    ));
+}

@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-use crate::ast::{BinaryOp, Expr};
+use crate::ast::{BinaryOp, Expr, FromNode};
 use crate::catalog::Catalog;
 use crate::error::DbError;
 use crate::executor::clock::Clock;
@@ -261,7 +261,10 @@ fn select_is_uncorrelated(
     {
         shape
     } else {
-        from::execute_from_stage(executor, &probe_query, ctx)?.shape
+        ctx.row.outer_stack.push(outer_shape.to_vec());
+        let probed = from::execute_from_stage(executor, &probe_query, ctx);
+        ctx.row.outer_stack.pop();
+        probed?.shape
     };
     let inner_shape: &[ContextTable] = &inner_shape;
 
@@ -429,6 +432,30 @@ fn combine_and(exprs: Vec<Expr>) -> Option<Expr> {
 
 type SemiJoinProbe = (Vec<Expr>, HashSet<Vec<SqlHashKey>>, bool);
 
+fn from_on_references_outer(
+    node: &FromNode,
+    inner_shape: &[ContextTable],
+    outer_shape: &[ContextTable],
+) -> bool {
+    match node {
+        FromNode::Join {
+            left, right, on, ..
+        } => {
+            if let Some(on_expr) = on {
+                if expr_references_outer(on_expr, inner_shape, outer_shape) {
+                    return true;
+                }
+            }
+            from_on_references_outer(left, inner_shape, outer_shape)
+                || from_on_references_outer(right, inner_shape, outer_shape)
+        }
+        FromNode::Aliased { source, .. } => {
+            from_on_references_outer(source, inner_shape, outer_shape)
+        }
+        FromNode::Table(_) => false,
+    }
+}
+
 fn try_build_hash_semi_join(
     executor: &QueryExecutor<'_>,
     subquery: &crate::ast::SelectStmt,
@@ -486,9 +513,18 @@ fn try_build_hash_semi_join(
     {
         shape
     } else {
-        from::execute_from_stage(executor, &probe_query, ctx)?.shape
+        ctx.row.outer_stack.push(outer_shape.to_vec());
+        let probed = from::execute_from_stage(executor, &probe_query, ctx);
+        ctx.row.outer_stack.pop();
+        probed?.shape
     };
     let inner_shape: &[ContextTable] = &inner_shape;
+
+    if let Some(ref fc) = subquery.from_clause {
+        if from_on_references_outer(fc, inner_shape, outer_shape) {
+            return Ok(None);
+        }
+    }
 
     let mut conjuncts = Vec::new();
     split_and_owned(inner_where, &mut conjuncts);

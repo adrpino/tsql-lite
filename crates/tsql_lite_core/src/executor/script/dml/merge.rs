@@ -289,10 +289,23 @@ impl<'a> ScriptExecutor<'a> {
         ctx.set_last_rowcount(affected_rows);
 
         if let Some(ref output) = stmt.output {
+            let source_shape_fallback = if merge_output_rows.is_empty() {
+                vec![crate::executor::model::ContextTable {
+                    table: std::sync::Arc::new(source_table_def.clone()),
+                    alias: std::sync::Arc::from(source_table_def.name.as_str()),
+                    row: None,
+                    storage_index: None,
+                    source_aliases: Vec::new(),
+                }
+                .null_row()]
+            } else {
+                Vec::new()
+            };
             let result = crate::executor::mutation::build_output_result_merge(
                 output,
                 &target_table,
                 &merge_output_rows,
+                &source_shape_fallback,
                 ctx,
                 mut_exec.catalog,
                 mut_exec.storage,

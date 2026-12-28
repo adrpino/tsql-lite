@@ -600,6 +600,112 @@ pub(crate) fn validate_apply_subquery_binding(
     res
 }
 
+/// Resolves the exposed alias and column list of an `APPLY` clause without executing it on rows,
+/// so chained `APPLY` clauses (and `JOIN`s desugared after `APPLY`) remain visible during
+/// empty-input binding validation. Returns `None` if the column set cannot be proven statically.
+pub(crate) fn resolve_apply_output_table(
+    executor: &super::QueryExecutor<'_>,
+    apply: &crate::ast::ApplyClause,
+    outer_shape: &[ContextTable],
+    ctx: &mut ExecutionContext,
+) -> Option<ContextTable> {
+    let sub_query = super::plan::RelationalQuery::from_ref(&apply.subquery);
+    let inner_shape = match sub_query.from_clause.as_deref() {
+        Some(from_node) => super::from_tree::resolve_from_shape(executor, from_node, ctx)?,
+        None => Vec::new(),
+    };
+    let scope: &[ContextTable] = if inner_shape.is_empty() {
+        outer_shape
+    } else {
+        &inner_shape
+    };
+    let mut cols: Vec<String> = Vec::new();
+    for item in sub_query.projection.items.iter() {
+        match &item.expr {
+            Expr::Wildcard => {
+                if scope.is_empty() {
+                    return None;
+                }
+                for ct in scope {
+                    for c in &ct.table.columns {
+                        cols.push(c.name.clone());
+                    }
+                }
+            }
+            Expr::QualifiedWildcard(parts) => {
+                let prefix = parts.last()?;
+                let mut matched = false;
+                for ct in scope {
+                    if ct.matches_qualifier(prefix) {
+                        matched = true;
+                        for c in &ct.table.columns {
+                            cols.push(c.name.clone());
+                        }
+                    }
+                }
+                if !matched {
+                    return None;
+                }
+            }
+            _ => {
+                if let Some(ref alias) = item.alias {
+                    cols.push(alias.clone());
+                } else if let Expr::Identifier(name) = &item.expr {
+                    cols.push(name.clone());
+                } else if let Expr::QualifiedIdentifier(parts) = &item.expr {
+                    cols.push(parts.last()?.clone());
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    if cols.is_empty() {
+        return None;
+    }
+    let table_def = crate::catalog::TableDef {
+        id: 0,
+        schema_id: 1,
+        schema_name: "dbo".to_string(),
+        name: apply.alias.clone(),
+        columns: cols
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| crate::catalog::ColumnDef {
+                id: (i + 1) as u32,
+                name,
+                data_type: crate::types::DataType::NVarChar { max_len: 0 },
+                nullable: true,
+                primary_key: false,
+                unique: false,
+                identity: None,
+                default: None,
+                default_constraint_name: None,
+                check: None,
+                check_constraint_name: None,
+                computed_expr: None,
+                collation: None,
+                is_clustered: false,
+                ansi_padding_on: true,
+                is_rowversion: false,
+            })
+            .collect(),
+        check_constraints: Vec::new(),
+        foreign_keys: Vec::new(),
+        unique_constraints: Vec::new(),
+    };
+    Some(
+        ContextTable {
+            table: std::sync::Arc::new(table_def),
+            alias: std::sync::Arc::from(apply.alias.as_str()),
+            row: None,
+            storage_index: None,
+            source_aliases: Vec::new(),
+        }
+        .null_row(),
+    )
+}
+
 pub(crate) fn validate_nested_subqueries_in_where(
     executor: &super::QueryExecutor<'_>,
     expr: &Expr,

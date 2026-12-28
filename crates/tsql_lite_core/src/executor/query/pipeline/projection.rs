@@ -87,7 +87,7 @@ pub(crate) fn execute_projection_stage(
         }
         let window_executor =
             WindowExecutor::new(executor.catalog, executor.storage, executor.clock);
-        window_executor.execute(&query.projection.items, source_rows, ctx)
+        window_executor.execute_with_shape(&query.projection.items, source_rows, source_shape, ctx)
     } else {
         crate::executor::query::projection::execute_flat_select(
             executor.catalog,

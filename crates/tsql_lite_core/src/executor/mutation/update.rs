@@ -370,7 +370,13 @@ impl<'a> MutationExecutor<'a> {
         let mut staged_rows: Vec<(usize, crate::storage::StoredRow, crate::storage::StoredRow, Option<crate::executor::model::JoinedRow>)> =
             Vec::new();
 
-        let updated_count = visit_target_rows(
+        let owns_sq_cache = ctx.session.extras.query_subquery_cache.is_none();
+        if owns_sq_cache {
+            ctx.session.extras.query_subquery_cache =
+                Some(crate::executor::session::SessionSubqueryCache::default());
+        }
+        let prev_mut_target = ctx.session.extras.mutation_target_id.replace(table_id);
+        let visit_res = visit_target_rows(
             joined_rows,
             table_id,
             &target_alias,
@@ -450,7 +456,12 @@ impl<'a> MutationExecutor<'a> {
                 staged_rows.push((idx, stored_row.clone(), new_row, out_src));
                 Ok(())
             },
-        )?;
+        );
+        ctx.session.extras.mutation_target_id = prev_mut_target;
+        if owns_sq_cache {
+            ctx.session.extras.query_subquery_cache = None;
+        }
+        let updated_count = visit_res?;
 
         // Validate every row (and stage any incoming FK CASCADE/SET NULL/SET DEFAULT child writes)
         // before mutating either target or child storage so a failure on row 2+ leaves both tables

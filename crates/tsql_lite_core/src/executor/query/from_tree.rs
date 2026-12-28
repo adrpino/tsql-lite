@@ -13,7 +13,7 @@ pub(crate) use super::pipeline::iterator::{
     TableScanIterator,
 };
 use super::plan::RelationalQuery;
-use super::scan::{choose_scan_strategy, execute_scan};
+use super::scan::{choose_scan_strategy_with_outer, execute_scan};
 use super::transformer;
 use super::QueryExecutor;
 
@@ -590,7 +590,15 @@ fn execute_table_ref_with_predicate(
     }
 
     let strategy = if executor.storage.as_index_storage().is_some() {
-        choose_scan_strategy(&bound, predicate, &[], executor.catalog)
+        choose_scan_strategy_with_outer(
+            &bound,
+            predicate,
+            &[],
+            executor.catalog,
+            &ctx.row.outer_stack,
+            &ctx.row.apply_stack,
+            allow_unqualified,
+        )
     } else {
         crate::executor::physical::ScanStrategy::TableScan
     };
@@ -604,8 +612,14 @@ fn execute_table_ref_with_predicate(
         let mut enforced_predicates = Vec::new();
         let fast_filter = if ctx.options.ansi_nulls {
             predicate.and_then(|pred| {
-                let (col_idx, op, rhs_expr) =
-                    super::scan::extract_fast_scan_predicate(pred, &bound, allow_unqualified)?;
+                let (col_idx, op, rhs_expr) = super::scan::extract_fast_scan_predicate(
+                    pred,
+                    &bound,
+                    allow_unqualified,
+                    &ctx.row.outer_stack,
+                    &ctx.row.apply_stack,
+                    allow_unqualified,
+                )?;
                 let rhs_val = crate::executor::evaluator::eval_expr(
                     &rhs_expr,
                     &[],
@@ -626,6 +640,9 @@ fn execute_table_ref_with_predicate(
                             if let Some((ci, cop, crhs)) = super::scan::extract_fast_scan_predicate(
                                 c,
                                 &bound,
+                                allow_unqualified,
+                                &ctx.row.outer_stack,
+                                &ctx.row.apply_stack,
                                 allow_unqualified,
                             ) {
                                 if ci == col_idx && cop == op && crhs == rhs_expr {
@@ -676,6 +693,7 @@ fn execute_table_ref_with_predicate(
         bound,
         strategy,
         pushed_predicate: predicate.cloned(),
+        allow_outer_seek: allow_unqualified,
     };
     let rows = execute_scan(
         &scan,

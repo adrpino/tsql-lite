@@ -1,14 +1,17 @@
 use crate::ast::{BinaryOp, Expr, OrderByExpr};
 use crate::catalog::Catalog;
 
-use crate::executor::model::BoundTable;
+use crate::executor::model::{BoundTable, JoinedRow};
 use crate::executor::physical::ScanStrategy;
 
-pub(crate) fn choose_scan_strategy(
+pub(crate) fn choose_scan_strategy_with_outer(
     bound: &BoundTable,
     predicate: Option<&Expr>,
     order_by: &[OrderByExpr],
     catalog: &dyn Catalog,
+    outer_stack: &[JoinedRow],
+    apply_stack: &[JoinedRow],
+    allow_outer_seek: bool,
 ) -> ScanStrategy {
     let indexes: Vec<&crate::catalog::IndexDef> = catalog
         .get_indexes()
@@ -30,9 +33,14 @@ pub(crate) fn choose_scan_strategy(
         };
 
         if let Some(pred) = predicate {
-            if let Some((op, _)) =
-                extract_index_predicate_rhs(Some(pred), &bound.alias, &first_col.name)
-            {
+            if let Some((op, _)) = extract_index_predicate_rhs_with_outer(
+                Some(pred),
+                &bound.alias,
+                &first_col.name,
+                outer_stack,
+                apply_stack,
+                allow_outer_seek,
+            ) {
                 if matches!(op, BinaryOp::Eq) {
                     return ScanStrategy::IndexSeek { index_id: idx.id };
                 }
@@ -114,12 +122,69 @@ pub(crate) fn is_row_independent_expr(expr: &Expr) -> bool {
     }
 }
 
-pub(crate) fn extract_index_predicate_rhs(
+fn is_outer_bound_expr(
+    expr: &Expr,
+    inner_alias: &str,
+    outer_stack: &[JoinedRow],
+    apply_stack: &[JoinedRow],
+) -> bool {
+    if outer_stack.is_empty() && apply_stack.is_empty() {
+        return false;
+    }
+    let Expr::QualifiedIdentifier(parts) = expr else {
+        return false;
+    };
+    if parts.len() < 2 {
+        return false;
+    }
+    let qualifier = &parts[parts.len() - 2];
+    let column = &parts[parts.len() - 1];
+    if qualifier.eq_ignore_ascii_case(inner_alias) {
+        return false;
+    }
+    let matches_scope = |rows: &[JoinedRow]| {
+        rows.iter().rev().any(|scope| {
+            scope.iter().any(|ct| {
+                ct.matches_qualifier(qualifier)
+                    && ct
+                        .table
+                        .columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(column))
+            })
+        })
+    };
+    matches_scope(apply_stack) || matches_scope(outer_stack)
+}
+
+fn is_index_rhs_expr(
+    expr: &Expr,
+    inner_alias: &str,
+    outer_stack: &[JoinedRow],
+    apply_stack: &[JoinedRow],
+    allow_outer_seek: bool,
+) -> bool {
+    is_row_independent_expr(expr)
+        || (allow_outer_seek && is_outer_bound_expr(expr, inner_alias, outer_stack, apply_stack))
+}
+
+pub(crate) fn extract_index_predicate_rhs_with_outer(
     predicate: Option<&Expr>,
     alias: &str,
     column: &str,
+    outer_stack: &[JoinedRow],
+    apply_stack: &[JoinedRow],
+    allow_outer_seek: bool,
 ) -> Option<(BinaryOp, Expr)> {
-    extract_index_predicate_rhs_scoped(predicate, alias, column, true)
+    extract_index_predicate_rhs_scoped(
+        predicate,
+        alias,
+        column,
+        true,
+        outer_stack,
+        apply_stack,
+        allow_outer_seek,
+    )
 }
 
 fn extract_index_predicate_rhs_scoped(
@@ -127,32 +192,46 @@ fn extract_index_predicate_rhs_scoped(
     alias: &str,
     column: &str,
     allow_unqualified: bool,
+    outer_stack: &[JoinedRow],
+    apply_stack: &[JoinedRow],
+    allow_outer_seek: bool,
 ) -> Option<(BinaryOp, Expr)> {
     let pred = predicate?;
     match pred {
         Expr::Binary { left, op, right } => {
             if is_supported_index_op(*op) {
                 if expr_matches_column(left, alias, column, allow_unqualified)
-                    && is_row_independent_expr(right)
+                    && is_index_rhs_expr(right, alias, outer_stack, apply_stack, allow_outer_seek)
                 {
                     return Some((*op, (**right).clone()));
                 }
                 if expr_matches_column(right, alias, column, allow_unqualified)
-                    && is_row_independent_expr(left)
+                    && is_index_rhs_expr(left, alias, outer_stack, apply_stack, allow_outer_seek)
                 {
                     return Some((flip_cmp_op(*op), (**left).clone()));
                 }
             }
             if *op == BinaryOp::And {
-                extract_index_predicate_rhs_scoped(Some(left), alias, column, allow_unqualified)
-                    .or_else(|| {
-                        extract_index_predicate_rhs_scoped(
-                            Some(right),
-                            alias,
-                            column,
-                            allow_unqualified,
-                        )
-                    })
+                extract_index_predicate_rhs_scoped(
+                    Some(left),
+                    alias,
+                    column,
+                    allow_unqualified,
+                    outer_stack,
+                    apply_stack,
+                    allow_outer_seek,
+                )
+                .or_else(|| {
+                    extract_index_predicate_rhs_scoped(
+                        Some(right),
+                        alias,
+                        column,
+                        allow_unqualified,
+                        outer_stack,
+                        apply_stack,
+                        allow_outer_seek,
+                    )
+                })
             } else {
                 None
             }
@@ -168,6 +247,9 @@ pub(crate) fn extract_fast_scan_predicate(
     predicate: &Expr,
     bound: &BoundTable,
     allow_unqualified: bool,
+    outer_stack: &[JoinedRow],
+    apply_stack: &[JoinedRow],
+    allow_outer_seek: bool,
 ) -> Option<(usize, BinaryOp, Expr)> {
     let mut best: Option<(u8, usize, BinaryOp, Expr)> = None;
     for (col_idx, col) in bound.table.columns.iter().enumerate() {
@@ -180,6 +262,9 @@ pub(crate) fn extract_fast_scan_predicate(
             &bound.alias,
             &col.name,
             allow_unqualified,
+            outer_stack,
+            apply_stack,
+            allow_outer_seek,
         ) {
             let score = match (op, col.primary_key || col.unique) {
                 (BinaryOp::Eq, true) => 3,

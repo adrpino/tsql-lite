@@ -14,6 +14,7 @@ pub(crate) struct PhysicalScan {
     pub(crate) bound: BoundTable,
     pub(crate) strategy: ScanStrategy,
     pub(crate) pushed_predicate: Option<Expr>,
+    pub(crate) allow_outer_seek: bool,
 }
 
 #[derive(Debug, Clone)]

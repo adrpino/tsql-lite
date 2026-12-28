@@ -164,10 +164,13 @@ fn apply_index_strategy(
     keyed.sort_by(|a, b| compare_values(&a.0, &b.0));
 
     let out = if matches!(scan.strategy, ScanStrategy::IndexSeek { .. }) {
-        if let Some((op, rhs)) = super::strategy::extract_index_predicate_rhs(
+        if let Some((op, rhs)) = super::strategy::extract_index_predicate_rhs_with_outer(
             scan.pushed_predicate.as_ref(),
             &scan.bound.alias,
             &scan.bound.table.columns[col_idx].name,
+            &ctx.row.outer_stack,
+            &ctx.row.apply_stack,
+            scan.allow_outer_seek,
         ) {
             let rhs_val = eval_expr(&rhs, &[], ctx, catalog, storage, clock)?;
             keyed
@@ -180,10 +183,13 @@ fn apply_index_strategy(
         } else {
             keyed.into_iter().map(|(_, row)| row).collect()
         }
-    } else if let Some((op, rhs)) = super::strategy::extract_index_predicate_rhs(
+    } else if let Some((op, rhs)) = super::strategy::extract_index_predicate_rhs_with_outer(
         scan.pushed_predicate.as_ref(),
         &scan.bound.alias,
         &scan.bound.table.columns[col_idx].name,
+        &ctx.row.outer_stack,
+        &ctx.row.apply_stack,
+        scan.allow_outer_seek,
     ) {
         let rhs_val = eval_expr(&rhs, &[], ctx, catalog, storage, clock)?;
         keyed
@@ -230,10 +236,13 @@ fn apply_index_strategy_indexed(
     };
 
     let row_indices = if matches!(scan.strategy, ScanStrategy::IndexSeek { .. }) {
-        if let Some((op, rhs)) = super::strategy::extract_index_predicate_rhs(
+        if let Some((op, rhs)) = super::strategy::extract_index_predicate_rhs_with_outer(
             scan.pushed_predicate.as_ref(),
             &scan.bound.alias,
             &scan.bound.table.columns[col_idx].name,
+            &ctx.row.outer_stack,
+            &ctx.row.apply_stack,
+            scan.allow_outer_seek,
         ) {
             let raw_rhs = eval_expr(&rhs, &[], ctx, catalog, storage, clock)?;
             if raw_rhs.is_null() {

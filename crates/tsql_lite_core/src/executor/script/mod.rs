@@ -27,19 +27,24 @@ pub(crate) fn hoist_batch_declarations(
         };
         match proc_stmt {
             ProceduralStatement::Declare(decl) => {
-                if decl.custom_type.is_some() {
+                if ctx.session.get_var(&decl.name).is_some() {
                     continue;
                 }
-                if ctx.session.get_var(&decl.name).is_none() {
-                    let ty = crate::executor::type_mapping::resolve_data_type_spec(
-                        &decl.data_type,
-                        catalog,
-                    );
-                    ctx.session
-                        .variables
-                        .insert(decl.name.clone(), (ty, crate::types::Value::Null));
-                    ctx.register_declared_var(&decl.name);
-                }
+                let ty = if let Some(ref custom_type) = decl.custom_type {
+                    let Some(scalar_def) =
+                        catalog.find_scalar_type(custom_type.schema_or_dbo(), &custom_type.name)
+                    else {
+                        // Table types and unknown custom types are handled at execution time.
+                        continue;
+                    };
+                    scalar_def.base_type.clone()
+                } else {
+                    crate::executor::type_mapping::resolve_data_type_spec(&decl.data_type, catalog)
+                };
+                ctx.session
+                    .variables
+                    .insert(decl.name.clone(), (ty, crate::types::Value::Null));
+                ctx.register_declared_var(&decl.name);
             }
             ProceduralStatement::If(if_stmt) => {
                 hoist_batch_declarations(&if_stmt.then_body, catalog, ctx);

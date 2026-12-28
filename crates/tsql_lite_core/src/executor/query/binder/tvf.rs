@@ -496,6 +496,7 @@ pub(super) fn bind_inline_tvf(
                     )),
                 );
                 let _ = script_exec.execute(decl_stmt, ctx)?;
+                crate::executor::script::hoist_batch_declarations(&stmts, script_exec.catalog, ctx);
                 let _ = script_exec.execute_batch(&stmts, ctx)?;
 
                 let physical = ctx.resolve_table_name(&table_var).ok_or_else(|| {

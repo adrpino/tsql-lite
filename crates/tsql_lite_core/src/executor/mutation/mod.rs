@@ -276,6 +276,11 @@ impl<'a> MutationExecutor<'a> {
                     name: trigger.name.clone(),
                     kind: ModuleKind::Trigger,
                 });
+                crate::executor::script::hoist_batch_declarations(
+                    &trigger.body,
+                    script_executor.catalog,
+                    &mut trigger_ctx,
+                );
                 let res = script_executor.execute_batch(&trigger.body, &mut trigger_ctx);
                 while trigger_ctx.frame.scope_vars.len() > scope_depth {
                     trigger_ctx.leave_scope();

@@ -196,7 +196,14 @@ impl<'a> QueryExecutor<'a> {
                     .columns
                     .iter()
                     .any(|c| c.eq_ignore_ascii_case(name));
-                if !in_output {
+                let in_left_proj = left_proj.iter().any(|item| match &item.expr {
+                    crate::ast::Expr::Identifier(id) => id.eq_ignore_ascii_case(name),
+                    crate::ast::Expr::QualifiedIdentifier(parts) => {
+                        parts.last().is_some_and(|p| p.eq_ignore_ascii_case(name))
+                    }
+                    _ => false,
+                });
+                if !in_output && !in_left_proj {
                     return Err(DbError::Custom {
                         class: 15,
                         number: 104,

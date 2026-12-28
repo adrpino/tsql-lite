@@ -756,6 +756,108 @@ pub(crate) fn alter_table(
                     dep, col_name, col_name
                 )));
             }
+            let dep_err: Option<DbError> = {
+                let table_ref = executor
+                    .catalog
+                    .find_table(&schema_name, &stmt.table.name)
+                    .ok_or_else(|| DbError::table_not_found(&schema_name, &stmt.table.name))?;
+                let col_idx = table_ref
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(&col_name))
+                    .ok_or_else(|| DbError::Custom {
+                        class: 16,
+                        number: 4924,
+                        message: format!(
+                            "ALTER TABLE DROP COLUMN failed because column '{col_name}' does not exist in table '{}'.",
+                            stmt.table.name
+                        ),
+                    })?;
+                let col_def = &table_ref.columns[col_idx];
+                let obj_dep = |name: String| DbError::Custom {
+                    class: 16,
+                    number: 5074,
+                    message: format!("The object '{name}' is dependent on column '{col_name}'."),
+                };
+                if col_def.default.is_some() {
+                    Some(obj_dep(
+                        col_def
+                            .default_constraint_name
+                            .clone()
+                            .unwrap_or_else(|| format!("DF_{}_{}", stmt.table.name, col_name)),
+                    ))
+                } else if col_def.check.is_some() {
+                    Some(obj_dep(
+                        col_def
+                            .check_constraint_name
+                            .clone()
+                            .unwrap_or_else(|| format!("CK_{}_{}", stmt.table.name, col_name)),
+                    ))
+                } else if col_def.primary_key {
+                    Some(obj_dep(format!("PK__{}", stmt.table.name)))
+                } else if col_def.unique {
+                    Some(obj_dep(format!("UQ__{}__{}", stmt.table.name, col_name)))
+                } else if let Some(ck) = table_ref.check_constraints.iter().find(|ck| {
+                    crate::executor::metadata::sys::dependencies::expr_references_column(
+                        &ck.expr, &col_name,
+                    )
+                }) {
+                    Some(obj_dep(ck.name.clone()))
+                } else if let Some(uq) = table_ref.unique_constraints.iter().find(|uq| {
+                    uq.columns
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&col_name))
+                }) {
+                    Some(obj_dep(
+                        uq.name
+                            .clone()
+                            .unwrap_or_else(|| format!("UQ__{}__{}", stmt.table.name, col_name)),
+                    ))
+                } else if let Some(fk) = table_ref.foreign_keys.iter().find(|fk| {
+                    fk.columns
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&col_name))
+                }) {
+                    Some(obj_dep(fk.name.clone()))
+                } else if let Some(idx) = executor
+                    .catalog
+                    .get_indexes()
+                    .iter()
+                    .find(|ix| ix.table_id == table_id && ix.column_ids.contains(&col_def.id))
+                {
+                    Some(DbError::Custom {
+                        class: 16,
+                        number: 5074,
+                        message: format!(
+                            "The index '{}' is dependent on column '{col_name}'.",
+                            idx.name
+                        ),
+                    })
+                } else {
+                    executor
+                        .catalog
+                        .get_tables()
+                        .iter()
+                        .flat_map(|t| t.foreign_keys.iter())
+                        .find(|fk| {
+                            fk.referenced_table
+                                .schema_or_dbo()
+                                .eq_ignore_ascii_case(&schema_name)
+                                && fk
+                                    .referenced_table
+                                    .name
+                                    .eq_ignore_ascii_case(&stmt.table.name)
+                                && fk
+                                    .referenced_columns
+                                    .iter()
+                                    .any(|c| c.eq_ignore_ascii_case(&col_name))
+                        })
+                        .map(|fk| obj_dep(fk.name.clone()))
+                }
+            };
+            if let Some(err) = dep_err {
+                return Err(err);
+            }
             let table_mut = executor
                 .catalog
                 .find_table_mut(&schema_name, &stmt.table.name)
@@ -772,19 +874,6 @@ pub(crate) fn alter_table(
                         stmt.table.name
                     ),
                 })?;
-            if table_mut.columns[col_idx].default.is_some() {
-                let dep_name = table_mut.columns[col_idx]
-                    .default_constraint_name
-                    .clone()
-                    .unwrap_or_else(|| format!("DF__{}__{}", stmt.table.name, col_name));
-                return Err(DbError::Custom {
-                    class: 16,
-                    number: 5074,
-                    message: format!(
-                        "The object '{dep_name}' is dependent on column '{col_name}'."
-                    ),
-                });
-            }
             table_mut.columns.remove(col_idx);
             executor.catalog.set_column_mask(table_id, &col_name, None);
 
@@ -1021,16 +1110,29 @@ pub(crate) fn alter_table(
                     if let Some(pos) = removed {
                         table_mut.unique_constraints.remove(pos);
                     } else if let Some(col) = table_mut.columns.iter_mut().find(|c| {
-                        c.check_constraint_name
-                            .as_deref()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(&constraint_name))
+                        c.check.is_some()
+                            && c.check_constraint_name
+                                .as_deref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(&constraint_name))
+                            || (c.check.is_some()
+                                && c.check_constraint_name.is_none()
+                                && constraint_name.eq_ignore_ascii_case(&format!(
+                                    "CK_{}_{}",
+                                    stmt.table.name, c.name
+                                )))
                     }) {
                         col.check = None;
                         col.check_constraint_name = None;
                     } else if let Some(col) = table_mut.columns.iter_mut().find(|c| {
-                        c.default_constraint_name
-                            .as_deref()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(&constraint_name))
+                        c.default.is_some()
+                            && (c.default_constraint_name
+                                .as_deref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(&constraint_name))
+                                || (c.default_constraint_name.is_none()
+                                    && constraint_name.eq_ignore_ascii_case(&format!(
+                                        "DF_{}_{}",
+                                        stmt.table.name, c.name
+                                    ))))
                     }) {
                         col.default = None;
                         col.default_constraint_name = None;

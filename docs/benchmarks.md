@@ -54,6 +54,8 @@ cargo bench -p tsql-lite-core --bench engine_bench -- --sample-count 10 --sample
 | `bench_40_btree_seek_range_full_10000_entries` | 263.3 us | **263.9 us** | 268.3 us | 283 us |
 | `bench_41_persistent_db_varchar_index_seek_1000_rows` | 10.2 us | **11.64 us** | 28.77 us | 171.5 us |
 | `bench_42_btree_seek_range_indices_full_10000_entries` | 56.87 us | **59.18 us** | 59.98 us | 70.12 us |
+| `bench_43_try_catch_in_tx_50_loops_no_triggers` | 137 us | **141.4 us** | 187 us | 793.8 us |
+| `bench_44_try_catch_in_tx_50_loops_persistent_no_triggers` | 849.5 us | **1.024 ms** | 1.048 ms | 1.435 ms |
 
 ## Recent Optimization History (Before / After Medians)
 
@@ -78,3 +80,4 @@ cargo bench -p tsql-lite-core --bench engine_bench -- --sample-count 10 --sample
 | `v0.3.48` | `bench_27_object_id_sys_columns_500_rows` | 394.6 us | 270.7 us | **1.46x** | `virtual_table_exists` skips both `TableDef` allocation and row materialization |
 | `v0.3.49` | `bench_22_merge_500_into_500_with_not_matched_by_source` | 326.1 us | 388.1 us | *+62 us* | Adds atomic `NOT NULL` / `CHECK` / `PK` / `UNIQUE` / unique-index validation (still **424x** faster than `v0.3.46`'s 164.5 ms) |
 | `v0.3.74` | `bench_36_cross_apply_1_to_1_500_rows` (`main` `35f8b45` A/B) | 380.6 us | 373.6 us | **1.02x** | `#[inline]` qualifier helpers, zero-alloc binder checks, single `WHERE` validation, and `FrameContext::skip_binding_check` inside `APPLY` loops (3-round interleaved median) |
+| `v0.3.76` | `bench_44_try_catch_in_tx_50_loops_persistent_no_triggers` | 9.305 ms | 1.024 ms | **9.09x** | Guard `TRY...CATCH` `base_storage` snapshot seeding in `dispatch_paths.rs` behind enabled triggers or `ROLLBACK`/`CREATE TRIGGER` |

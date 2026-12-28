@@ -74,9 +74,11 @@ where
                 ));
             }
             if tx_manager.xact_state == -1 {
-                return Err(DbError::Execution(
-                    "The current transaction cannot be committed and cannot support operations that write to the log file. Roll back the transaction.".into(),
-                ));
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 3930,
+                    message: "The current transaction cannot be committed and cannot support operations that write to the log file. Roll back the transaction.".to_string(),
+                });
             }
             tx_manager.depth -= 1;
             if tx_manager.depth > 0 {

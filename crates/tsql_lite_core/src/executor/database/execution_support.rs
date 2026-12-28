@@ -230,6 +230,22 @@ where
                 ctx,
             ) {
                 Ok(r) => {
+                    // Check if a trigger rolled back the transaction while running inside an outer tx.
+                    if ctx.frame.script_tx.rolled_back && tx_manager.depth > 0 {
+                        transaction_exec::force_xact_abort(
+                            state,
+                            session_id,
+                            tx_manager,
+                            journal.as_mut(),
+                            workspace,
+                            ctx,
+                            options,
+                        );
+                        tx_manager.xact_state = 0;
+                        ctx.frame.xact_state = 0;
+                        ctx.frame.trancount = 0;
+                        ctx.frame.script_tx.rolled_back = false;
+                    }
                     // Propagate doomed transaction state set inside TRY/CATCH under XACT_ABORT ON
                     // back to the outer TransactionManager so subsequent statements see XACT_STATE() = -1.
                     if ctx.frame.xact_state == -1 && tx_manager.depth > 0 {
@@ -298,7 +314,7 @@ where
                     }
                 }
                 Err(e) => {
-                    if matches!(e, DbError::Deadlock(_)) {
+                    if matches!(e, DbError::Deadlock(_)) || e.number() == 3609 {
                         transaction_exec::force_xact_abort(
                             state,
                             session_id,
@@ -308,6 +324,12 @@ where
                             ctx,
                             options,
                         );
+                        if e.number() == 3609 {
+                            tx_manager.xact_state = 0;
+                            ctx.frame.xact_state = 0;
+                            ctx.frame.trancount = 0;
+                            ctx.frame.script_tx.rolled_back = false;
+                        }
                     }
                     return Err(e);
                 }

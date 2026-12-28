@@ -160,9 +160,7 @@ fn test_recursive_trigger_prevention() {
 
     let res = engine.exec("UPDATE dbo.Rec SET Val = 20 WHERE Id = 1");
     // Should fail with nesting level error
-    assert!(res.is_err());
-    assert!(res
-        .unwrap_err()
-        .to_string()
-        .contains("Maximum trigger nesting level"));
+    let err = res.unwrap_err();
+    assert_eq!(err.number(), 217);
+    assert!(err.to_string().contains("nesting level exceeded (limit 32)"));
 }

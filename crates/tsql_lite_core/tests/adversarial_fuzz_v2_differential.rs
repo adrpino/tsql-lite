@@ -5564,3 +5564,354 @@ fn sqlsmith_scoping_grammar_differential() {
         }
     });
 }
+
+// ---------------------------------------------------------------------------
+// Trigger semantics matrix (items 1-4: @@TRANCOUNT, ROLLBACK Msg 3609,
+// nesting limit 32 / Msg 217, SCOPE_IDENTITY, UPDATE(col))
+// ---------------------------------------------------------------------------
+
+const TRIGGER_SEMANTICS_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "trigger_autocommit_trancount_is_1",
+        sql: "CREATE TABLE dbo.T1 (Id INT);
+              CREATE TABLE dbo.T1Log (Tc INT);
+              GO
+              CREATE TRIGGER TR_T1 ON dbo.T1 AFTER INSERT AS BEGIN
+                  DECLARE @tc INT = @@TRANCOUNT;
+                  INSERT INTO dbo.T1Log VALUES (@tc);
+              END;
+              GO
+              INSERT INTO dbo.T1 VALUES (1);
+              SELECT Tc FROM dbo.T1Log;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_in_tx_trancount_is_1",
+        sql: "CREATE TABLE dbo.T1 (Id INT);
+              CREATE TABLE dbo.T1Log (Tc INT);
+              GO
+              CREATE TRIGGER TR_T1 ON dbo.T1 AFTER INSERT AS BEGIN
+                  DECLARE @tc INT = @@TRANCOUNT;
+                  INSERT INTO dbo.T1Log VALUES (@tc);
+              END;
+              GO
+              BEGIN TRAN;
+              INSERT INTO dbo.T1 VALUES (1);
+              COMMIT TRAN;
+              SELECT Tc FROM dbo.T1Log;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_rollback_autocommit_msg_3609",
+        sql: "CREATE TABLE dbo.T2 (Id INT PRIMARY KEY, V INT);
+              GO
+              CREATE TRIGGER TR_T2 ON dbo.T2 AFTER INSERT AS BEGIN
+                  ROLLBACK TRANSACTION;
+              END;
+              GO
+              BEGIN TRY
+                  INSERT INTO dbo.T2 VALUES (1, 10);
+                  SELECT -1, -1, -1;
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER(), @@TRANCOUNT, (SELECT COUNT(*) FROM dbo.T2);
+              END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_rollback_in_outer_tx_msg_3609",
+        sql: "CREATE TABLE dbo.T2 (Id INT PRIMARY KEY, V INT);
+              CREATE TABLE dbo.T2Outer (Id INT);
+              INSERT INTO dbo.T2Outer VALUES (1);
+              GO
+              CREATE TRIGGER TR_T2 ON dbo.T2 AFTER INSERT AS BEGIN
+                  ROLLBACK TRANSACTION;
+              END;
+              GO
+              BEGIN TRAN;
+              INSERT INTO dbo.T2Outer VALUES (2);
+              BEGIN TRY
+                  INSERT INTO dbo.T2 VALUES (9, 99);
+                  SELECT -1, -1, -1, -1;
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER(), @@TRANCOUNT, (SELECT COUNT(*) FROM dbo.T2), (SELECT COUNT(*) FROM dbo.T2Outer);
+              END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_scope_identity_null_inside_outer_preserved",
+        sql: "CREATE TABLE dbo.T3 (Id INT IDENTITY(1,1) PRIMARY KEY, V INT);
+              CREATE TABLE dbo.T3Log (Si INT NULL);
+              GO
+              CREATE TRIGGER TR_T3 ON dbo.T3 AFTER INSERT AS BEGIN
+                  INSERT INTO dbo.T3Log SELECT CAST(SCOPE_IDENTITY() AS INT);
+              END;
+              GO
+              INSERT INTO dbo.T3 (V) VALUES (42);
+              SELECT ISNULL(CAST(Si AS VARCHAR(10)), 'NULL'), CAST(SCOPE_IDENTITY() AS INT) FROM dbo.T3Log;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_update_same_value_sets_update_bit",
+        sql: "CREATE TABLE dbo.T4 (Id INT PRIMARY KEY, A INT, B INT);
+              CREATE TABLE dbo.T4Log (UpdA INT, UpdB INT);
+              INSERT INTO dbo.T4 VALUES (1, 10, 20);
+              GO
+              CREATE TRIGGER TR_T4 ON dbo.T4 AFTER UPDATE AS BEGIN
+                  INSERT INTO dbo.T4Log VALUES (CASE WHEN UPDATE(A) THEN 1 ELSE 0 END, CASE WHEN UPDATE(B) THEN 1 ELSE 0 END);
+              END;
+              GO
+              UPDATE dbo.T4 SET A = A WHERE Id = 1;
+              SELECT UpdA, UpdB FROM dbo.T4Log;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_savepoint_rollback_no_msg_3609",
+        sql: "CREATE TABLE dbo.C1 (Id INT);
+              CREATE TABLE dbo.C1Log (V INT);
+              GO
+              CREATE TRIGGER TR_C1 ON dbo.C1 AFTER INSERT AS BEGIN
+                  SAVE TRAN tsp;
+                  INSERT INTO dbo.C1Log VALUES (1);
+                  ROLLBACK TRAN tsp;
+                  INSERT INTO dbo.C1Log VALUES (2);
+              END;
+              GO
+              INSERT INTO dbo.C1 VALUES (10);
+              SELECT (SELECT COUNT(*) FROM dbo.C1), (SELECT V FROM dbo.C1Log), @@TRANCOUNT;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_instead_of_rollback_msg_3609",
+        sql: "CREATE TABLE dbo.C2 (Id INT);
+              GO
+              CREATE TRIGGER TR_C2 ON dbo.C2 INSTEAD OF INSERT AS BEGIN
+                  ROLLBACK TRANSACTION;
+              END;
+              GO
+              BEGIN TRY
+                  INSERT INTO dbo.C2 VALUES (1);
+                  SELECT -1, -1;
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER(), @@TRANCOUNT;
+              END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_multi_first_rollback_aborts_second",
+        sql: "CREATE TABLE dbo.C3 (Id INT);
+              CREATE TABLE dbo.C3Log (N INT);
+              GO
+              CREATE TRIGGER TR_C3_A ON dbo.C3 AFTER INSERT AS BEGIN
+                  INSERT INTO dbo.C3Log VALUES (1);
+                  ROLLBACK TRANSACTION;
+              END;
+              GO
+              CREATE TRIGGER TR_C3_B ON dbo.C3 AFTER INSERT AS BEGIN
+                  INSERT INTO dbo.C3Log VALUES (2);
+              END;
+              GO
+              BEGIN TRY
+                  INSERT INTO dbo.C3 VALUES (1);
+                  SELECT -1, -1;
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER(), (SELECT COUNT(*) FROM dbo.C3Log);
+              END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_zero_row_insert_still_fires",
+        sql: "CREATE TABLE dbo.C4 (Id INT);
+              CREATE TABLE dbo.C4Log (Cnt INT);
+              GO
+              CREATE TRIGGER TR_C4 ON dbo.C4 AFTER INSERT AS BEGIN
+                  INSERT INTO dbo.C4Log SELECT COUNT(*) FROM inserted;
+              END;
+              GO
+              INSERT INTO dbo.C4 SELECT 1 WHERE 1=0;
+              SELECT COUNT(*), ISNULL(MIN(Cnt), -1) FROM dbo.C4Log;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_pingpong_nestlevel_32_msg_217",
+        sql: "CREATE TABLE dbo.C5A (Id INT);
+              CREATE TABLE dbo.C5B (Id INT);
+              GO
+              CREATE TRIGGER TR_C5A ON dbo.C5A AFTER INSERT AS BEGIN
+                  INSERT INTO dbo.C5B SELECT Id FROM inserted;
+              END;
+              GO
+              CREATE TRIGGER TR_C5B ON dbo.C5B AFTER INSERT AS BEGIN
+                  INSERT INTO dbo.C5A SELECT Id FROM inserted;
+              END;
+              GO
+              BEGIN TRY
+                  INSERT INTO dbo.C5A VALUES (1);
+                  SELECT -1, -1;
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER(), @@TRANCOUNT;
+              END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_insert_update_bit_is_1",
+        sql: "CREATE TABLE dbo.C6 (Id INT, A INT);
+              CREATE TABLE dbo.C6Log (UpdA INT);
+              GO
+              CREATE TRIGGER TR_C6 ON dbo.C6 AFTER INSERT AS BEGIN
+                  INSERT INTO dbo.C6Log VALUES (CASE WHEN UPDATE(A) THEN 1 ELSE 0 END);
+              END;
+              GO
+              INSERT INTO dbo.C6 VALUES (1, NULL);
+              SELECT UpdA FROM dbo.C6Log;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_rollback_inside_try_in_trigger_msg_3609",
+        sql: "CREATE TABLE dbo.C8 (Id INT);
+              GO
+              CREATE TRIGGER TR_C8 ON dbo.C8 AFTER INSERT AS BEGIN
+                  BEGIN TRY
+                      ROLLBACK TRANSACTION;
+                  END TRY
+                  BEGIN CATCH
+                      SELECT 99;
+                  END CATCH;
+              END;
+              GO
+              BEGIN TRY
+                  INSERT INTO dbo.C8 VALUES (1);
+                  SELECT -1, -1;
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER(), @@TRANCOUNT;
+              END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_insert_throw_in_tx_dooms_and_rolls_back_on_rollback",
+        sql: "CREATE TABLE dbo.T7 (Id INT, V INT);
+              CREATE TABLE dbo.T7Outer (Id INT);
+              GO
+              CREATE TRIGGER TR_T7 ON dbo.T7 AFTER INSERT AS BEGIN
+                  IF EXISTS (SELECT 1 FROM inserted WHERE V < 0)
+                      THROW 50002, 'neg', 1;
+              END;
+              GO
+              BEGIN TRAN;
+              INSERT INTO dbo.T7Outer VALUES (1);
+              BEGIN TRY
+                  INSERT INTO dbo.T7 VALUES (1, -1);
+              END TRY
+              BEGIN CATCH
+                  IF XACT_STATE() = -1 AND @@TRANCOUNT = 1 AND (SELECT COUNT(*) FROM dbo.T7) = 1 AND (SELECT COUNT(*) FROM dbo.T7Outer) = 1 AND ERROR_NUMBER() = 50002
+                      ROLLBACK TRAN;
+              END CATCH;
+              SELECT @@TRANCOUNT, (SELECT COUNT(*) FROM dbo.T7), (SELECT COUNT(*) FROM dbo.T7Outer);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_insert_throw_autocommit_rolls_back_immediately",
+        sql: "CREATE TABLE dbo.T7A (Id INT, V INT);
+              GO
+              CREATE TRIGGER TR_T7A ON dbo.T7A AFTER INSERT AS BEGIN
+                  IF EXISTS (SELECT 1 FROM inserted WHERE V < 0)
+                      THROW 50002, 'neg', 1;
+              END;
+              GO
+              BEGIN TRY
+                  INSERT INTO dbo.T7A VALUES (2, -1);
+                  SELECT -1, -1, -1;
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER(), @@TRANCOUNT, (SELECT COUNT(*) FROM dbo.T7A);
+              END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_update_throw_in_tx_dooms_until_rollback",
+        sql: "CREATE TABLE dbo.T7U (Id INT, V INT);
+              INSERT INTO dbo.T7U VALUES (10, 100);
+              GO
+              CREATE TRIGGER TR_T7U ON dbo.T7U AFTER UPDATE AS BEGIN
+                  IF EXISTS (SELECT 1 FROM inserted WHERE V = -99)
+                      THROW 50003, 'bad upd', 1;
+              END;
+              GO
+              DECLARE @res TABLE (Err INT, Xs INT, CatchV INT);
+              BEGIN TRAN;
+              BEGIN TRY
+                  UPDATE dbo.T7U SET V = -99 WHERE Id = 10;
+              END TRY
+              BEGIN CATCH
+                  INSERT INTO @res SELECT ERROR_NUMBER(), XACT_STATE(), V FROM dbo.T7U WHERE Id = 10;
+              END CATCH;
+              IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+              SELECT r.Err, r.Xs, r.CatchV, (SELECT V FROM dbo.T7U WHERE Id = 10) FROM @res r;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_delete_throw_in_tx_dooms_until_rollback",
+        sql: "CREATE TABLE dbo.T7D (Id INT, V INT);
+              INSERT INTO dbo.T7D VALUES (20, 77);
+              GO
+              CREATE TRIGGER TR_T7D ON dbo.T7D AFTER DELETE AS BEGIN
+                  IF EXISTS (SELECT 1 FROM deleted WHERE V = 77)
+                      THROW 50004, 'bad del', 1;
+              END;
+              GO
+              DECLARE @res TABLE (Err INT, Xs INT, CatchCnt INT);
+              BEGIN TRAN;
+              BEGIN TRY
+                  DELETE FROM dbo.T7D WHERE Id = 20;
+              END TRY
+              BEGIN CATCH
+                  INSERT INTO @res SELECT ERROR_NUMBER(), XACT_STATE(), (SELECT COUNT(*) FROM dbo.T7D WHERE Id = 20);
+              END CATCH;
+              IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+              SELECT r.Err, r.Xs, r.CatchCnt, (SELECT COUNT(*) FROM dbo.T7D WHERE Id = 20) FROM @res r;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_throw_in_tx_commit_fails_msg_3930",
+        sql: "CREATE TABLE dbo.T7C (Id INT, V INT);
+              INSERT INTO dbo.T7C VALUES (20, 77);
+              GO
+              CREATE TRIGGER TR_T7C ON dbo.T7C AFTER DELETE AS BEGIN
+                  IF EXISTS (SELECT 1 FROM deleted WHERE V = 77)
+                      THROW 50004, 'bad del', 1;
+              END;
+              GO
+              DECLARE @res TABLE (CErr INT, Xs INT);
+              BEGIN TRAN;
+              BEGIN TRY
+                  DELETE FROM dbo.T7C WHERE Id = 20;
+              END TRY
+              BEGIN CATCH
+                  BEGIN TRY
+                      COMMIT TRAN;
+                  END TRY
+                  BEGIN CATCH
+                      INSERT INTO @res VALUES (ERROR_NUMBER(), XACT_STATE());
+                  END CATCH;
+              END CATCH;
+              IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+              SELECT CErr, Xs FROM @res;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_trigger_semantics_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "TRIGGER SEMANTICS (ITEMS 1-4) MATRIX",
+        TRIGGER_SEMANTICS_CASES,
+        "tsql_lite_trig_sem",
+    ));
+}

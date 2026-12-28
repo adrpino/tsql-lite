@@ -294,7 +294,7 @@ impl<'a> StatementVisitor<ExecutionContext<'_>> for ScriptExecutor<'a> {
                         ctx.set_last_rowcount(0);
                         return Ok(StmtOutcome::Ok(None));
                     }
-                    if ctx.frame.script_tx.root_snapshot.is_none() && ctx.frame.trancount > 0 {
+                    if ctx.frame.trancount > 0 {
                         ctx.frame.script_tx.pending_savepoint_rollback = Some(sp_name.clone());
                         ctx.set_last_rowcount(0);
                         return Ok(StmtOutcome::Ok(None));
@@ -304,6 +304,9 @@ impl<'a> StatementVisitor<ExecutionContext<'_>> for ScriptExecutor<'a> {
                     self.restore_transactional_tables(&root_snap, ctx)?;
                     ctx.frame.script_tx.savepoints.clear();
                     ctx.frame.trancount = ctx.frame.script_tx.base_depth;
+                    if ctx.frame.trigger_depth > 0 {
+                        ctx.frame.script_tx.rolled_back = true;
+                    }
                 } else {
                     ctx.frame.script_tx.savepoints.clear();
                     ctx.frame.script_tx.rolled_back = true;

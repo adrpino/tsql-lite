@@ -75,7 +75,12 @@ impl<'a> MutationExecutor<'a> {
                 .values()
                 .filter_map(|phys| self.catalog.find_table("dbo", phys).map(|t| t.id))
                 .collect();
-            let _ = self.storage.restore_fast_snapshot(snap, &preserve_ids);
+            let target_snap = if ctx.frame.script_tx.rolled_back {
+                ctx.frame.script_tx.root_snapshot.as_ref().unwrap_or(snap)
+            } else {
+                snap
+            };
+            let _ = self.storage.restore_fast_snapshot(target_snap, &preserve_ids);
         } else if let Some(prev_rows) = prev_rows {
             let _ = self.storage.replace_table(table_id, prev_rows);
         }
@@ -157,14 +162,20 @@ impl<'a> MutationExecutor<'a> {
                 {
                     continue;
                 }
-                if ctx.trigger_depth() >= 16 {
-                    return Err(DbError::Execution(
-                        "Maximum trigger nesting level (16) exceeded.".into(),
-                    ));
+                if ctx.trigger_depth() >= 32 {
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 217,
+                        message: "Maximum stored procedure, function, trigger, or view nesting level exceeded (limit 32).".to_string(),
+                    });
                 }
+                let outer_trancount = ctx.frame.trancount;
                 // Setup inserted/deleted pseudo-tables
                 let mut trigger_ctx = ctx.subquery();
                 trigger_ctx.frame.trigger_depth += 1;
+                // SQL Server executes DML triggers inside an implicit transaction (@@TRANCOUNT >= 1).
+                trigger_ctx.frame.trancount = outer_trancount.max(1);
+                trigger_ctx.frame.script_tx.rolled_back = false;
                 trigger_ctx
                     .frame
                     .active_triggers
@@ -289,7 +300,20 @@ impl<'a> MutationExecutor<'a> {
                     let _ = self.storage.clear_table(id);
                 }
 
+                let rolled_back_in_trigger = trigger_ctx.frame.script_tx.rolled_back;
                 res?;
+                if rolled_back_in_trigger {
+                    ctx.frame.trancount = 0;
+                    ctx.frame.xact_state = 0;
+                    ctx.frame.script_tx.savepoints.clear();
+                    ctx.frame.script_tx.rolled_back = true;
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 3609,
+                        message: "The transaction ended in the trigger. The batch has been aborted."
+                            .to_string(),
+                    });
+                }
             }
         }
         Ok(())

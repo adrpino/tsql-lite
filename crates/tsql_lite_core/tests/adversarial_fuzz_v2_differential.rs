@@ -5564,3 +5564,117 @@ fn sqlsmith_scoping_grammar_differential() {
         }
     });
 }
+
+// ---------------------------------------------------------------------------
+// Trigger semantics matrix (items 1-4: @@TRANCOUNT, ROLLBACK Msg 3609,
+// nesting limit 32 / Msg 217, SCOPE_IDENTITY, UPDATE(col))
+// ---------------------------------------------------------------------------
+
+const TRIGGER_SEMANTICS_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "trigger_autocommit_trancount_is_1",
+        sql: "CREATE TABLE dbo.T1 (Id INT);
+              CREATE TABLE dbo.T1Log (Tc INT);
+              GO
+              CREATE TRIGGER TR_T1 ON dbo.T1 AFTER INSERT AS BEGIN
+                  DECLARE @tc INT = @@TRANCOUNT;
+                  INSERT INTO dbo.T1Log VALUES (@tc);
+              END;
+              GO
+              INSERT INTO dbo.T1 VALUES (1);
+              SELECT Tc FROM dbo.T1Log;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_in_tx_trancount_is_1",
+        sql: "CREATE TABLE dbo.T1 (Id INT);
+              CREATE TABLE dbo.T1Log (Tc INT);
+              GO
+              CREATE TRIGGER TR_T1 ON dbo.T1 AFTER INSERT AS BEGIN
+                  DECLARE @tc INT = @@TRANCOUNT;
+                  INSERT INTO dbo.T1Log VALUES (@tc);
+              END;
+              GO
+              BEGIN TRAN;
+              INSERT INTO dbo.T1 VALUES (1);
+              COMMIT TRAN;
+              SELECT Tc FROM dbo.T1Log;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_rollback_autocommit_msg_3609",
+        sql: "CREATE TABLE dbo.T2 (Id INT PRIMARY KEY, V INT);
+              GO
+              CREATE TRIGGER TR_T2 ON dbo.T2 AFTER INSERT AS BEGIN
+                  ROLLBACK TRANSACTION;
+              END;
+              GO
+              BEGIN TRY
+                  INSERT INTO dbo.T2 VALUES (1, 10);
+                  SELECT -1, -1, -1;
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER(), @@TRANCOUNT, (SELECT COUNT(*) FROM dbo.T2);
+              END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_rollback_in_outer_tx_msg_3609",
+        sql: "CREATE TABLE dbo.T2 (Id INT PRIMARY KEY, V INT);
+              CREATE TABLE dbo.T2Outer (Id INT);
+              INSERT INTO dbo.T2Outer VALUES (1);
+              GO
+              CREATE TRIGGER TR_T2 ON dbo.T2 AFTER INSERT AS BEGIN
+                  ROLLBACK TRANSACTION;
+              END;
+              GO
+              BEGIN TRAN;
+              INSERT INTO dbo.T2Outer VALUES (2);
+              BEGIN TRY
+                  INSERT INTO dbo.T2 VALUES (9, 99);
+                  SELECT -1, -1, -1, -1;
+              END TRY
+              BEGIN CATCH
+                  SELECT ERROR_NUMBER(), @@TRANCOUNT, (SELECT COUNT(*) FROM dbo.T2), (SELECT COUNT(*) FROM dbo.T2Outer);
+              END CATCH;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_scope_identity_null_inside_outer_preserved",
+        sql: "CREATE TABLE dbo.T3 (Id INT IDENTITY(1,1) PRIMARY KEY, V INT);
+              CREATE TABLE dbo.T3Log (Si INT NULL);
+              GO
+              CREATE TRIGGER TR_T3 ON dbo.T3 AFTER INSERT AS BEGIN
+                  INSERT INTO dbo.T3Log SELECT CAST(SCOPE_IDENTITY() AS INT);
+              END;
+              GO
+              INSERT INTO dbo.T3 (V) VALUES (42);
+              SELECT ISNULL(CAST(Si AS VARCHAR(10)), 'NULL'), CAST(SCOPE_IDENTITY() AS INT) FROM dbo.T3Log;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "trigger_update_same_value_sets_update_bit",
+        sql: "CREATE TABLE dbo.T4 (Id INT PRIMARY KEY, A INT, B INT);
+              CREATE TABLE dbo.T4Log (UpdA INT, UpdB INT);
+              INSERT INTO dbo.T4 VALUES (1, 10, 20);
+              GO
+              CREATE TRIGGER TR_T4 ON dbo.T4 AFTER UPDATE AS BEGIN
+                  INSERT INTO dbo.T4Log VALUES (CASE WHEN UPDATE(A) THEN 1 ELSE 0 END, CASE WHEN UPDATE(B) THEN 1 ELSE 0 END);
+              END;
+              GO
+              UPDATE dbo.T4 SET A = A WHERE Id = 1;
+              SELECT UpdA, UpdB FROM dbo.T4Log;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_trigger_semantics_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "TRIGGER SEMANTICS (ITEMS 1-4) MATRIX",
+        TRIGGER_SEMANTICS_CASES,
+        "tsql_lite_trig_sem",
+    ));
+}

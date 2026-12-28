@@ -656,9 +656,37 @@ where
         let workspace = workspace_slot.as_mut().ok_or_else(|| {
             DbError::Execution("internal error: missing transaction workspace".into())
         })?;
+        // Seed `script_tx.root_snapshot` from the pre-tx base storage for TRY...CATCH blocks
+        // executing inside an active outer transaction so a `ROLLBACK` inside a trigger or
+        // procedural frame is immediately visible inside the CATCH block (SQL Server 2019).
+        let seeded_tx_snapshot = tx_manager.depth > 0
+            && ctx.frame.script_tx.root_snapshot.is_none()
+            && matches!(
+                stmt,
+                Statement::Procedural(crate::ast::ProceduralStatement::TryCatch(_))
+            );
+        if seeded_tx_snapshot {
+            let snap = if let Some(fast) = workspace.base_storage.take_fast_snapshot() {
+                fast
+            } else {
+                let mut tables = std::collections::HashMap::new();
+                for table in workspace.base_catalog.get_tables() {
+                    if let Ok(rows) = workspace.base_storage.get_rows(table.id) {
+                        tables.insert(table.id, rows);
+                    }
+                }
+                crate::storage::StorageSnapshot::Tables(tables)
+            };
+            ctx.frame.script_tx.base_depth = 0;
+            ctx.frame.script_tx.root_snapshot = Some(snap);
+        }
         let mut script =
             create_script_executor(&mut workspace.catalog, &mut workspace.storage, clock);
-        script.execute_ref(stmt, ctx)
+        let res = script.execute_ref(stmt, ctx);
+        if seeded_tx_snapshot && !ctx.frame.script_tx.rolled_back {
+            ctx.frame.script_tx.root_snapshot = None;
+        }
+        res
     };
     ctx.session.extras.row_locks = None;
 

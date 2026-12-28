@@ -4,7 +4,11 @@ use crate::error::DbError;
 use crate::types::Value;
 
 pub fn parse_json(s: &str) -> Result<JsonValue, DbError> {
-    serde_json::from_str(s).map_err(|e| DbError::Execution(format!("Invalid JSON: {}", e)))
+    serde_json::from_str(s).map_err(|e| DbError::Custom {
+        class: 16,
+        number: 13609,
+        message: format!("JSON text is not properly formatted. {e}"),
+    })
 }
 
 pub fn json_to_string(json: &JsonValue) -> String {
@@ -208,9 +212,11 @@ pub fn json_query(json_str: &str, path: &str) -> Result<Value, DbError> {
         }
         Some(_) => {
             if mods.strict {
-                Err(DbError::Execution(
-                    "Object or array cannot be found in the specified JSON path.".into(),
-                ))
+                Err(DbError::Custom {
+                    class: 16,
+                    number: 13624,
+                    message: "Object or array cannot be found in the specified JSON path.".into(),
+                })
             } else {
                 Ok(Value::Null)
             }

@@ -488,9 +488,11 @@ pub(crate) fn eval_translate(
     let to_chars: Vec<char> = to.to_string_value().chars().collect();
 
     if from_chars.len() != to_chars.len() {
-        return Err(DbError::Execution(
-            "TRANSLATE: the second and third arguments must have the same length".into(),
-        ));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 9828,
+            message: "The second and third arguments of the TRANSLATE built-in function must contain an equal number of characters.".into(),
+        });
     }
 
     let mut result = String::with_capacity(s.len());

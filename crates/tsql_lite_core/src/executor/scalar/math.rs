@@ -271,34 +271,44 @@ pub(crate) fn eval_abs(
     match &val {
         Value::TinyInt(v) => Ok(Value::TinyInt(*v)),
         Value::SmallInt(v) => v.checked_abs().map(Value::SmallInt).ok_or_else(|| {
-            DbError::Execution(
-                "Arithmetic overflow error converting expression to data type smallint.".into(),
-            )
+            DbError::Custom {
+                class: 16,
+                number: 8115,
+                message: "Arithmetic overflow error converting expression to data type smallint.".into(),
+            }
         }),
         Value::Int(v) => v.checked_abs().map(Value::Int).ok_or_else(|| {
-            DbError::Execution(
-                "Arithmetic overflow error converting expression to data type int.".into(),
-            )
+            DbError::Custom {
+                class: 16,
+                number: 8115,
+                message: "Arithmetic overflow error converting expression to data type int.".into(),
+            }
         }),
         Value::BigInt(v) => v.checked_abs().map(Value::BigInt).ok_or_else(|| {
-            DbError::Execution(
-                "Arithmetic overflow error converting expression to data type bigint.".into(),
-            )
+            DbError::Custom {
+                class: 16,
+                number: 8115,
+                message: "Arithmetic overflow error converting expression to data type bigint.".into(),
+            }
         }),
         Value::Decimal(raw, scale) => raw
             .checked_abs()
             .map(|r| Value::Decimal(r, *scale))
             .ok_or_else(|| {
-                DbError::Execution(
-                    "Arithmetic overflow error converting expression to data type numeric.".into(),
-                )
+                DbError::Custom {
+                    class: 16,
+                    number: 8115,
+                    message: "Arithmetic overflow error converting expression to data type numeric.".into(),
+                }
             }),
         Value::Float(bits) => Ok(Value::Float((f64::from_bits(*bits).abs()).to_bits())),
         Value::Money(v) => {
             if *v == i64::MIN as i128 {
-                Err(DbError::Execution(
-                    "Arithmetic overflow error converting expression to data type money.".into(),
-                ))
+                Err(DbError::Custom {
+                    class: 16,
+                    number: 8115,
+                    message: "Arithmetic overflow error converting expression to data type money.".into(),
+                })
             } else {
                 v.checked_abs().map(Value::Money).ok_or_else(|| {
                     DbError::Execution(
@@ -356,32 +366,44 @@ pub(crate) fn eval_power(
         ));
     }
     if b < 0.0 && e.fract() != 0.0 {
-        return Err(DbError::Execution(
-            "An invalid floating point operation occurred.".into(),
-        ));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 3623,
+            message: "An invalid floating point operation occurred.".into(),
+        });
     }
     let result = b.powf(e);
     if !result.is_finite() {
-        return Err(DbError::Execution(
-            "Arithmetic overflow error converting expression to data type float.".into(),
-        ));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 8115,
+            message: "Arithmetic overflow error converting expression to data type float.".into(),
+        });
     }
     match &base {
         Value::Int(_) | Value::SmallInt(_) | Value::TinyInt(_) => {
             if result < i32::MIN as f64 || result > i32::MAX as f64 {
-                return Err(DbError::Execution(format!(
-                    "Arithmetic overflow error for type int, value = {:.6}.",
-                    result
-                )));
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 232,
+                    message: format!(
+                        "Arithmetic overflow error for type int, value = {:.6}.",
+                        result
+                    ),
+                });
             }
             Ok(Value::Int(result.trunc() as i32))
         }
         Value::BigInt(_) => {
             if result < i64::MIN as f64 || result >= 9223372036854775808.0 {
-                return Err(DbError::Execution(format!(
-                    "Arithmetic overflow error for type bigint, value = {:.6}.",
-                    result
-                )));
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 232,
+                    message: format!(
+                        "Arithmetic overflow error for type bigint, value = {:.6}.",
+                        result
+                    ),
+                });
             }
             Ok(Value::BigInt(result.trunc() as i64))
         }
@@ -408,9 +430,11 @@ pub(crate) fn eval_sqrt(
 
     let f = value_to_f64(&val)?;
     if f < 0.0 {
-        return Err(DbError::Execution(
-            "An invalid floating point operation occurred.".into(),
-        ));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 3623,
+            message: "An invalid floating point operation occurred.".into(),
+        });
     }
     let result = f.sqrt();
     Ok(Value::Float(result.to_bits()))
@@ -514,9 +538,11 @@ pub(crate) fn eval_atn2(
     let yf = value_to_f64(&y)?;
     let xf = value_to_f64(&x)?;
     if yf == 0.0 && xf == 0.0 {
-        return Err(DbError::Execution(
-            "An invalid floating point operation occurred.".into(),
-        ));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 3623,
+            message: "An invalid floating point operation occurred.".into(),
+        });
     }
     Ok(Value::Float(yf.atan2(xf).to_bits()))
 }
@@ -544,23 +570,29 @@ pub(crate) fn eval_log(
         }
         let base = value_to_f64(&base_val)?;
         if f <= 0.0 || base <= 0.0 || base == 1.0 {
-            return Err(DbError::Execution(
-                "An invalid floating point operation occurred.".into(),
-            ));
+            return Err(DbError::Custom {
+                class: 16,
+                number: 3623,
+                message: "An invalid floating point operation occurred.".into(),
+            });
         }
         f.log(base)
     } else {
         if f <= 0.0 {
-            return Err(DbError::Execution(
-                "An invalid floating point operation occurred.".into(),
-            ));
+            return Err(DbError::Custom {
+                class: 16,
+                number: 3623,
+                message: "An invalid floating point operation occurred.".into(),
+            });
         }
         f.ln()
     };
     if !result.is_finite() {
-        return Err(DbError::Execution(
-            "An invalid floating point operation occurred.".into(),
-        ));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 3623,
+            message: "An invalid floating point operation occurred.".into(),
+        });
     }
     Ok(Value::Float(result.to_bits()))
 }
@@ -658,15 +690,19 @@ pub(crate) fn eval_log10(
     }
     let f = value_to_f64(&val)?;
     if f <= 0.0 {
-        return Err(DbError::Execution(
-            "An invalid floating point operation occurred.".into(),
-        ));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 3623,
+            message: "An invalid floating point operation occurred.".into(),
+        });
     }
     let result = f.log10();
     if !result.is_finite() {
-        return Err(DbError::Execution(
-            "An invalid floating point operation occurred.".into(),
-        ));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 3623,
+            message: "An invalid floating point operation occurred.".into(),
+        });
     }
     Ok(Value::Float(result.to_bits()))
 }
@@ -721,9 +757,11 @@ pub(crate) fn eval_asin(
     }
     let f = value_to_f64(&val)?;
     if !(-1.0..=1.0).contains(&f) {
-        return Err(DbError::Execution(
-            "An invalid floating point operation occurred.".into(),
-        ));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 3623,
+            message: "An invalid floating point operation occurred.".into(),
+        });
     }
     Ok(Value::Float(f.asin().to_bits()))
 }
@@ -745,9 +783,11 @@ pub(crate) fn eval_acos(
     }
     let f = value_to_f64(&val)?;
     if !(-1.0..=1.0).contains(&f) {
-        return Err(DbError::Execution(
-            "An invalid floating point operation occurred.".into(),
-        ));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 3623,
+            message: "An invalid floating point operation occurred.".into(),
+        });
     }
     Ok(Value::Float(f.acos().to_bits()))
 }
@@ -783,9 +823,11 @@ pub(crate) fn eval_cot(
     let f = value_to_f64(&val)?;
     let t = f.tan();
     if f == 0.0 || t == 0.0 || !(1.0 / t).is_finite() {
-        return Err(DbError::Execution(
-            "An invalid floating point operation occurred.".into(),
-        ));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 3623,
+            message: "An invalid floating point operation occurred.".into(),
+        });
     }
     Ok(Value::Float((1.0 / t).to_bits()))
 }

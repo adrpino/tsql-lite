@@ -17,9 +17,11 @@ pub(crate) fn execute_set_op(
     op: ast::SetOpKind,
 ) -> Result<QueryResult, DbError> {
     if left.columns.len() != right.columns.len() {
-        return Err(DbError::Execution(
-            "set operations require same number of columns".into(),
-        ));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 205,
+            message: "All queries combined using a UNION, INTERSECT or EXCEPT operator must have an equal number of expressions in their target lists.".into(),
+        });
     }
 
     let rows = match op {

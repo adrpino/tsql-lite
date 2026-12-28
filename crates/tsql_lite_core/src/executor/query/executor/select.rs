@@ -70,6 +70,29 @@ pub(crate) fn execute_select_internal(
     for item in query.projection.items.iter() {
         crate::executor::schema_validation::validate_nullif_expr(&item.expr)?;
     }
+    if !query.sort.order_by.is_empty()
+        && query.projection.items.iter().all(|it| {
+            !matches!(
+                it.expr,
+                crate::ast::Expr::Wildcard | crate::ast::Expr::QualifiedWildcard(_)
+            )
+        })
+    {
+        let col_count = query.projection.items.len();
+        for o in query.sort.order_by.iter() {
+            if let crate::ast::Expr::Integer(ord) = o.expr {
+                if ord < 1 || (ord as usize) > col_count {
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 108,
+                        message: format!(
+                            "The ORDER BY position number {ord} is out of range of the number of items in the select list."
+                        ),
+                    });
+                }
+            }
+        }
+    }
     if let Some(ref sel) = query.filter.selection {
         crate::executor::schema_validation::validate_nullif_expr(sel)?;
         if crate::executor::window::has_window_function(sel) {

@@ -148,6 +148,7 @@ impl<'a> WindowExecutor<'a> {
             // preserves input order and yields 1..=N without evaluating ORDER BY,
             // allocating WindowRow wrappers, sorting, or scanning partitions.
             if is_partitionless_const_order
+                && !spec.order_by.is_empty()
                 && win_exprs.iter().all(|e| {
                     matches!(
                         e,
@@ -442,11 +443,31 @@ impl<'a> WindowExecutor<'a> {
         let ignore_nulls = *ignore_nulls;
 
         match func {
-            WindowFunc::RowNumber => Ok((1..=n).map(|i| Value::Int(i as i32)).collect()),
-            WindowFunc::Rank => Ok(peer_bounds
-                .iter()
-                .map(|(peer_start, _)| Value::Int((*peer_start + 1) as i32))
-                .collect()),
+            WindowFunc::RowNumber => {
+                if spec.order_by.is_empty() {
+                    return Err(DbError::Custom {
+                        class: 15,
+                        number: 4112,
+                        message: "The function 'ROW_NUMBER' must have an OVER clause with ORDER BY."
+                            .into(),
+                    });
+                }
+                Ok((1..=n).map(|i| Value::Int(i as i32)).collect())
+            }
+            WindowFunc::Rank => {
+                if spec.order_by.is_empty() {
+                    return Err(DbError::Custom {
+                        class: 15,
+                        number: 4112,
+                        message: "The function 'RANK' must have an OVER clause with ORDER BY."
+                            .into(),
+                    });
+                }
+                Ok(peer_bounds
+                    .iter()
+                    .map(|(peer_start, _)| Value::Int((*peer_start + 1) as i32))
+                    .collect())
+            }
             WindowFunc::DenseRank => {
                 let mut out = Vec::with_capacity(n);
                 let mut dense = 0i32;
@@ -498,7 +519,11 @@ impl<'a> WindowExecutor<'a> {
                         1
                     };
                     if n_buckets <= 0 {
-                        out.push(Value::Null);
+                        return Err(DbError::Custom {
+                            class: 15,
+                            number: 4116,
+                            message: "Argument for NTILE function must be a positive integer.".into(),
+                        });
                     } else {
                         let bucket_size = partition_size / n_buckets;
                         let remainder = partition_size % n_buckets;
@@ -732,10 +757,14 @@ impl<'a> WindowExecutor<'a> {
                         f64::NAN
                     };
 
-                    if percentile.is_nan()
-                        || !(0.0..=1.0).contains(&percentile)
-                        || values.is_empty()
-                    {
+                    if !percentile.is_nan() && !(0.0..=1.0).contains(&percentile) {
+                        return Err(DbError::Custom {
+                            class: 16,
+                            number: 8727,
+                            message: "The argument passed to the percentile function must be within the range of 0.0 to 1.0.".into(),
+                        });
+                    }
+                    if percentile.is_nan() || values.is_empty() {
                         out.push(Value::Null);
                     } else {
                         let len = values.len();

@@ -671,10 +671,12 @@ pub(crate) fn eval_datefromparts(
     let y = yv.to_integer_i64().unwrap_or(0) as i32;
     let m = mv.to_integer_i64().unwrap_or(0) as u32;
     let d = dv.to_integer_i64().unwrap_or(0) as u32;
-    let date = chrono::NaiveDate::from_ymd_opt(y, m, d).ok_or_else(|| {
-        DbError::Execution(format!(
+    let date = chrono::NaiveDate::from_ymd_opt(y, m, d).ok_or_else(|| DbError::Custom {
+        class: 16,
+        number: 289,
+        message: format!(
             "Cannot construct data type date, some of the arguments have values which are not valid ({y}-{m}-{d})."
-        ))
+        ),
     })?;
     Ok(Value::Date(date))
 }

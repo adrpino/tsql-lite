@@ -6358,3 +6358,136 @@ fn adversarial_fault_unpivot_tx_fuzz_differential() {
         }
     });
 }
+
+const LIVE_SWEEP_V0381_SCALAR_BOUNDARY_CASES: &[MegaCase] = &[
+    MegaCase { name: "empty_str_plus_int", sql: "SELECT '' + 1;", ordered: true },
+    MegaCase { name: "space_str_plus_int", sql: "SELECT '   ' + 1;", ordered: true },
+    MegaCase { name: "cast_null_int_plus_bad_str_245", sql: "SELECT CAST(NULL AS INT) + 'abc';", ordered: true },
+    MegaCase { name: "cast_null_int_plus_num_str", sql: "SELECT CAST(NULL AS INT) + '123';", ordered: true },
+    MegaCase { name: "bitwise_not_bit_zero", sql: "SELECT ~CAST(0 AS BIT);", ordered: true },
+    MegaCase { name: "bitwise_not_bit_one", sql: "SELECT ~CAST(1 AS BIT);", ordered: true },
+    MegaCase { name: "left_neg_len_536", sql: "SELECT LEFT('abc', -1);", ordered: true },
+    MegaCase { name: "right_neg_len_536", sql: "SELECT RIGHT('abc', -1);", ordered: true },
+    MegaCase { name: "translate_len_mismatch_9828", sql: "SELECT TRANSLATE('abc', 'ab', 'x');", ordered: true },
+    MegaCase { name: "sqrt_neg_3623", sql: "SELECT SQRT(-1);", ordered: true },
+    MegaCase { name: "log_zero_3623", sql: "SELECT LOG(0);", ordered: true },
+    MegaCase { name: "log_neg_3623", sql: "SELECT LOG(-1);", ordered: true },
+    MegaCase { name: "log10_zero_3623", sql: "SELECT LOG10(0);", ordered: true },
+    MegaCase { name: "abs_int_min_8115", sql: "SELECT ABS(-2147483647 - 1);", ordered: true },
+    MegaCase { name: "power_float_overflow_8115", sql: "SELECT POWER(10.0, 400);", ordered: true },
+    MegaCase { name: "power_int_overflow_232", sql: "SELECT POWER(2, 31);", ordered: true },
+    MegaCase { name: "datefromparts_invalid_289", sql: "SELECT DATEFROMPARTS(2023, 2, 29);", ordered: true },
+    MegaCase { name: "json_value_bad_json_13609", sql: "SELECT JSON_VALUE('{bad', '$.a');", ordered: true },
+    MegaCase { name: "json_query_scalar_strict_13624", sql: "SELECT JSON_QUERY('{\"a\":1}', 'strict $.a');", ordered: true },
+    MegaCase { name: "cast_bad_guid_8169", sql: "SELECT CAST('not-a-guid' AS UNIQUEIDENTIFIER);", ordered: true },
+];
+
+const LIVE_SWEEP_V0381_NEGATIVE_CLAUSE_CASES: &[MegaCase] = &[
+    MegaCase { name: "iif_null_cond_4145", sql: "SELECT IIF(NULL, 'a', 'b');", ordered: true },
+    MegaCase { name: "order_by_ordinal_oob_108", sql: "SELECT 1 AS a ORDER BY 2;", ordered: true },
+    MegaCase { name: "order_by_ordinal_zero_108", sql: "SELECT 1 AS a ORDER BY 0;", ordered: true },
+    MegaCase { name: "group_by_ordinal_164", sql: "CREATE TABLE dbo.NcG (a INT); SELECT a FROM dbo.NcG GROUP BY 1;", ordered: true },
+    MegaCase { name: "fetch_without_offset_153", sql: "CREATE TABLE dbo.NcF (a INT); SELECT a FROM dbo.NcF ORDER BY a FETCH NEXT 1 ROWS ONLY;", ordered: true },
+    MegaCase { name: "union_arity_mismatch_205", sql: "SELECT 1 UNION SELECT 1, 2;", ordered: true },
+    MegaCase { name: "ntile_zero_4116", sql: "CREATE TABLE dbo.NcN (a INT); INSERT INTO dbo.NcN VALUES (1); SELECT NTILE(0) OVER (ORDER BY a) FROM dbo.NcN;", ordered: true },
+    MegaCase { name: "ntile_neg_4116", sql: "CREATE TABLE dbo.NcN2 (a INT); INSERT INTO dbo.NcN2 VALUES (1); SELECT NTILE(-1) OVER (ORDER BY a) FROM dbo.NcN2;", ordered: true },
+    MegaCase { name: "percentile_cont_oob_8727", sql: "CREATE TABLE dbo.NcP (a INT); INSERT INTO dbo.NcP VALUES (1),(2); SELECT PERCENTILE_CONT(1.5) WITHIN GROUP (ORDER BY a) OVER () FROM dbo.NcP;", ordered: true },
+    MegaCase { name: "row_number_no_order_4112", sql: "CREATE TABLE dbo.NcR (a INT); INSERT INTO dbo.NcR VALUES (1); SELECT ROW_NUMBER() OVER () FROM dbo.NcR;", ordered: true },
+    MegaCase { name: "rank_no_order_4112", sql: "CREATE TABLE dbo.NcR2 (a INT); INSERT INTO dbo.NcR2 VALUES (1); SELECT RANK() OVER () FROM dbo.NcR2;", ordered: true },
+];
+
+const LIVE_SWEEP_V0381_DDL_DML_PROC_CASES: &[MegaCase] = &[
+    MegaCase {
+        name: "identity_not_rolled_back_on_rollback",
+        sql: "CREATE TABLE dbo.DdId (id INT IDENTITY(1,1) PRIMARY KEY, v INT);
+              BEGIN TRAN; INSERT INTO dbo.DdId (v) VALUES (1); ROLLBACK;
+              INSERT INTO dbo.DdId (v) VALUES (2);
+              SELECT id FROM dbo.DdId;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "explicit_null_overrides_default",
+        sql: "CREATE TABLE dbo.DdDef (a INT DEFAULT 9);
+              INSERT INTO dbo.DdDef (a) VALUES (NULL);
+              SELECT a FROM dbo.DdDef;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "computed_col_update_271",
+        sql: "CREATE TABLE dbo.DdCompU (a INT, b AS a * 2); INSERT INTO dbo.DdCompU (a) VALUES (3); UPDATE dbo.DdCompU SET b = 10;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "computed_col_insert_271",
+        sql: "CREATE TABLE dbo.DdCompI (a INT, b AS a * 2); INSERT INTO dbo.DdCompI (a, b) VALUES (3, 6);",
+        ordered: true,
+    },
+    MegaCase {
+        name: "alter_drop_missing_col_4924",
+        sql: "CREATE TABLE dbo.DdDropC (a INT); ALTER TABLE dbo.DdDropC DROP COLUMN nope;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "drop_missing_table_3701",
+        sql: "DROP TABLE dbo.no_such_tbl_v0381;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "throw_outside_catch_10704",
+        sql: "THROW;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "throw_below_50000_35100",
+        sql: "THROW 49999, 'bad', 1;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "exec_missing_param_201",
+        sql: "CREATE PROCEDURE dbo.DdProc1 @a INT AS SELECT @a;\nGO\nEXEC dbo.DdProc1;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "exec_too_many_args_8144",
+        sql: "CREATE PROCEDURE dbo.DdProc2 @a INT AS SELECT @a;\nGO\nEXEC dbo.DdProc2 1, 2;",
+        ordered: true,
+    },
+    MegaCase {
+        name: "deallocate_missing_cursor_16916",
+        sql: "DEALLOCATE no_such_cur_v0381;",
+        ordered: true,
+    },
+];
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_scalar_boundary_v0381_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "SCALAR BOUNDARY V0.3.81 MATRIX",
+        LIVE_SWEEP_V0381_SCALAR_BOUNDARY_CASES,
+        "tsql_lite_sb_v0381",
+    ));
+}
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_negative_clause_v0381_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "NEGATIVE CLAUSE V0.3.81 MATRIX",
+        LIVE_SWEEP_V0381_NEGATIVE_CLAUSE_CASES,
+        "tsql_lite_nc_v0381",
+    ));
+}
+
+#[test]
+#[ignore = "requires live SQL Server container (SQLSERVER_PORT / SQLSERVER_PASSWORD)"]
+fn adversarial_ddl_dml_proc_v0381_differential() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_mega_matrix(
+        "DDL/DML/PROC ERROR V0.3.81 MATRIX",
+        LIVE_SWEEP_V0381_DDL_DML_PROC_CASES,
+        "tsql_lite_dd_v0381",
+    ));
+}

@@ -464,7 +464,7 @@ impl<'a> MutationExecutor<'a> {
                 values: final_values,
                 deleted: false,
             };
-            self.apply_missing_values(&table, &mut stored_row.values, ctx)?;
+            self.apply_missing_values(&table, &mut stored_row.values, None, ctx)?;
 
             // Re-validate constraints on the target table
             validation::enforce_unique_on_insert(&table, self.storage, table.id, &stored_row)?;

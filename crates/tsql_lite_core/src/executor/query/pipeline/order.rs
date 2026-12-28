@@ -291,6 +291,19 @@ pub(crate) fn apply_result_ordering(
     if order_by_refs.is_empty() {
         return Ok(final_rows);
     }
+    for item in order_by_refs.iter() {
+        if let crate::ast::Expr::Integer(ord) = item.expr {
+            if ord < 1 || (ord as usize) > columns.len() {
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 108,
+                    message: format!(
+                        "The ORDER BY position number {ord} is out of range of the number of items in the select list."
+                    ),
+                });
+            }
+        }
+    }
 
     // Check whether every ORDER BY item resolves directly to a projected column index.
     let mut specs: Vec<(usize, bool, Option<crate::executor::collation::CollationFlags>)> =

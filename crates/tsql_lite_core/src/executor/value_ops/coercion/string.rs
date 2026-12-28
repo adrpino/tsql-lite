@@ -196,8 +196,11 @@ pub(crate) fn coerce_string_with_options(
             )))
         }
         DataType::UniqueIdentifier => {
-            let uuid = Uuid::parse_str(v)
-                .map_err(|_| DbError::Execution(format!("invalid UNIQUEIDENTIFIER: {}", v)))?;
+            let uuid = Uuid::parse_str(v).map_err(|_| DbError::Custom {
+                class: 16,
+                number: 8169,
+                message: "Conversion failed when converting from a character string to uniqueidentifier.".into(),
+            })?;
             Ok(Value::UniqueIdentifier(uuid))
         }
         DataType::SqlVariant => Ok(Value::SqlVariant(Box::new(Value::VarChar(v.to_string())))),

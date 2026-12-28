@@ -486,6 +486,10 @@ pub fn parse_single_select_body(parser: &mut Parser) -> ParseResult<SelectStmt> 
             parser.expect_keyword(Keyword::Rows)?;
             parser.expect_keyword(Keyword::Only)?;
         }
+    } else if matches!(parser.peek(), Some(Token::Keyword(Keyword::Fetch))) {
+        return Err(crate::parser::error::ParseError::new(parser.save()).expected(
+            Expected::Message("Invalid usage of the option NEXT in the FETCH statement."),
+        ));
     }
 
     let extra = if grouping_sets.is_empty() && windows.is_empty() {

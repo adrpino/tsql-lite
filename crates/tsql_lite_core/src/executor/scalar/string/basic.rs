@@ -352,9 +352,11 @@ pub(crate) fn eval_left(
 
     let n_raw = count.to_integer_i64().unwrap_or(0);
     if n_raw < 0 {
-        return Err(DbError::Execution(
-            "Invalid length parameter passed to the left function.".into(),
-        ));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 536,
+            message: "Invalid length parameter passed to the left function.".into(),
+        });
     }
     let s = val.to_string_value();
     let result: String = s.chars().take(n_raw as usize).collect();
@@ -381,9 +383,11 @@ pub(crate) fn eval_right(
 
     let n_raw = count.to_integer_i64().unwrap_or(0);
     if n_raw < 0 {
-        return Err(DbError::Execution(
-            "Invalid length parameter passed to the right function.".into(),
-        ));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 536,
+            message: "Invalid length parameter passed to the right function.".into(),
+        });
     }
     let s = val.to_string_value();
     let chars: Vec<char> = s.chars().collect();

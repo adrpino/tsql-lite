@@ -264,10 +264,13 @@ impl<'a> ScriptExecutor<'a> {
                         ));
                     }
                     if pos >= params.len() {
-                        return Err(DbError::Execution(format!(
-                            "too many arguments specified for procedure '{}.{}'",
-                            routine_schema, routine_name
-                        )));
+                        return Err(DbError::Custom {
+                            class: 16,
+                            number: 8144,
+                            message: format!(
+                                "Procedure or function {routine_name} has too many arguments specified."
+                            ),
+                        });
                     }
                     bound_args[pos] = Some(arg);
                 }
@@ -354,10 +357,14 @@ impl<'a> ScriptExecutor<'a> {
                         });
                         continue;
                     }
-                    return Err(DbError::Execution(format!(
-                        "missing argument for parameter '{}'",
-                        param.name
-                    )));
+                    return Err(DbError::Custom {
+                        class: 16,
+                        number: 201,
+                        message: format!(
+                            "Procedure or function '{}' expects parameter '{}', which was not supplied.",
+                            routine_name, param.name
+                        ),
+                    });
                 };
                 match &param.param_type {
                     RoutineParamType::Scalar(dt) => {

@@ -202,9 +202,10 @@ fn test_identity_in_transaction() {
 
     engine.exec("ROLLBACK").unwrap();
 
+    // SQL Server does not roll back IDENTITY values allocated during a rolled-back transaction.
     engine.exec("INSERT INTO t (val) VALUES (200)").unwrap();
     let r = engine.query("SELECT SCOPE_IDENTITY()").unwrap();
-    assert_eq!(r.rows[0][0], Value::Decimal(1, 0));
+    assert_eq!(r.rows[0][0], Value::Decimal(2, 0));
 }
 
 #[test]

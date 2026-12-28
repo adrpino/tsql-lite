@@ -277,13 +277,19 @@ impl<'a> MutationExecutor<'a> {
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<StoredRow, DbError> {
         let mut final_values = vec![crate::types::Value::Null; table.columns.len()];
+        let mut provided_cols = vec![false; table.columns.len()];
         for (&col_idx, mut value) in col_indices.iter().zip(row_values) {
+            provided_cols[col_idx] = true;
             let col = &table.columns[col_idx];
             if col.computed_expr.is_some() {
-                return Err(DbError::Execution(format!(
-                    "cannot insert explicit value for computed column '{}'",
-                    col.name
-                )));
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 271,
+                    message: format!(
+                        "The column \"{}\" cannot be modified because it is either a computed column or is the result of a UNION operator.",
+                        col.name
+                    ),
+                });
             }
             if col.is_rowversion {
                 return Err(DbError::Execution(format!(
@@ -320,7 +326,7 @@ impl<'a> MutationExecutor<'a> {
                 || c.is_rowversion
         });
         if needs_defaults_or_computed {
-            self.apply_missing_values(table, &mut temp_row.values, ctx)?;
+            self.apply_missing_values(table, &mut temp_row.values, Some(&provided_cols), ctx)?;
         }
         for (col, value) in table.columns.iter().zip(temp_row.values.iter_mut()) {
             enforce_string_length(&col.data_type, value, &col.name)?;
@@ -343,19 +349,25 @@ impl<'a> MutationExecutor<'a> {
 
         let mut final_values = vec![Value::Null; table.columns.len()];
 
+        let mut provided_cols = vec![false; table.columns.len()];
         for (input_col, expr) in insert_columns.iter().zip(values.iter()) {
             let col_idx = table
                 .columns
                 .iter()
                 .position(|c| c.name.eq_ignore_ascii_case(input_col))
                 .ok_or_else(|| DbError::column_not_found(input_col))?;
+            provided_cols[col_idx] = true;
 
             let col = &table.columns[col_idx];
             if col.computed_expr.is_some() {
-                return Err(DbError::Execution(format!(
-                    "cannot insert explicit value for computed column '{}'",
-                    col.name
-                )));
+                return Err(DbError::Custom {
+                    class: 16,
+                    number: 271,
+                    message: format!(
+                        "The column \"{}\" cannot be modified because it is either a computed column or is the result of a UNION operator.",
+                        col.name
+                    ),
+                });
             }
             if col.is_rowversion {
                 return Err(DbError::Execution(format!(
@@ -399,7 +411,7 @@ impl<'a> MutationExecutor<'a> {
             final_values[col_idx] = value;
         }
 
-        self.apply_missing_values(table, &mut final_values, ctx)?;
+        self.apply_missing_values(table, &mut final_values, Some(&provided_cols), ctx)?;
         for (col, value) in table.columns.iter().zip(final_values.iter_mut()) {
             apply_ansi_padding(value, &col.data_type, col.ansi_padding_on);
             enforce_string_length(&col.data_type, value, &col.name)?;
@@ -415,6 +427,7 @@ impl<'a> MutationExecutor<'a> {
         &mut self,
         table: &TableDef,
         final_values: &mut [Value],
+        provided_cols: Option<&[bool]>,
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<(), DbError> {
         crate::executor::temporal::fill_temporal_insert_values(
@@ -455,16 +468,19 @@ impl<'a> MutationExecutor<'a> {
                     continue;
                 }
 
-                if let Some(default_expr) = &col.default {
-                    final_values[idx] = eval_expr_to_type_constant(
-                        default_expr,
-                        &col.data_type,
-                        ctx,
-                        self.catalog,
-                        self.storage,
-                        self.clock,
-                    )?;
-                    continue;
+                let is_explicit_null = provided_cols.is_some_and(|p| p.get(idx).copied().unwrap_or(false));
+                if !is_explicit_null {
+                    if let Some(default_expr) = &col.default {
+                        final_values[idx] = eval_expr_to_type_constant(
+                            default_expr,
+                            &col.data_type,
+                            ctx,
+                            self.catalog,
+                            self.storage,
+                            self.clock,
+                        )?;
+                        continue;
+                    }
                 }
 
                 if !col.nullable {

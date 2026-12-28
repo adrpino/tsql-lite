@@ -387,6 +387,60 @@ fn eval_expr_inner(
             } else {
                 (None, None)
             };
+            if matches!(op, crate::ast::BinaryOp::Add) {
+                let numeric_cast_null = |expr: &Expr, v: &Value| -> Option<Value> {
+                    if !v.is_null() {
+                        return None;
+                    }
+                    let dt = match expr {
+                        Expr::Cast { target, .. }
+                        | Expr::TryCast { target, .. }
+                        | Expr::Convert { target, .. }
+                        | Expr::TryConvert { target, .. } => target,
+                        _ => return None,
+                    };
+                    match dt {
+                        crate::ast::data_types::DataTypeSpec::TinyInt => Some(Value::TinyInt(0)),
+                        crate::ast::data_types::DataTypeSpec::SmallInt => Some(Value::SmallInt(0)),
+                        crate::ast::data_types::DataTypeSpec::Int => Some(Value::Int(0)),
+                        crate::ast::data_types::DataTypeSpec::BigInt => Some(Value::BigInt(0)),
+                        crate::ast::data_types::DataTypeSpec::Bit => Some(Value::Bit(false)),
+                        crate::ast::data_types::DataTypeSpec::Float => {
+                            Some(Value::Float(0.0f64.to_bits()))
+                        }
+                        crate::ast::data_types::DataTypeSpec::Decimal(_, scale)
+                        | crate::ast::data_types::DataTypeSpec::Numeric(_, scale) => {
+                            Some(Value::Decimal(0, *scale))
+                        }
+                        crate::ast::data_types::DataTypeSpec::Money => Some(Value::Money(0)),
+                        crate::ast::data_types::DataTypeSpec::SmallMoney => {
+                            Some(Value::SmallMoney(0))
+                        }
+                        _ => None,
+                    }
+                };
+                let is_str = |v: &Value| {
+                    matches!(
+                        v,
+                        Value::Char(_) | Value::VarChar(_) | Value::NChar(_) | Value::NVarChar(_)
+                    )
+                };
+                if let Some(peer) = numeric_cast_null(left, &lv) {
+                    if is_str(&rv) {
+                        let _ = crate::executor::operators::coerce_mixed_numeric_strings(
+                            peer,
+                            rv.clone(),
+                        )?;
+                    }
+                } else if let Some(peer) = numeric_cast_null(right, &rv) {
+                    if is_str(&lv) {
+                        let _ = crate::executor::operators::coerce_mixed_numeric_strings(
+                            lv.clone(),
+                            peer,
+                        )?;
+                    }
+                }
+            }
             crate::executor::operators::eval_binary_with_decimal_meta(
                 op,
                 lv,

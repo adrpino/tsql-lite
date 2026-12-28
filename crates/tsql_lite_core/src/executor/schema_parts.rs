@@ -441,7 +441,22 @@ pub(crate) fn drop_table(
             ),
         });
     }
-    let table_id = executor.catalog.drop_table(&schema_name, &stmt.name.name)?;
+    // Also handle `schema_parts::drop_table` when `stmt.if_exists` is checked by caller:
+    let table_id = if stmt.if_exists && executor.catalog.find_table(&schema_name, &stmt.name.name).is_none() {
+        return Ok(());
+    } else {
+        executor
+            .catalog
+            .drop_table(&schema_name, &stmt.name.name)
+            .map_err(|_| DbError::Custom {
+                class: 11,
+                number: 3701,
+                message: format!(
+                    "Cannot drop the table '{}.{}', because it does not exist or you do not have permission.",
+                    schema_name, stmt.name.name
+                ),
+            })?
+    };
     executor.catalog.remove_table_masks(table_id);
     executor.storage.remove_table(table_id)?;
     Ok(())
@@ -749,7 +764,14 @@ pub(crate) fn alter_table(
                 .columns
                 .iter()
                 .position(|c| c.name.eq_ignore_ascii_case(&col_name))
-                .ok_or_else(|| DbError::column_not_found(&col_name))?;
+                .ok_or_else(|| DbError::Custom {
+                    class: 16,
+                    number: 4924,
+                    message: format!(
+                        "ALTER TABLE DROP COLUMN failed because column '{col_name}' does not exist in table '{}'.",
+                        stmt.table.name
+                    ),
+                })?;
             table_mut.columns.remove(col_idx);
             executor.catalog.set_column_mask(table_id, &col_name, None);
 

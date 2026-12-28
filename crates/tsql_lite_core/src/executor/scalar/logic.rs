@@ -257,6 +257,13 @@ pub(crate) fn eval_iif(
     if args.len() != 3 {
         return Err(DbError::Execution("IIF expects 3 arguments".into()));
     }
+    if matches!(args[0], Expr::Null) {
+        return Err(DbError::Custom {
+            class: 15,
+            number: 4145,
+            message: "An expression of non-boolean type specified in a context where a condition is expected.".into(),
+        });
+    }
     let condition = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
     let is_true = match condition {
         Value::Bit(b) => b,

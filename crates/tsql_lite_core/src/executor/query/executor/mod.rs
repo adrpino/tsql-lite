@@ -19,9 +19,17 @@ pub(super) fn with_virtual_table_cache<T>(
     if owns_cache {
         ctx.session.extras.virtual_table_cache = Some(std::collections::HashMap::new());
     }
+    let owns_subquery_cache = ctx.session.extras.query_subquery_cache.is_none();
+    if owns_subquery_cache {
+        ctx.session.extras.query_subquery_cache =
+            Some(crate::executor::session::SessionSubqueryCache::default());
+    }
     let res = f(ctx);
     if owns_cache {
         ctx.session.extras.virtual_table_cache = None;
+    }
+    if owns_subquery_cache {
+        ctx.session.extras.query_subquery_cache = None;
     }
     res
 }

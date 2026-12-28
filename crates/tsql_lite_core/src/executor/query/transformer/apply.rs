@@ -65,10 +65,22 @@ pub(crate) fn execute_apply(
 
     for (row_idx, left_row) in rows.into_iter().enumerate() {
         let guard = ApplyRowGuard::new(ctx, left_row, row_idx > 0);
-        let sub_res = executor.execute_select(
-            super::super::plan::RelationalQuery::from_ref(&apply.subquery),
-            guard.ctx,
-        );
+        let sub_res = if apply.subquery.from_clause.is_some() {
+            crate::executor::predicates::execute_apply_subquery_cached(
+                &apply.subquery,
+                guard.ctx,
+                executor.catalog,
+                executor.storage,
+                executor.clock,
+            )
+        } else {
+            executor
+                .execute_select(
+                    super::super::plan::RelationalQuery::from_ref(&apply.subquery),
+                    guard.ctx,
+                )
+                .map(std::sync::Arc::new)
+        };
         let left_row = guard.pop();
         let sub_result = sub_res?;
 
@@ -130,7 +142,7 @@ pub(crate) fn execute_apply(
             };
             let row_count = sub_result.rows.len();
             let mut left_row = Some(left_row);
-            for (idx, sub_row_values) in sub_result.rows.into_iter().enumerate() {
+            for (idx, sub_row_values) in sub_result.rows.iter().enumerate() {
                 let mut combined = if idx + 1 == row_count {
                     left_row.take().unwrap()
                 } else {
@@ -140,7 +152,7 @@ pub(crate) fn execute_apply(
                     table: std::sync::Arc::clone(&apply_table),
                     alias: std::sync::Arc::clone(&apply_alias),
                     row: Some(std::sync::Arc::new(StoredRow {
-                        values: sub_row_values,
+                        values: sub_row_values.clone(),
                         deleted: false,
                     })),
                     storage_index: Some(idx),

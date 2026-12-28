@@ -1219,3 +1219,322 @@ fn bench_44_try_catch_in_tx_50_loops_persistent_no_triggers(bencher: divan::Benc
         db.execute_session_batch_sql(sid, &sql).expect("exec");
     });
 }
+
+fn seed_subquery_bench_pair(
+    outer_rows: usize,
+    inner_rows: usize,
+    index_inner_key: bool,
+) -> (tsql_lite_core::Database, tsql_lite_core::SessionId) {
+    let (db, sid) = new_db_and_session();
+    let idx_ddl = if index_inner_key {
+        "CREATE INDEX IX_SbInner_Key ON dbo.SbInner (Grp, Id);"
+    } else {
+        ""
+    };
+    exec_sql(
+        &db,
+        sid,
+        &format!(
+            "CREATE TABLE dbo.SbOuter (Id INT NOT NULL, Grp INT NOT NULL, Val INT NOT NULL);
+             CREATE TABLE dbo.SbInner (Id INT NOT NULL, Grp INT NOT NULL, Val INT NOT NULL);
+             {idx_ddl}"
+        ),
+    );
+    exec_sql(
+        &db,
+        sid,
+        &format!(
+            "WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < {outer_rows})
+             INSERT INTO dbo.SbOuter (Id, Grp, Val)
+             SELECT n, (n % 25) + 1, n * 3 FROM N OPTION (MAXRECURSION 0);
+             WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < {inner_rows})
+             INSERT INTO dbo.SbInner (Id, Grp, Val)
+             SELECT n, (n % 25) + 1, n * 2 FROM N OPTION (MAXRECURSION 0);"
+        ),
+    );
+    (db, sid)
+}
+
+#[divan::bench]
+fn bench_45_scalar_subquery_correlated_where_agg_500_rows(bencher: divan::Bencher) {
+    let (db, sid) = seed_subquery_bench_pair(500, 250, false);
+    let sql = "SELECT o.Id
+               FROM dbo.SbOuter o
+               WHERE o.Val > (
+                   SELECT AVG(i.Val) FROM dbo.SbInner i WHERE i.Grp = o.Grp
+               );";
+    assert!(query_rows(&db, sid, sql) > 0);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_46_scalar_subquery_uncorrelated_from_table_500_rows(bencher: divan::Bencher) {
+    let (db, sid) = seed_subquery_bench_pair(500, 250, false);
+    // Uncorrelated scalar subquery with a FROM clause misses is_uncorrelated()'s
+    // `from_clause.is_none()` gate in predicates.rs and re-executes per outer row.
+    let sql = "SELECT o.Id
+               FROM dbo.SbOuter o
+               WHERE o.Val > (SELECT AVG(i.Val) FROM dbo.SbInner i);";
+    assert!(query_rows(&db, sid, sql) > 0);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_47_scalar_subquery_correlated_indexed_500_rows(bencher: divan::Bencher) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.SqIdxOuter (Id INT NOT NULL);
+         CREATE TABLE dbo.SqIdxInner (Id INT PRIMARY KEY, Val INT NOT NULL);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 500)
+         INSERT INTO dbo.SqIdxOuter (Id) SELECT n FROM N OPTION (MAXRECURSION 0);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 500)
+         INSERT INTO dbo.SqIdxInner (Id, Val)
+         SELECT n, n * 10 FROM N WHERE n % 2 = 0 OPTION (MAXRECURSION 0);",
+    );
+    let sql = "SELECT o.Id, (SELECT i.Val FROM dbo.SqIdxInner i WHERE i.Id = o.Id) AS InnerVal
+               FROM dbo.SqIdxOuter o;";
+    assert_eq!(query_rows(&db, sid, sql), 500);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_48_exists_correlated_non_equi_500_rows(bencher: divan::Bencher) {
+    let (db, sid) = seed_subquery_bench_pair(500, 250, false);
+    // Non-equi predicate bails out of try_build_hash_semi_join and hits short-circuit eval_exists.
+    let sql = "SELECT o.Id
+               FROM dbo.SbOuter o
+               WHERE EXISTS (
+                   SELECT 1 FROM dbo.SbInner i WHERE i.Val > o.Val
+               );";
+    assert!(query_rows(&db, sid, sql) > 0);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_49_exists_correlated_or_where_500_rows(bencher: divan::Bencher) {
+    let (db, sid) = seed_subquery_bench_pair(500, 250, false);
+    // Outer OR bypasses split_and_owned() in filter.rs even though EXISTS is an equi-join.
+    let sql = "SELECT o.Id
+               FROM dbo.SbOuter o
+               WHERE o.Id = -1 OR EXISTS (
+                   SELECT 1 FROM dbo.SbInner i WHERE i.Grp = o.Grp
+               );";
+    assert_eq!(query_rows(&db, sid, sql), 500);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_50_exists_correlated_group_by_having_500_rows(bencher: divan::Bencher) {
+    let (db, sid) = seed_subquery_bench_pair(500, 250, false);
+    // GROUP BY / HAVING bails out of hash semi-join AND drops eval_exists short-circuiting.
+    let sql = "SELECT o.Id
+               FROM dbo.SbOuter o
+               WHERE EXISTS (
+                   SELECT i.Grp
+                   FROM dbo.SbInner i
+                   WHERE i.Grp = o.Grp
+                   GROUP BY i.Grp
+                   HAVING COUNT(*) >= 5
+               );";
+    assert!(query_rows(&db, sid, sql) > 0);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_51_in_subquery_correlated_500_rows(bencher: divan::Bencher) {
+    let (db, sid) = seed_subquery_bench_pair(500, 250, false);
+    // Correlated IN bails out of try_build_hash_in_subquery into eval_in_subquery.
+    let sql = "SELECT o.Id
+               FROM dbo.SbOuter o
+               WHERE o.Id IN (
+                   SELECT i.Id FROM dbo.SbInner i WHERE i.Grp = o.Grp
+               );";
+    assert!(query_rows(&db, sid, sql) > 0);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_52_in_subquery_uncorrelated_or_where_500_rows(bencher: divan::Bencher) {
+    let (db, sid) = seed_subquery_bench_pair(500, 250, false);
+    // Outer OR bypasses try_build_hash_in_subquery even though the IN subquery is uncorrelated.
+    let sql = "SELECT o.Id
+               FROM dbo.SbOuter o
+               WHERE o.Id = -1 OR o.Id IN (
+                   SELECT i.Id FROM dbo.SbInner i WHERE i.Val > 100
+               );";
+    assert!(query_rows(&db, sid, sql) > 0);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_53_quantified_all_subquery_uncorrelated_500_rows(bencher: divan::Bencher) {
+    let (db, sid) = seed_subquery_bench_pair(500, 250, false);
+    // Quantified ALL/ANY/SOME always routes through eval_quantified_subquery (linear scan per row).
+    let sql = "SELECT o.Id
+               FROM dbo.SbOuter o
+               WHERE o.Val > ALL (SELECT i.Val FROM dbo.SbInner i);";
+    assert!(query_rows(&db, sid, sql) > 0);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_54_cross_apply_table_top1_order_by_500_rows(bencher: divan::Bencher) {
+    let (db, sid) = seed_subquery_bench_pair(500, 250, true);
+    // Real inner table scan + ORDER BY + TOP 1 inside CROSS APPLY (bench_36 has no inner table).
+    let sql = "SELECT o.Id, x.TopVal
+               FROM dbo.SbOuter o
+               CROSS APPLY (
+                   SELECT TOP 1 i.Val AS TopVal
+                   FROM dbo.SbInner i
+                   WHERE i.Grp = o.Grp
+                   ORDER BY i.Val DESC
+               ) x;";
+    assert_eq!(query_rows(&db, sid, sql), 500);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_55_outer_apply_indexed_fanout_500_rows(bencher: divan::Bencher) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.AfLeft (Id INT NOT NULL, Grp INT NOT NULL);
+         CREATE TABLE dbo.AfRight (Id INT PRIMARY KEY, Grp INT NOT NULL, Tag INT NOT NULL);
+         CREATE INDEX IX_AfRight_Grp ON dbo.AfRight (Grp);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 500)
+         INSERT INTO dbo.AfLeft (Id, Grp) SELECT n, n % 100 FROM N OPTION (MAXRECURSION 0);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 300)
+         INSERT INTO dbo.AfRight (Id, Grp, Tag) SELECT n, n % 100, n * 7 FROM N OPTION (MAXRECURSION 0);",
+    );
+    // Indexed 1:N fan-out (3 rows per outer row) hitting execute_apply's multi-row clone branch.
+    let sql = "SELECT l.Id, r.Tag
+               FROM dbo.AfLeft l
+               OUTER APPLY (
+                   SELECT rr.Tag FROM dbo.AfRight rr WHERE rr.Grp = l.Grp
+               ) r;";
+    assert_eq!(query_rows(&db, sid, sql), 1500);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_56_nested_2level_correlated_exists_200_rows(bencher: divan::Bencher) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.NstOuter (Id INT NOT NULL, Grp INT NOT NULL);
+         CREATE TABLE dbo.NstMid (Id INT NOT NULL, Grp INT NOT NULL, SubGrp INT NOT NULL);
+         CREATE TABLE dbo.NstInner (Id INT NOT NULL, SubGrp INT NOT NULL, Val INT NOT NULL);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 200)
+         INSERT INTO dbo.NstOuter (Id, Grp) SELECT n, (n % 20) + 1 FROM N OPTION (MAXRECURSION 0);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 100)
+         INSERT INTO dbo.NstMid (Id, Grp, SubGrp)
+         SELECT n, (n % 20) + 1, (n % 10) + 1 FROM N OPTION (MAXRECURSION 0);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 100)
+         INSERT INTO dbo.NstInner (Id, SubGrp, Val)
+         SELECT n, (n % 10) + 1, n * 5 FROM N OPTION (MAXRECURSION 0);",
+    );
+    // 2-level nested EXISTS bails out at filter.rs `expr_contains_subquery` and stacks OuterRowGuards.
+    let sql = "SELECT o.Id
+               FROM dbo.NstOuter o
+               WHERE EXISTS (
+                   SELECT 1 FROM dbo.NstMid m
+                   WHERE m.Grp = o.Grp
+                     AND EXISTS (
+                         SELECT 1 FROM dbo.NstInner i
+                         WHERE i.SubGrp = m.SubGrp AND i.Val > o.Id
+                     )
+               );";
+    assert!(query_rows(&db, sid, sql) > 0);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_57_correlated_update_set_scalar_subquery_500_rows(bencher: divan::Bencher) {
+    let (db, sid) = seed_subquery_bench_pair(500, 250, true);
+    let sql = "UPDATE dbo.SbOuter
+               SET Val = (SELECT SUM(i.Val) FROM dbo.SbInner i WHERE i.Grp = dbo.SbOuter.Grp)
+               WHERE EXISTS (SELECT 1 FROM dbo.SbInner i WHERE i.Grp = dbo.SbOuter.Grp);";
+    exec_sql(&db, sid, sql);
+    bencher.bench_local(|| {
+        exec_sql(&db, sid, sql);
+    });
+}
+
+#[divan::bench]
+fn bench_58_scalar_subquery_literal_cache_hit_1000_rows(bencher: divan::Bencher) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(
+        &db,
+        sid,
+        "CREATE TABLE dbo.LitOuter (Id INT NOT NULL);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 1000)
+         INSERT INTO dbo.LitOuter (Id) SELECT n FROM N OPTION (MAXRECURSION 0);",
+    );
+    // Pure literal-only scalar subquery hits subquery_cache (`format!(\"{:?}\")` + lock + clone/row).
+    let sql = "SELECT o.Id, (SELECT 42) AS ConstVal FROM dbo.LitOuter o;";
+    assert_eq!(query_rows(&db, sid, sql), 1000);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_59_scalar_subquery_correlated_indexed_persistent_500_rows(bencher: divan::Bencher) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = tsql_lite_core::PersistentDatabase::new_persistent(dir.path()).expect("open db");
+    let sid = db.create_session();
+    db.execute_session_batch_sql(
+        sid,
+        "CREATE TABLE dbo.PSqOuter (Id INT NOT NULL);
+         CREATE TABLE dbo.PSqInner (Id INT PRIMARY KEY, Val INT NOT NULL);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 500)
+         INSERT INTO dbo.PSqOuter (Id) SELECT n FROM N OPTION (MAXRECURSION 0);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 500)
+         INSERT INTO dbo.PSqInner (Id, Val)
+         SELECT n, n * 10 FROM N WHERE n % 2 = 0 OPTION (MAXRECURSION 0);",
+    )
+    .expect("seed");
+    let sql = "SELECT o.Id, (SELECT i.Val FROM dbo.PSqInner i WHERE i.Id = o.Id) AS InnerVal
+               FROM dbo.PSqOuter o;";
+    assert_eq!(
+        db.execute_session_batch_sql(sid, sql)
+            .expect("check")
+            .map_or(0, |r| r.rows.len()),
+        500
+    );
+    bencher.bench_local(|| {
+        black_box(
+            db.execute_session_batch_sql(sid, sql)
+                .expect("query")
+                .map_or(0, |r| r.rows.len()),
+        )
+    });
+}

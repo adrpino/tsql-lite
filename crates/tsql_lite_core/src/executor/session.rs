@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::catalog::Catalog;
 use crate::error::DbError;
@@ -197,6 +198,118 @@ pub(crate) type VirtualTableCacheEntry = (
 );
 pub(crate) type VirtualTableCache = HashMap<(String, String), VirtualTableCacheEntry>;
 
+/// Exact, collision-free key for statement-scoped correlated subquery memoization.
+/// Preserves exact integer variants and raw string bytes (case & trailing spaces) so
+/// cached results match SQL Server even when the subquery projects an outer value directly.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum MemoKey {
+    Null,
+    Bit(bool),
+    TinyInt(u8),
+    SmallInt(i16),
+    Int(i32),
+    BigInt(i64),
+    Decimal(i128, u8),
+    Float(u64),
+    Char(String),
+    VarChar(String),
+    NChar(String),
+    NVarChar(String),
+    Date(chrono::NaiveDate),
+    DateTime(chrono::NaiveDateTime),
+    DateTime2(chrono::NaiveDateTime),
+    SmallDateTime(chrono::NaiveDateTime),
+    Time(chrono::NaiveTime),
+    DateTimeOffset(String),
+    UniqueIdentifier(uuid::Uuid),
+    Binary(Vec<u8>),
+    VarBinary(Vec<u8>),
+}
+
+impl MemoKey {
+    pub(crate) fn from_value(v: &Value) -> Option<Self> {
+        Some(match v {
+            Value::Null => Self::Null,
+            Value::Bit(b) => Self::Bit(*b),
+            Value::TinyInt(n) => Self::TinyInt(*n),
+            Value::SmallInt(n) => Self::SmallInt(*n),
+            Value::Int(n) => Self::Int(*n),
+            Value::BigInt(n) => Self::BigInt(*n),
+            Value::Decimal(raw, scale) => Self::Decimal(*raw, *scale),
+            Value::Float(bits) => {
+                let f = f64::from_bits(*bits);
+                if f.is_nan() {
+                    return None;
+                }
+                Self::Float(if f == 0.0 { 0.0f64.to_bits() } else { *bits })
+            }
+            Value::Char(s) => Self::Char(s.clone()),
+            Value::VarChar(s) => Self::VarChar(s.clone()),
+            Value::NChar(s) => Self::NChar(s.clone()),
+            Value::NVarChar(s) => Self::NVarChar(s.clone()),
+            Value::Date(d) => Self::Date(*d),
+            Value::DateTime(dt) => Self::DateTime(*dt),
+            Value::DateTime2(dt) => Self::DateTime2(*dt),
+            Value::SmallDateTime(dt) => Self::SmallDateTime(*dt),
+            Value::Time(t) => Self::Time(*t),
+            Value::DateTimeOffset(s) => Self::DateTimeOffset(s.clone()),
+            Value::UniqueIdentifier(u) => Self::UniqueIdentifier(*u),
+            Value::Binary(b) => Self::Binary(b.clone()),
+            Value::VarBinary(b) => Self::VarBinary(b.clone()),
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct CachedInSet {
+    pub(crate) inner_set: HashSet<super::value_ops::SqlHashKey>,
+    pub(crate) inner_family: Option<super::value_ops::HashKeyFamily>,
+    pub(crate) has_null: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct CachedQuantBounds {
+    pub(crate) min_val: Option<Value>,
+    pub(crate) max_val: Option<Value>,
+    pub(crate) family: Option<super::value_ops::HashKeyFamily>,
+    pub(crate) has_null: bool,
+    pub(crate) is_empty: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct CachedSubquery {
+    pub(crate) result: Arc<super::result::QueryResult>,
+    pub(crate) in_set: Option<CachedInSet>,
+    pub(crate) quant_bounds: Option<CachedQuantBounds>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum UncorrCacheEntry {
+    Uncacheable,
+    Cached(Arc<CachedSubquery>),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CorrCacheEntry {
+    Uncacheable,
+    Memoized {
+        outer_exprs: Vec<crate::ast::Expr>,
+        queries: HashMap<Vec<MemoKey>, Arc<CachedSubquery>>,
+        exists: HashMap<Vec<MemoKey>, bool>,
+    },
+}
+
+/// Statement-scoped, zero-mutex cache for uncorrelated and correlated subqueries.
+/// Created at the outermost query/DML boundary and dropped immediately on exit so
+/// DDL/DML changes are always visible and AST pointer keys are valid for the whole scope.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SessionSubqueryCache {
+    pub(crate) validated: HashSet<usize>,
+    pub(crate) uncorrelated: HashMap<usize, UncorrCacheEntry>,
+    pub(crate) correlated: HashMap<usize, CorrCacheEntry>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SessionExtras {
     pub(crate) impersonation_stack: Vec<String>,
@@ -211,6 +324,8 @@ pub struct SessionExtras {
     /// Statement-scoped cache of virtual metadata tables (e.g. `sys.objects`, `sys.all_columns`),
     /// active only during a single query or DML statement so DDL changes are always visible.
     pub(crate) virtual_table_cache: Option<VirtualTableCache>,
+    /// Statement-scoped cache for uncorrelated and correlated subqueries (zero mutex).
+    pub(crate) query_subquery_cache: Option<SessionSubqueryCache>,
     /// Per-row cache so multiple `NEXT VALUE FOR seq` references in the same SELECT row
     /// return the same sequence value (SQL Server increments a sequence once per row).
     pub(crate) row_sequence_cache: Option<Vec<(String, String, i64)>>,
@@ -229,6 +344,7 @@ impl SessionExtras {
             host_temp_scopes: Vec::new(),
             in_rls_predicate: false,
             virtual_table_cache: None,
+            query_subquery_cache: None,
             row_sequence_cache: None,
         }
     }
@@ -244,6 +360,7 @@ impl SessionExtras {
         self.row_locks = None;
         self.in_rls_predicate = false;
         self.virtual_table_cache = None;
+        self.query_subquery_cache = None;
         self.row_sequence_cache = None;
     }
 }

@@ -44,3 +44,43 @@ jobs:
 
       - name: Workspace tests
         run: cargo test --workspace
+
+  bench-regression:
+    name: Bench Regression (A/B vs base)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+
+      - name: Build head and base engine_bench binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 1. Build PR (head) benchmark binary
+          head_bin=$(cargo bench -p tsql-lite-core --bench engine_bench --no-run --message-format=json \
+            | python3 -c "import json,sys; bins=[json.loads(l)['executable'] for l in sys.stdin if l.strip().startswith('{') and json.loads(l).get('executable') and json.loads(l).get('target',{}).get('name')=='engine_bench']; print(bins[-1])")
+          cp "$head_bin" "${RUNNER_TEMP}/engine_bench_head"
+
+          # 2. Build base benchmark binary (prefer PR's engine_bench.rs so newly added benches
+          #    are benchmarked against base's engine too; fall back to base's own file if APIs changed)
+          git fetch --no-tags --depth=1 origin "${GITHUB_BASE_REF}"
+          git worktree add --detach "${RUNNER_TEMP}/base" FETCH_HEAD
+          cp crates/tsql_lite_core/benches/engine_bench.rs "${RUNNER_TEMP}/base/crates/tsql_lite_core/benches/engine_bench.rs"
+          if ! base_json=$(CARGO_TARGET_DIR="${PWD}/target" cargo bench --manifest-path "${RUNNER_TEMP}/base/Cargo.toml" -p tsql-lite-core --bench engine_bench --no-run --message-format=json); then
+            echo "head engine_bench.rs did not compile on base; falling back to base's own engine_bench.rs"
+            git -C "${RUNNER_TEMP}/base" checkout -- crates/tsql_lite_core/benches/engine_bench.rs
+            base_json=$(CARGO_TARGET_DIR="${PWD}/target" cargo bench --manifest-path "${RUNNER_TEMP}/base/Cargo.toml" -p tsql-lite-core --bench engine_bench --no-run --message-format=json)
+          fi
+          base_bin=$(printf '%s\n' "$base_json" \
+            | python3 -c "import json,sys; bins=[json.loads(l)['executable'] for l in sys.stdin if l.strip().startswith('{') and json.loads(l).get('executable') and json.loads(l).get('target',{}).get('name')=='engine_bench']; print(bins[-1])")
+          cp "$base_bin" "${RUNNER_TEMP}/engine_bench_base"
+          git worktree remove --force "${RUNNER_TEMP}/base"
+
+      - name: Run interleaved A/B benchmark comparison
+        run: python3 .github/scripts/compare_divan_ab.py "${RUNNER_TEMP}/engine_bench_base" "${RUNNER_TEMP}/engine_bench_head"

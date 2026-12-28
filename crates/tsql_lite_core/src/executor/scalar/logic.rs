@@ -150,11 +150,9 @@ fn declared_first_arg_type(
         | Expr::TryConvert { target, .. } => Some(
             crate::executor::type_mapping::data_type_spec_to_runtime(target),
         ),
-        Expr::Identifier(name) if name.starts_with('@') => ctx
-            .session
-            .variables
-            .get(&name.to_uppercase())
-            .map(|(ty, _)| ty.clone()),
+        Expr::Identifier(name) if name.starts_with('@') => {
+            ctx.session.get_var(name).map(|(ty, _)| ty.clone())
+        }
         Expr::FunctionCall { name, args, .. }
             if (name.eq_ignore_ascii_case("SUM")
                 || name.eq_ignore_ascii_case("AVG")

@@ -110,7 +110,7 @@ impl FrameState {
 
     pub fn register_declared_var(&mut self, name: &str) {
         if let Some(scope) = self.scope_vars.last_mut() {
-            scope.push(name.to_string());
+            scope.push(name.to_ascii_uppercase());
         }
     }
 

@@ -167,7 +167,7 @@ fn execute_sp_executesql_inner(
                     val,
                     output_caller_var,
                 } => {
-                    ctx.session.variables.insert(key.clone(), (ty, val));
+                    ctx.session.insert_var(&key, ty, val);
                     ctx.register_declared_var(&key);
                     if let Some(caller_var) = output_caller_var {
                         output_vars.push((key, caller_var));

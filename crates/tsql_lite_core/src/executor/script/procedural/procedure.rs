@@ -442,7 +442,7 @@ impl<'a> ScriptExecutor<'a> {
                         val,
                         output_caller,
                     } => {
-                        ctx.session.variables.insert(name.clone(), (ty, val));
+                        ctx.session.insert_var(&name, ty, val);
                         ctx.register_declared_var(&name);
                         if let Some(caller) = output_caller {
                             output_bindings.push((name, caller));

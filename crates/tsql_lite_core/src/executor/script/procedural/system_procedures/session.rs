@@ -394,16 +394,10 @@ pub(crate) fn execute_sp_xml_preparedocument(
     ctx.session.extras.xml_documents.insert(handle, xml);
 
     if let Some(var_name) = handle_var {
-        let existing_key = ctx
-            .session
-            .variables
-            .keys()
-            .find(|k| k.eq_ignore_ascii_case(&var_name))
-            .cloned()
-            .unwrap_or(var_name);
-        ctx.session.variables.insert(
-            existing_key,
-            (crate::types::DataType::Int, Value::Int(handle)),
+        ctx.session.insert_var(
+            &var_name,
+            crate::types::DataType::Int,
+            Value::Int(handle),
         );
     }
     Ok(QueryResult {

@@ -147,7 +147,12 @@ where
     S: EngineStorage,
     F: FnMut(BatchResultItem),
 {
-    crate::executor::schema_validation::validate_no_duplicate_declares(stmts, &[])?;
+    if crate::executor::script::scan_batch_declare_flags(stmts)
+        & crate::executor::script::DECL_ANY
+        != 0
+    {
+        crate::executor::schema_validation::validate_no_duplicate_declares(stmts, &[])?;
+    }
     const MAX_GOTO_JUMPS: usize = 100_000;
     let total_len = stmts.len();
     let mut idx = 0usize;
@@ -159,7 +164,13 @@ where
         let stmt = &stmts[idx];
         ctx.frame.trancount = tx_manager.depth;
         ctx.frame.xact_state = tx_manager.xact_state;
-        ctx.session.identity_insert = options.identity_insert.clone();
+        if options.identity_insert.is_empty() {
+            if !ctx.session.identity_insert.is_empty() {
+                ctx.session.identity_insert.clear();
+            }
+        } else if ctx.session.identity_insert != options.identity_insert {
+            ctx.session.identity_insert = options.identity_insert.clone();
+        }
         let is_dml = matches!(
             stmt,
             Statement::Dml(
@@ -499,10 +510,15 @@ where
         session_id,
         session,
         |ctx, state, session_id, tx_manager, journal, workspace, clock, options| {
-            {
-                let storage_guard = state.storage.read();
-                let (cat, _) = storage_guard.get_refs();
-                crate::executor::script::hoist_batch_declarations(stmts, cat, ctx);
+            let decl_flags = crate::executor::script::scan_batch_declare_flags(stmts);
+            if decl_flags & crate::executor::script::DECL_NESTED != 0 {
+                if decl_flags & crate::executor::script::DECL_CUSTOM != 0 {
+                    let storage_guard = state.storage.read();
+                    let (cat, _) = storage_guard.get_refs();
+                    crate::executor::script::hoist_batch_declarations(stmts, cat, ctx);
+                } else {
+                    crate::executor::script::hoist_batch_declarations_opt(stmts, None, ctx);
+                }
             }
             execute_stmt_loop(
                 state,

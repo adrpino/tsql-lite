@@ -130,11 +130,9 @@ fn eval_predicate_on_row(
         } else {
             coerce_value_to_type_with_dateformat(raw_val, &ty, &ctx.options.dateformat)?
         };
-        let prev = ctx
-            .session
-            .variables
-            .insert(param.name.clone(), (ty, coerced));
-        saved_vars.push((param.name.clone(), prev));
+        let key = param.name.to_ascii_uppercase();
+        let prev = ctx.session.variables.insert(key.clone(), (ty, coerced));
+        saved_vars.push((key, prev));
     }
 
     let prev_in_rls = ctx.session.extras.in_rls_predicate;

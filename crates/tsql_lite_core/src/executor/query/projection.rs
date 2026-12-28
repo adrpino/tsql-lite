@@ -36,7 +36,7 @@ pub(crate) fn execute_flat_select(
             if expr_types[i].is_none() {
                 if let Expr::Identifier(var_name) = &item.expr {
                     if var_name.starts_with('@') {
-                        if let Some((ty, _)) = ctx.session.variables.get(var_name) {
+                        if let Some((ty, _)) = ctx.session.get_var(var_name) {
                             if matches!(ty, DataType::Xml) {
                                 expr_types[i] = Some(DataType::Xml);
                             }

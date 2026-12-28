@@ -80,7 +80,7 @@ impl<'a> ScriptExecutor<'a> {
         } else {
             crate::types::Value::Null
         };
-        ctx.session.variables.insert(stmt.name.clone(), (ty, value));
+        ctx.session.insert_var(&stmt.name, ty, value);
         ctx.register_declared_var(&declared_name);
         if stmt.default.is_some() {
             ctx.set_last_rowcount(1);

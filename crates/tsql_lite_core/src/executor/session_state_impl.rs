@@ -82,28 +82,57 @@ impl<'a> SessionStateRefs<'a> {
         *self.var_counter
     }
 
-    pub fn get_var(&self, name: &str) -> Option<&(crate::types::DataType, crate::types::Value)> {
-        self.variables.get(name).or_else(|| {
-            self.variables
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v)
-        })
+    #[inline]
+    pub fn insert_var(
+        &mut self,
+        name: &str,
+        ty: crate::types::DataType,
+        val: crate::types::Value,
+    ) {
+        self.variables.insert(name.to_ascii_uppercase(), (ty, val));
     }
 
+    #[inline]
+    pub fn get_var(&self, name: &str) -> Option<&(crate::types::DataType, crate::types::Value)> {
+        let bytes = name.as_bytes();
+        let has_lower = bytes.iter().any(u8::is_ascii_lowercase);
+        if !has_lower {
+            return self.variables.get(name);
+        }
+        if bytes.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+                *dst = src.to_ascii_uppercase();
+            }
+            // SAFETY: ASCII uppercasing preserves UTF-8 byte boundaries.
+            let upper = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
+            self.variables.get(upper)
+        } else {
+            self.variables.get(&name.to_ascii_uppercase())
+        }
+    }
+
+    #[inline]
     pub fn get_var_mut(
         &mut self,
         name: &str,
     ) -> Option<&mut (crate::types::DataType, crate::types::Value)> {
-        if self.variables.contains_key(name) {
+        let bytes = name.as_bytes();
+        let has_lower = bytes.iter().any(u8::is_ascii_lowercase);
+        if !has_lower {
             return self.variables.get_mut(name);
         }
-        let key = self
-            .variables
-            .keys()
-            .find(|k| k.eq_ignore_ascii_case(name))
-            .cloned()?;
-        self.variables.get_mut(&key)
+        if bytes.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+                *dst = src.to_ascii_uppercase();
+            }
+            // SAFETY: ASCII uppercasing preserves UTF-8 byte boundaries.
+            let upper = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
+            self.variables.get_mut(upper)
+        } else {
+            self.variables.get_mut(&name.to_ascii_uppercase())
+        }
     }
 
     pub fn create_snapshot(&self, options: &tooling::SessionOptions) -> session::SessionSnapshot {

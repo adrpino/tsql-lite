@@ -539,6 +539,7 @@ impl<'a> ScriptExecutor<'a> {
                 Ok(crate::error::StmtOutcome::Ok(r)) => (r.or(captured_proc_result), Value::Int(0)),
                 Err(e) => return Err(e),
             };
+            self.assign_exec_return_value(&stmt.return_variable, return_value.clone(), ctx)?;
             if ctx.frame.trancount != entry_trancount {
                 return Err(DbError::Custom {
                     class: 16,
@@ -549,7 +550,6 @@ impl<'a> ScriptExecutor<'a> {
                     ),
                 });
             }
-            self.assign_exec_return_value(&stmt.return_variable, return_value.clone(), ctx)?;
             let mut final_result = result;
             if let Some(res) = &mut final_result {
                 res.return_status = Some(return_value.to_integer_i64().unwrap_or(0) as i32);

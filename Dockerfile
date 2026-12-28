@@ -14,18 +14,18 @@ RUN cargo chef prepare --recipe-path recipe.json
 # Stage 3: Dependency builder & binary build
 FROM chef AS builder
 COPY --from=planner /app/recipe.json recipe.json
-RUN cargo chef cook --release --locked --package tsql-lite-server --bin tsql-lite-server --recipe-path recipe.json
+RUN cargo chef cook --profile dist --locked --package tsql-lite-server --bin tsql-lite-server --recipe-path recipe.json
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
-RUN cargo build --release --locked --package tsql-lite-server --bin tsql-lite-server
+RUN cargo build --profile dist --locked --package tsql-lite-server --bin tsql-lite-server
 RUN mkdir -p /app/data-empty
 
 # Stage 4: Minimal distroless runtime container
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
 WORKDIR /var/lib/tsql-lite
 
-COPY --from=builder /app/target/release/tsql-lite-server /usr/local/bin/tsql-lite-server
+COPY --from=builder /app/target/dist/tsql-lite-server /usr/local/bin/tsql-lite-server
 COPY --from=builder --chown=nonroot:nonroot /app/data-empty /var/lib/tsql-lite
 VOLUME /var/lib/tsql-lite
 

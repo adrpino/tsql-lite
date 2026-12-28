@@ -1,16 +1,25 @@
-use crate::ast::{BulkInsertOption, BulkInsertStmt, InsertBulkStmt};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::ast::BulkInsertOption;
+use crate::ast::{BulkInsertStmt, InsertBulkStmt};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::catalog::TableDef;
 use crate::error::DbError;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::storage::StoredRow;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::types::Value;
 
 use super::super::context::ExecutionContext;
+#[cfg(not(target_arch = "wasm32"))]
 use super::super::evaluator::eval_expr_to_type_constant;
 use super::super::result::QueryResult;
+#[cfg(not(target_arch = "wasm32"))]
 use super::super::value_ops::coerce_value_to_type_with_dateformat;
+#[cfg(not(target_arch = "wasm32"))]
 use super::validation::{apply_ansi_padding, enforce_string_length};
 use super::MutationExecutor;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 pub(crate) struct BulkInsertConfig {
     pub(crate) format_csv: bool,
@@ -25,6 +34,7 @@ pub(crate) struct BulkInsertConfig {
     pub(crate) keep_nulls: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl BulkInsertConfig {
     pub(crate) fn from_options(options: &[BulkInsertOption]) -> Self {
         let mut format_csv = false;
@@ -85,6 +95,7 @@ impl BulkInsertConfig {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn unescape_terminator(raw: &str) -> String {
     if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
         let mut bytes = Vec::with_capacity(hex.len() / 2);
@@ -124,6 +135,7 @@ fn unescape_terminator(raw: &str) -> String {
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn decode_bulk_bytes(bytes: &[u8], widechar: bool) -> Result<String, DbError> {
     if widechar {
         let payload = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
@@ -147,6 +159,7 @@ pub(crate) fn decode_bulk_bytes(bytes: &[u8], widechar: bool) -> Result<String, 
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn split_csv_records(text: &str, field_term: &str, row_term: &str) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
     let mut cur_row = Vec::new();
@@ -209,6 +222,7 @@ fn split_csv_records(text: &str, field_term: &str, row_term: &str) -> Vec<Vec<St
     rows
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn parse_bulk_rows(text: &str, cfg: &BulkInsertConfig) -> Vec<Vec<String>> {
     let raw_rows: Vec<Vec<String>> = if cfg.format_csv {
         split_csv_records(text, &cfg.field_terminator, &cfg.row_terminator)
@@ -250,6 +264,7 @@ pub(crate) fn parse_bulk_rows(text: &str, cfg: &BulkInsertConfig) -> Vec<Vec<Str
         .collect()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn msg_4860(path: &str) -> DbError {
     DbError::Custom {
         class: 16,
@@ -261,6 +276,7 @@ fn msg_4860(path: &str) -> DbError {
 }
 
 impl<'a> MutationExecutor<'a> {
+    #[cfg(not(target_arch = "wasm32"))]
     fn build_bulk_row(
         &mut self,
         table: &TableDef,

@@ -70,10 +70,14 @@ pub(crate) fn apply_assignments(
             });
         }
         if table.columns[idx].computed_expr.is_some() {
-            return Err(DbError::Execution(format!(
-                "cannot update computed column '{}'",
-                table.columns[idx].name
-            )));
+            return Err(DbError::Custom {
+                class: 16,
+                number: 271,
+                message: format!(
+                    "The column \"{}\" cannot be modified because it is either a computed column or is the result of a UNION operator.",
+                    table.columns[idx].name
+                ),
+            });
         }
         if table.columns[idx].is_rowversion {
             return Err(DbError::Execution(format!(

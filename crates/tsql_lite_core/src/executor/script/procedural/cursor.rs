@@ -76,7 +76,9 @@ impl<'a> ScriptExecutor<'a> {
         name: String,
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<Option<QueryResult>, DbError> {
-        ctx.session.cursors.remove(&name);
+        if ctx.session.cursors.remove(&name).is_none() {
+            return Err(DbError::cursor_not_declared(&name));
+        }
         ctx.set_last_rowcount(0);
         Ok(None)
     }

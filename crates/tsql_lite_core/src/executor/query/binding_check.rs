@@ -575,6 +575,9 @@ pub(crate) fn validate_query_binding(
         }
     }
     for g in query.filter.group_by.iter() {
+        if matches!(g, Expr::Integer(_)) {
+            return Err(msg_164());
+        }
         validate_expr_binding(g, shape, ctx, None)?;
         let (has_local, has_outer) = scope_ref_flags(g, shape, ctx);
         if !has_local && has_outer {

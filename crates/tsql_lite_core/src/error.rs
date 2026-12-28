@@ -308,6 +308,8 @@ impl DbError {
                     183
                 } else if s.contains("Specified scale is invalid.") {
                     1002
+                } else if s.contains("Invalid usage of the option NEXT in the FETCH statement.") {
+                    153
                 } else {
                     102
                 }

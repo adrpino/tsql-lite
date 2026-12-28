@@ -253,6 +253,26 @@ where
                 ctx.restore_snapshot(extra, session_options);
 
                 if full_rollback {
+                    // SQL Server does not roll back IDENTITY values allocated inside a rolled-back transaction.
+                    let advanced_identities: Vec<(String, String, String, i64, Option<i64>)> =
+                        workspace
+                            .catalog
+                            .get_tables()
+                            .iter()
+                            .flat_map(|t| {
+                                t.columns.iter().filter_map(|c| {
+                                    c.identity.as_ref().map(|id| {
+                                        (
+                                            t.schema_name.clone(),
+                                            t.name.clone(),
+                                            c.name.clone(),
+                                            id.current,
+                                            id.last_value,
+                                        )
+                                    })
+                                })
+                            })
+                            .collect();
                     ctx.session
                         .extras
                         .app_locks
@@ -271,6 +291,31 @@ where
                             storage_guard.table_versions =
                                 std::sync::Arc::new(checkpoint.table_versions);
                             drop(storage_guard);
+                        }
+                    }
+                    if !advanced_identities.is_empty() {
+                        let mut storage_guard = state.storage.write();
+                        for (schema, tname, cname, cur, last) in advanced_identities {
+                            if let Some(tbl) = storage_guard.catalog.find_table_mut(&schema, &tname)
+                            {
+                                if let Some(col) = tbl
+                                    .columns
+                                    .iter_mut()
+                                    .find(|c| c.name.eq_ignore_ascii_case(&cname))
+                                {
+                                    if let Some(id) = col.identity.as_mut() {
+                                        let forward = if id.increment >= 0 {
+                                            cur > id.current
+                                        } else {
+                                            cur < id.current
+                                        };
+                                        if forward {
+                                            id.current = cur;
+                                            id.last_value = last;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     if !saved_table_vars.is_empty() {

@@ -246,6 +246,34 @@ pub(crate) fn eval_isnull(
     Ok(right)
 }
 
+fn is_iif_boolean_condition(expr: &Expr) -> bool {
+    match expr {
+        Expr::Binary { op, .. } => matches!(
+            op,
+            crate::ast::BinaryOp::Eq
+                | crate::ast::BinaryOp::NotEq
+                | crate::ast::BinaryOp::Lt
+                | crate::ast::BinaryOp::Lte
+                | crate::ast::BinaryOp::Gt
+                | crate::ast::BinaryOp::Gte
+                | crate::ast::BinaryOp::And
+                | crate::ast::BinaryOp::Or
+        ),
+        Expr::Unary {
+            op: crate::ast::UnaryOp::Not,
+            ..
+        }
+        | Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::Between { .. }
+        | Expr::Like { .. }
+        | Expr::InList { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Exists { .. } => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn eval_iif(
     args: &[Expr],
     row: &[ContextTable],
@@ -256,6 +284,13 @@ pub(crate) fn eval_iif(
 ) -> Result<Value, DbError> {
     if args.len() != 3 {
         return Err(DbError::Execution("IIF expects 3 arguments".into()));
+    }
+    if !is_iif_boolean_condition(&args[0]) {
+        return Err(DbError::Custom {
+            class: 15,
+            number: 4145,
+            message: "An expression of non-boolean type specified in a context where a condition is expected.".into(),
+        });
     }
     let condition = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
     let is_true = match condition {

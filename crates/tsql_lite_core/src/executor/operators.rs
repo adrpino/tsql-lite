@@ -239,36 +239,48 @@ fn coerce_str_to_peer_numeric(str_val: &Value, peer: &Value) -> Result<Value, Db
                     "Conversion failed when converting the varchar value '{raw}' to data type smallmoney."
                 ),
             }),
-        Value::BigInt(_) => s
-            .parse::<i64>()
-            .map(Value::BigInt)
-            .map_err(|_| DbError::Custom {
-                class: 16,
-                number: 245,
-                message: format!(
-                    "Conversion failed when converting the varchar value '{raw}' to data type bigint."
-                ),
-            }),
-        Value::SmallInt(_) => s
-            .parse::<i16>()
-            .map(Value::SmallInt)
-            .map_err(|_| DbError::Custom {
-                class: 16,
-                number: 245,
-                message: format!(
-                    "Conversion failed when converting the varchar value '{raw}' to data type smallint."
-                ),
-            }),
-        Value::TinyInt(_) => s
-            .parse::<u8>()
-            .map(Value::TinyInt)
-            .map_err(|_| DbError::Custom {
-                class: 16,
-                number: 245,
-                message: format!(
-                    "Conversion failed when converting the varchar value '{raw}' to data type tinyint."
-                ),
-            }),
+        Value::BigInt(_) => {
+            if s.is_empty() {
+                return Ok(Value::BigInt(0));
+            }
+            s.parse::<i64>()
+                .map(Value::BigInt)
+                .map_err(|_| DbError::Custom {
+                    class: 16,
+                    number: 245,
+                    message: format!(
+                        "Conversion failed when converting the varchar value '{raw}' to data type bigint."
+                    ),
+                })
+        }
+        Value::SmallInt(_) => {
+            if s.is_empty() {
+                return Ok(Value::SmallInt(0));
+            }
+            s.parse::<i16>()
+                .map(Value::SmallInt)
+                .map_err(|_| DbError::Custom {
+                    class: 16,
+                    number: 245,
+                    message: format!(
+                        "Conversion failed when converting the varchar value '{raw}' to data type smallint."
+                    ),
+                })
+        }
+        Value::TinyInt(_) => {
+            if s.is_empty() {
+                return Ok(Value::TinyInt(0));
+            }
+            s.parse::<u8>()
+                .map(Value::TinyInt)
+                .map_err(|_| DbError::Custom {
+                    class: 16,
+                    number: 245,
+                    message: format!(
+                        "Conversion failed when converting the varchar value '{raw}' to data type tinyint."
+                    ),
+                })
+        }
         Value::Bit(_) => match s {
             "0" => Ok(Value::Bit(false)),
             "1" => Ok(Value::Bit(true)),
@@ -282,16 +294,20 @@ fn coerce_str_to_peer_numeric(str_val: &Value, peer: &Value) -> Result<Value, Db
                 ),
             }),
         },
-        _ => s
-            .parse::<i32>()
-            .map(Value::Int)
-            .map_err(|_| DbError::Custom {
-                class: 16,
-                number: 245,
-                message: format!(
-                    "Conversion failed when converting the varchar value '{raw}' to data type int."
-                ),
-            }),
+        _ => {
+            if s.is_empty() {
+                return Ok(Value::Int(0));
+            }
+            s.parse::<i32>()
+                .map(Value::Int)
+                .map_err(|_| DbError::Custom {
+                    class: 16,
+                    number: 245,
+                    message: format!(
+                        "Conversion failed when converting the varchar value '{raw}' to data type int."
+                    ),
+                })
+        }
     }
 }
 
@@ -781,9 +797,12 @@ fn divide_by_zero(arithabort: bool, ansi_warnings: bool) -> Result<Value, DbErro
 }
 
 fn eval_bitwise_not(val: Value) -> Result<Value, DbError> {
-    if val.is_null() {
-        return Ok(Value::Null);
+    match val {
+        Value::Null => Ok(Value::Null),
+        Value::Bit(b) => Ok(Value::Bit(!b)),
+        other => {
+            let a = to_i64(&other)?;
+            Ok(Value::BigInt(!a))
+        }
     }
-    let a = to_i64(&val)?;
-    Ok(Value::BigInt(!a))
 }

@@ -19,8 +19,14 @@ fn test_iif_false() {
 #[test]
 fn test_iif_with_null() {
     let mut engine = Engine::new();
-    let r = query(&mut engine, "SELECT IIF(NULL, 'yes', 'no') AS v");
+    // Boolean predicate evaluating to UNKNOWN/NULL takes the false branch.
+    let r = query(&mut engine, "SELECT IIF(NULL = 1, 'yes', 'no') AS v");
     assert_eq!(r.rows[0][0], Value::VarChar("no".to_string()));
+    // Bare untyped NULL literal is rejected as non-boolean (SQL Server Msg 4145).
+    let err = engine
+        .query("SELECT IIF(NULL, 'yes', 'no') AS v")
+        .unwrap_err();
+    assert_eq!(err.number(), 4145);
 }
 
 #[test]

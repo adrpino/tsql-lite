@@ -23,9 +23,12 @@ fn test_coalesce_returns_first_non_null() {
 
 #[test]
 fn test_coalesce_all_null() {
-    let mut engine = Engine::new();
-    let r = query(&mut engine, "SELECT COALESCE(NULL, NULL) AS v");
-    assert!(r.rows[0][0].is_null());
+    let engine = Engine::new();
+    let stmt = parse_sql("SELECT COALESCE(NULL, NULL) AS v").expect("parse failed");
+    let err = engine
+        .execute(stmt)
+        .expect_err("SQL Server raises Msg 4127 for all-NULL COALESCE");
+    assert_eq!(err.number(), 4127);
 }
 
 #[test]

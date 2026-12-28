@@ -27,6 +27,27 @@ fn ignore_missing_if_exists(res: Result<(), DbError>, if_exists: bool) -> Result
     }
 }
 
+fn is_deterministic_default_expr(expr: &crate::ast::Expr) -> bool {
+    use crate::ast::Expr;
+    match expr {
+        Expr::Integer(_)
+        | Expr::FloatLiteral(_)
+        | Expr::BinaryLiteral(_)
+        | Expr::String(_)
+        | Expr::UnicodeString(_)
+        | Expr::Null => true,
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::TryCast { expr, .. }
+        | Expr::Convert { expr, .. }
+        | Expr::TryConvert { expr, .. } => is_deterministic_default_expr(expr),
+        Expr::Binary { left, right, .. } => {
+            is_deterministic_default_expr(left) && is_deterministic_default_expr(right)
+        }
+        _ => false,
+    }
+}
+
 impl<'a> ScriptExecutor<'a> {
     fn ddl_event_meta_for(&self, ddl: &crate::ast::DdlStatement) -> Option<triggers::DdlEventMeta> {
         use crate::ast::{AlterTableAction, DdlStatement};
@@ -586,8 +607,7 @@ impl<'a> ScriptExecutor<'a> {
                 .storage
                 .scan_rows(table.id)
                 .ok()
-                .and_then(|iter| iter.collect::<Result<Vec<_>, _>>().ok())
-                .is_some_and(|rows| rows.iter().any(|r| !r.deleted));
+                .is_some_and(|mut iter| iter.any(|r| r.is_ok_and(|row| !row.deleted)));
             if has_rows
                 && !effective_nullable
                 && col_spec.default.is_none()
@@ -614,9 +634,34 @@ impl<'a> ScriptExecutor<'a> {
             }
         }
 
-        self.schema(ctx).alter_table(stmt)?;
+        let (const_default_fill, per_row_backfill) = match add_col_backfill {
+            Some((def_expr, target_dt)) if is_deterministic_default_expr(&def_expr) => {
+                let raw = crate::executor::evaluator::eval_expr(
+                    &def_expr,
+                    &[],
+                    ctx,
+                    self.catalog,
+                    self.storage,
+                    self.clock,
+                )?;
+                let coerced = if raw.is_null() {
+                    raw
+                } else {
+                    crate::executor::value_ops::coerce_value_to_type_with_dateformat(
+                        raw,
+                        &target_dt,
+                        &ctx.options.dateformat,
+                    )?
+                };
+                (Some(coerced), None)
+            }
+            other => (None, other),
+        };
 
-        if let Some((def_expr, target_dt)) = add_col_backfill {
+        self.schema(ctx)
+            .alter_table_with_default_fill(stmt, const_default_fill)?;
+
+        if let Some((def_expr, target_dt)) = per_row_backfill {
             let mut rows_vec = self
                 .storage
                 .scan_rows(table.id)?

@@ -61,24 +61,13 @@ pub(crate) fn rebuild_index_for_table(
     }
 }
 
-pub(crate) fn add_null_column_to_table(
+pub(crate) fn add_column_value_to_table(
     executor: &mut SchemaExecutor<'_>,
     table_id: u32,
+    value: Value,
 ) -> Result<(), DbError> {
-    let mut rows_vec = {
-        let rows = match executor.storage.scan_rows(table_id) {
-            Ok(rows) => rows,
-            Err(_) => return Ok(()),
-        };
-        match rows.collect::<Result<Vec<_>, DbError>>() {
-            Ok(rows_vec) => rows_vec,
-            Err(_) => return Ok(()),
-        }
-    };
-    for row in rows_vec.iter_mut() {
-        row.values.push(Value::Null);
-    }
-    executor.storage.replace_table(table_id, rows_vec)
+    let _ = executor.storage.append_column_value(table_id, value);
+    Ok(())
 }
 
 pub(crate) fn drop_column_from_table(
@@ -86,20 +75,6 @@ pub(crate) fn drop_column_from_table(
     table_id: u32,
     col_idx: usize,
 ) -> Result<(), DbError> {
-    let mut rows_vec = {
-        let rows = match executor.storage.scan_rows(table_id) {
-            Ok(rows) => rows,
-            Err(_) => return Ok(()),
-        };
-        match rows.collect::<Result<Vec<_>, DbError>>() {
-            Ok(rows_vec) => rows_vec,
-            Err(_) => return Ok(()),
-        }
-    };
-    for row in rows_vec.iter_mut() {
-        if col_idx < row.values.len() {
-            row.values.remove(col_idx);
-        }
-    }
-    executor.storage.replace_table(table_id, rows_vec)
+    let _ = executor.storage.remove_column_at(table_id, col_idx);
+    Ok(())
 }

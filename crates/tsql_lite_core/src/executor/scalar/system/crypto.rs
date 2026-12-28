@@ -26,6 +26,22 @@ pub(crate) fn eval_hashbytes(
     if args.len() != 2 {
         return Err(DbError::Execution("HASHBYTES expects 2 arguments".into()));
     }
+    if matches!(args[0], Expr::Null) {
+        return Err(DbError::Custom {
+            class: 16,
+            number: 8116,
+            message: "Argument data type NULL is invalid for argument 1 of hashbytes function."
+                .into(),
+        });
+    }
+    if matches!(args[1], Expr::Null) {
+        return Err(DbError::Custom {
+            class: 16,
+            number: 8116,
+            message: "Argument data type NULL is invalid for argument 2 of hashbytes function."
+                .into(),
+        });
+    }
     let algo_val = eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
     let data_val = eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
 

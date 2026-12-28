@@ -25,6 +25,7 @@ pub(crate) fn execute_exec_dynamic(
 
     let capture = begin_result_set_capture(stmt.result_sets.as_ref(), ctx);
     ctx.enter_scope();
+    crate::executor::script::hoist_batch_declarations(&batch, exec.catalog, ctx);
     let res = exec.execute_batch(&batch, ctx);
     exec.cleanup_scope_table_vars(ctx)?;
     match res {

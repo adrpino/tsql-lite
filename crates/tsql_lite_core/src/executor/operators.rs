@@ -800,6 +800,10 @@ fn eval_bitwise_not(val: Value) -> Result<Value, DbError> {
     match val {
         Value::Null => Ok(Value::Null),
         Value::Bit(b) => Ok(Value::Bit(!b)),
+        Value::TinyInt(v) => Ok(Value::TinyInt(!v)),
+        Value::SmallInt(v) => Ok(Value::SmallInt(!v)),
+        Value::Int(v) => Ok(Value::Int(!v)),
+        Value::BigInt(v) => Ok(Value::BigInt(!v)),
         other => {
             let a = to_i64(&other)?;
             Ok(Value::BigInt(!a))

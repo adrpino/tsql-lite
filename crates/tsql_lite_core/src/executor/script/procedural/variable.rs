@@ -141,7 +141,7 @@ impl<'a> ScriptExecutor<'a> {
             )?;
             *var = coerced;
         } else {
-            return Err(DbError::invalid_identifier(&stmt.name));
+            return Err(DbError::undeclared_variable(&stmt.name));
         }
         ctx.set_last_rowcount(1);
         Ok(None)

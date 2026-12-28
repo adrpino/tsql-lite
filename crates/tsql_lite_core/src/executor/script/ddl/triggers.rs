@@ -234,6 +234,7 @@ impl<'a> ScriptExecutor<'a> {
                     table_columns: Vec::new(),
                     updated_columns: Vec::new(),
                 });
+            crate::executor::script::hoist_batch_declarations(&trig.body, self.catalog, ctx);
             let exec_res = self.execute_batch(&trig.body, ctx);
             ctx.frame.trigger_frames.pop();
             ctx.frame.active_triggers.pop();

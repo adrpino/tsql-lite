@@ -526,7 +526,7 @@ fn collect_routine_refs(routine: &crate::catalog::RoutineDef) -> Vec<(Option<Str
     refs
 }
 
-fn expr_references_column(expr: &Expr, col_name: &str) -> bool {
+pub(crate) fn expr_references_column(expr: &Expr, col_name: &str) -> bool {
     match expr {
         Expr::Wildcard | Expr::QualifiedWildcard(_) => true,
         Expr::Identifier(id) => id.trim_matches(['[', ']']).eq_ignore_ascii_case(col_name),

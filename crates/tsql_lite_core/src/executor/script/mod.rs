@@ -16,6 +16,57 @@ use crate::catalog::Catalog;
 use crate::error::{DbError, StmtOutcome, StmtResult};
 use crate::storage::Storage;
 
+pub(crate) fn hoist_batch_declarations(
+    stmts: &[Statement],
+    catalog: &dyn Catalog,
+    ctx: &mut ExecutionContext<'_>,
+) {
+    for stmt in stmts {
+        let Statement::Procedural(proc_stmt) = stmt else {
+            continue;
+        };
+        match proc_stmt {
+            ProceduralStatement::Declare(decl) => {
+                if ctx.session.get_var(&decl.name).is_some() {
+                    continue;
+                }
+                let ty = if let Some(ref custom_type) = decl.custom_type {
+                    let Some(scalar_def) =
+                        catalog.find_scalar_type(custom_type.schema_or_dbo(), &custom_type.name)
+                    else {
+                        // Table types and unknown custom types are handled at execution time.
+                        continue;
+                    };
+                    scalar_def.base_type.clone()
+                } else {
+                    crate::executor::type_mapping::resolve_data_type_spec(&decl.data_type, catalog)
+                };
+                ctx.session
+                    .variables
+                    .insert(decl.name.clone(), (ty, crate::types::Value::Null));
+                ctx.register_declared_var(&decl.name);
+            }
+            ProceduralStatement::If(if_stmt) => {
+                hoist_batch_declarations(&if_stmt.then_body, catalog, ctx);
+                if let Some(ref else_body) = if_stmt.else_body {
+                    hoist_batch_declarations(else_body, catalog, ctx);
+                }
+            }
+            ProceduralStatement::While(w) => {
+                hoist_batch_declarations(&w.body, catalog, ctx);
+            }
+            ProceduralStatement::BeginEnd(body) => {
+                hoist_batch_declarations(body, catalog, ctx);
+            }
+            ProceduralStatement::TryCatch(tc) => {
+                hoist_batch_declarations(&tc.try_body, catalog, ctx);
+                hoist_batch_declarations(&tc.catch_body, catalog, ctx);
+            }
+            _ => {}
+        }
+    }
+}
+
 pub struct ScriptExecutor<'a> {
     pub catalog: &'a mut dyn Catalog,
     pub storage: &'a mut dyn Storage,
@@ -90,7 +141,9 @@ impl<'a> ScriptExecutor<'a> {
                     if r.is_control_flow() {
                         return Ok(r);
                     }
-                    last_result = r;
+                    if !matches!(r, StmtOutcome::Ok(None)) {
+                        last_result = r;
+                    }
                     idx += 1;
                 }
                 Err(e) => return Err(e),

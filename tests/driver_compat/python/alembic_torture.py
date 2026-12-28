@@ -188,6 +188,18 @@ def upgrade():
 def downgrade():
     op.execute("DROP VIEW dbo.v_al_org_summary")
     op.drop_constraint("fk_al_users_mgr", "al_users", schema="dbo", type_="foreignkey")
+    op.execute("""
+        DECLARE @df SYSNAME;
+        SELECT @df = dc.name
+        FROM sys.default_constraints dc
+        JOIN sys.columns c ON dc.parent_object_id = c.object_id AND dc.parent_column_id = c.column_id
+        WHERE dc.parent_object_id = OBJECT_ID('dbo.al_orgs') AND c.name = 'tier';
+        IF @df IS NOT NULL
+        BEGIN
+            DECLARE @drop_sql NVARCHAR(MAX) = N'ALTER TABLE dbo.al_orgs DROP CONSTRAINT ' + QUOTENAME(@df);
+            EXEC sp_executesql @drop_sql;
+        END
+    """)
     op.drop_column("al_orgs", "tier", schema="dbo")
     op.drop_column("al_users", "manager_id", schema="dbo")
 '''

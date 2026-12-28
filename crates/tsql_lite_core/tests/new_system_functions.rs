@@ -453,8 +453,16 @@ fn test_hashbytes_deterministic() {
 #[test]
 fn test_hashbytes_null() {
     let mut engine = Engine::new();
-    let r = query(&mut engine, "SELECT HASHBYTES('MD5', NULL) AS v");
+    let r = query(
+        &mut engine,
+        "SELECT HASHBYTES('MD5', CAST(NULL AS VARCHAR(10))) AS v",
+    );
     assert!(r.rows[0][0].is_null());
+    let stmt = tsql_lite_core::parse_sql("SELECT HASHBYTES('MD5', NULL) AS v").expect("parse failed");
+    let err = engine
+        .execute(stmt)
+        .expect_err("SQL Server raises Msg 8116 for untyped NULL literal");
+    assert_eq!(err.number(), 8116);
 }
 
 #[test]

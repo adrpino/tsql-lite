@@ -161,7 +161,7 @@ impl<'a> ScriptExecutor<'a> {
                             &ctx.options.dateformat,
                         )?;
                     } else {
-                        return Err(DbError::invalid_identifier(var_name));
+                        return Err(DbError::undeclared_variable(var_name));
                     }
                 }
             }

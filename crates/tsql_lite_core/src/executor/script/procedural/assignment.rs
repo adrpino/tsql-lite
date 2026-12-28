@@ -69,6 +69,13 @@ impl<'a> ScriptExecutor<'a> {
             return Ok(None);
         }
         if stmt.from.is_none() {
+            if let Some(ref where_expr) = stmt.selection {
+                let cond = eval_expr(where_expr, &[], ctx, self.catalog, self.storage, self.clock)?;
+                if !crate::executor::value_ops::truthy(&cond) {
+                    ctx.set_last_rowcount(0);
+                    return Ok(None);
+                }
+            }
             for t in &stmt.targets {
                 if let Some((ty, _)) = ctx.session.get_var(&t.variable) {
                     let target_ty = ty.clone();
@@ -80,7 +87,7 @@ impl<'a> ScriptExecutor<'a> {
                 if let Some((ty, var)) = ctx.session.get_var_mut(&t.variable) {
                     *var = coerce_value_to_type_with_dateformat(val, ty, &ctx.options.dateformat)?;
                 } else {
-                    return Err(DbError::invalid_identifier(&t.variable));
+                    return Err(DbError::undeclared_variable(&t.variable));
                 }
             }
             ctx.set_last_rowcount(1);
@@ -145,7 +152,7 @@ impl<'a> ScriptExecutor<'a> {
                             &ctx.options.dateformat,
                         )?;
                     } else {
-                        return Err(DbError::invalid_identifier(&t.variable));
+                        return Err(DbError::undeclared_variable(&t.variable));
                     }
                 }
             }
@@ -219,7 +226,7 @@ impl<'a> ScriptExecutor<'a> {
                         *var =
                             coerce_value_to_type_with_dateformat(val, ty, &ctx.options.dateformat)?;
                     } else {
-                        return Err(DbError::invalid_identifier(&t.variable));
+                        return Err(DbError::undeclared_variable(&t.variable));
                     }
                 }
             }

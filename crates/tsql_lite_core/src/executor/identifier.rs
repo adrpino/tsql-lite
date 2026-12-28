@@ -131,7 +131,7 @@ pub(crate) fn resolve_identifier(
         match ctx.session.get_var(name) {
             Some((_, val)) => return Ok(val.clone()),
             None => {
-                return Err(DbError::invalid_identifier(name));
+                return Err(DbError::undeclared_variable(name));
             }
         }
     }

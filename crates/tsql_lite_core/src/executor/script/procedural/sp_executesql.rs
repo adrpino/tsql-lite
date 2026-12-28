@@ -180,6 +180,7 @@ fn execute_sp_executesql_inner(
             }
         }
         let batch = crate::parser::parse_batch(&sql_text)?;
+        crate::executor::script::hoist_batch_declarations(&batch, exec.catalog, ctx);
         let exec_result = exec.execute_batch(&batch, ctx);
 
         for (inner, outer) in output_vars {

@@ -67,6 +67,31 @@ pub trait Storage: std::fmt::Debug + Send + Sync {
     fn update_row(&mut self, table_id: u32, index: usize, row: StoredRow) -> Result<(), DbError>;
     fn delete_row(&mut self, table_id: u32, index: usize) -> Result<(), DbError>;
     fn replace_table(&mut self, table_id: u32, rows: Vec<StoredRow>) -> Result<(), DbError>;
+    /// Appends `value` to the end of every non-deleted row's value vector (and `Value::Null`
+    /// is skipped on tombstones). Backends with copy-on-write row storage mutate unshared rows
+    /// in place with zero `StoredRow` or `Arc` reallocations.
+    fn append_column_value(&mut self, table_id: u32, value: Value) -> Result<(), DbError> {
+        let mut rows_vec = self.scan_rows(table_id)?.collect::<Result<Vec<_>, DbError>>()?;
+        for row in rows_vec.iter_mut() {
+            row.values.push(if row.deleted {
+                Value::Null
+            } else {
+                value.clone()
+            });
+        }
+        self.replace_table(table_id, rows_vec)
+    }
+    /// Removes the value at `col_idx` from every stored row of `table_id`. Backends with
+    /// copy-on-write row storage mutate unshared rows in place.
+    fn remove_column_at(&mut self, table_id: u32, col_idx: usize) -> Result<(), DbError> {
+        let mut rows_vec = self.scan_rows(table_id)?.collect::<Result<Vec<_>, DbError>>()?;
+        for row in rows_vec.iter_mut() {
+            if col_idx < row.values.len() {
+                row.values.remove(col_idx);
+            }
+        }
+        self.replace_table(table_id, rows_vec)
+    }
     fn clear_table(&mut self, table_id: u32) -> Result<(), DbError>;
     fn remove_table(&mut self, table_id: u32) -> Result<(), DbError>;
     fn ensure_table(&mut self, table_id: u32) -> Result<(), DbError>;
@@ -405,6 +430,44 @@ impl Storage for InMemoryStorage {
             self.delta.insert(table_id, Some(Arc::new(arc_rows)));
         }
         self.unique_cache.remove(&table_id);
+        Ok(())
+    }
+
+    fn append_column_value(&mut self, table_id: u32, value: Value) -> Result<(), DbError> {
+        let Some(rows) = self.get_table_mut_arc(table_id) else {
+            return Ok(());
+        };
+        if !rows.is_empty() {
+            for slot in Arc::make_mut(rows).iter_mut() {
+                let row = Arc::make_mut(slot);
+                if row.deleted {
+                    row.values.push(Value::Null);
+                } else {
+                    row.values.push(value.clone());
+                }
+            }
+        }
+        if !self.unique_cache.is_empty() {
+            self.unique_cache.remove(&table_id);
+        }
+        Ok(())
+    }
+
+    fn remove_column_at(&mut self, table_id: u32, col_idx: usize) -> Result<(), DbError> {
+        let Some(rows) = self.get_table_mut_arc(table_id) else {
+            return Ok(());
+        };
+        if !rows.is_empty() {
+            for slot in Arc::make_mut(rows).iter_mut() {
+                let row = Arc::make_mut(slot);
+                if col_idx < row.values.len() {
+                    row.values.remove(col_idx);
+                }
+            }
+        }
+        if !self.unique_cache.is_empty() {
+            self.unique_cache.remove(&table_id);
+        }
         Ok(())
     }
 
@@ -769,6 +832,78 @@ mod tests {
         let snap_slice = snap.get_table_slice(1).unwrap();
         assert!(!snap_slice[1].deleted);
         assert_eq!(snap_slice[1].values.len(), 2);
+    }
+
+    #[test]
+    fn append_and_remove_column_preserve_tombstones_and_snapshots() {
+        let mut storage = InMemoryStorage::default();
+        storage.ensure_table(1).unwrap();
+        storage
+            .insert_row(
+                1,
+                StoredRow {
+                    values: vec![Value::Int(1)],
+                    deleted: false,
+                },
+            )
+            .unwrap();
+        storage
+            .insert_row(
+                1,
+                StoredRow {
+                    values: vec![Value::Int(2)],
+                    deleted: false,
+                },
+            )
+            .unwrap();
+        storage.delete_row(1, 0).unwrap();
+
+        // Unshared in-place append fills live rows with the default value and tombstones with Null.
+        storage.append_column_value(1, Value::Int(7)).unwrap();
+        let live = storage.get_table_slice(1).unwrap();
+        assert_eq!(live[0].values, vec![Value::Null]);
+        assert_eq!(live[1].values, vec![Value::Int(2), Value::Int(7)]);
+
+        // Snapshot-shared append and remove must not mutate the captured snapshot.
+        let snap = storage.clone();
+        storage.append_column_value(1, Value::Int(9)).unwrap();
+        storage.remove_column_at(1, 1).unwrap();
+
+        let live_after = storage.get_table_slice(1).unwrap();
+        assert_eq!(live_after[1].values, vec![Value::Int(2), Value::Int(9)]);
+
+        let snap_after = snap.get_table_slice(1).unwrap();
+        assert_eq!(snap_after[1].values, vec![Value::Int(2), Value::Int(7)]);
+    }
+
+    #[test]
+    fn append_and_remove_column_invalidate_unique_cache() {
+        let mut storage = InMemoryStorage::default();
+        storage.ensure_table(1).unwrap();
+        let make_row = |a: Value| StoredRow {
+            values: vec![a],
+            deleted: false,
+        };
+        for i in 0..20 {
+            storage.insert_row(1, make_row(Value::Int(i))).unwrap();
+        }
+        assert_eq!(
+            storage.check_unique_key_cached(1, &[0], false, &make_row(Value::Int(5))),
+            Some(true)
+        );
+        storage.append_column_value(1, Value::Int(42)).unwrap();
+        assert!(storage.unique_cache.is_empty());
+
+        let make_row2 = |a: Value, b: Value| StoredRow {
+            values: vec![a, b],
+            deleted: false,
+        };
+        assert_eq!(
+            storage.check_unique_key_cached(1, &[0], false, &make_row2(Value::Int(5), Value::Int(42))),
+            Some(true)
+        );
+        storage.remove_column_at(1, 1).unwrap();
+        assert!(storage.unique_cache.is_empty());
     }
 
     #[test]

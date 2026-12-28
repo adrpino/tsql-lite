@@ -65,10 +65,16 @@ impl FrameState {
             }
         }
         if session.identity_stack.len() > 1 {
+            let pop_len = session.identity_stack.len();
             if let Some(val) = session.identity_stack.pop() {
-                if let Some(last) = session.identity_stack.last_mut() {
-                    if val.is_some() {
-                        *last = val;
+                // Only propagate back when exiting the top-level batch (2 -> 1) into the
+                // session root. Child scopes (procedures, triggers, UDFs, TVFs, dynamic SQL)
+                // isolate their own SCOPE_IDENTITY().
+                if pop_len == 2 {
+                    if let Some(last) = session.identity_stack.last_mut() {
+                        if val.is_some() {
+                            *last = val;
+                        }
                     }
                 }
             }

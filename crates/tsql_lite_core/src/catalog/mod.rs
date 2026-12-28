@@ -80,6 +80,18 @@ impl IdentityDef {
         self.last_value = Some(value);
         value
     }
+
+    pub fn record_explicit_value(&mut self, value: i64) {
+        let advance = if self.increment >= 0 {
+            self.last_value.map_or(value >= self.current, |last| value > last)
+        } else {
+            self.last_value.map_or(value <= self.current, |last| value < last)
+        };
+        if advance {
+            self.last_value = Some(value);
+            self.current = value.saturating_add(self.increment);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -441,6 +453,14 @@ pub trait TableRegistry {
     fn unregister_table_by_id(&mut self, id: u32);
     fn drop_table(&mut self, schema: &str, name: &str) -> Result<u32, DbError>;
     fn next_identity_value(&mut self, table_id: u32, column_name: &str) -> Result<i64, DbError>;
+    fn record_explicit_identity_value(
+        &mut self,
+        _table_id: u32,
+        _column_name: &str,
+        _value: i64,
+    ) -> Result<(), DbError> {
+        Ok(())
+    }
     fn reset_table_identities(&mut self, _table_id: u32) -> Result<(), DbError> {
         Ok(())
     }

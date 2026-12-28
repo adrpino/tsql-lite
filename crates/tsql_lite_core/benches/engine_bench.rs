@@ -1538,3 +1538,124 @@ fn bench_59_scalar_subquery_correlated_indexed_persistent_500_rows(bencher: diva
         )
     });
 }
+
+fn setup_session(sql: &str) -> (Database, SessionId) {
+    let (db, sid) = new_db_and_session();
+    exec_sql(&db, sid, sql);
+    (db, sid)
+}
+
+#[divan::bench]
+fn bench_60_json_value_query_modify_1000_rows(bencher: divan::Bencher) {
+    let (db, sid) = setup_session(
+        "CREATE TABLE dbo.BJson (Id INT PRIMARY KEY, Payload NVARCHAR(MAX) NOT NULL);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 1000)
+         INSERT INTO dbo.BJson (Id, Payload)
+         SELECT n, N'{\"name\":\"item' + CAST(n AS NVARCHAR(10)) + N'\",\"meta\":{\"score\":' + CAST(n % 100 AS NVARCHAR(10)) + N'}}'
+         FROM N OPTION (MAXRECURSION 0);",
+    );
+    let sql = "SELECT Id,
+                      JSON_VALUE(Payload, '$.name') AS Name,
+                      JSON_QUERY(Payload, '$.meta') AS Meta,
+                      JSON_MODIFY(Payload, '$.meta.score', Id) AS Updated
+               FROM dbo.BJson;";
+    assert_eq!(query_rows(&db, sid, sql), 1000);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_61_proc_and_sp_executesql_with_declares_100_calls(bencher: divan::Bencher) {
+    let (db, sid) = setup_session(
+        "CREATE PROCEDURE dbo.BProcDecl @x INT AS
+         BEGIN
+             IF 1 = 0 DECLARE @unused INT = 0;
+             DECLARE @a INT = @x + 1;
+             DECLARE @b INT = @a * 2;
+             IF @b > 0 BEGIN DECLARE @c INT = @b + 3; SELECT @c; END
+         END;",
+    );
+    let sql = "DECLARE @i INT = 0, @out INT = 0;
+               WHILE @i < 100
+               BEGIN
+                   EXEC dbo.BProcDecl @x = @i;
+                   EXEC sp_executesql N'IF 1 = 0 DECLARE @z INT = 0; SET @r = @p + 1;',
+                                      N'@p INT, @r INT OUTPUT', @p = @i, @r = @out OUTPUT;
+                   SET @i = @i + 1;
+               END
+               SELECT @out;";
+    assert_eq!(query_rows(&db, sid, sql), 1);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_62_union_all_and_union_order_by_2000_rows(bencher: divan::Bencher) {
+    let (db, sid) = setup_session(
+        "CREATE TABLE dbo.BSetL (Id INT NOT NULL, Val INT NOT NULL);
+         CREATE TABLE dbo.BSetR (Id INT NOT NULL, Val INT NOT NULL);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 1000)
+         INSERT INTO dbo.BSetL (Id, Val) SELECT n, n * 3 FROM N OPTION (MAXRECURSION 0);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 1000)
+         INSERT INTO dbo.BSetR (Id, Val) SELECT n + 500, n * 5 FROM N OPTION (MAXRECURSION 0);",
+    );
+    let sql = "SELECT l.Id AS K, l.Val FROM dbo.BSetL l
+               UNION ALL
+               SELECT r.Id, r.Val FROM dbo.BSetR r
+               ORDER BY l.Id;";
+    assert_eq!(query_rows(&db, sid, sql), 2000);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_63_scalar_builtins_isnull_concat_substr_math_hash_1000_rows(bencher: divan::Bencher) {
+    let (db, sid) = setup_session(
+        "CREATE TABLE dbo.BScalar (Id INT PRIMARY KEY, N INT NULL, S VARCHAR(32) NOT NULL);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 1000)
+         INSERT INTO dbo.BScalar (Id, N, S)
+         SELECT n, CASE WHEN n % 3 = 0 THEN NULL ELSE n END, 'row_' + CAST(n AS VARCHAR(10))
+         FROM N OPTION (MAXRECURSION 0);",
+    );
+    let sql = "SELECT Id,
+                      ISNULL(N, '7') AS V1,
+                      CONCAT(S, '-', CAST(Id AS VARCHAR(10))) AS V2,
+                      SUBSTRING(S, 1, 5) AS V3,
+                      RADIANS(Id) AS V4,
+                      DEGREES(Id) AS V5,
+                      ABS(-Id) AS V6,
+                      ISNUMERIC(S) AS V7,
+                      ISDATE('2024-02-29') AS V8,
+                      HASHBYTES('SHA2_256', S) AS V9
+               FROM dbo.BScalar;";
+    assert_eq!(query_rows(&db, sid, sql), 1000);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_64_alter_table_add_drop_constraint_drop_col_50_loops(bencher: divan::Bencher) {
+    let (db, sid) = setup_session(
+        "CREATE TABLE dbo.BAlter (Id INT PRIMARY KEY, V INT NULL);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 500)
+         INSERT INTO dbo.BAlter (Id, V) SELECT n, n FROM N OPTION (MAXRECURSION 0);",
+    );
+    let sql = "DECLARE @i INT = 0;
+               WHILE @i < 50
+               BEGIN
+                   ALTER TABLE dbo.BAlter ADD TmpCol INT NOT NULL CONSTRAINT DF_BAlter_Tmp DEFAULT 1;
+                   ALTER TABLE dbo.BAlter ALTER COLUMN V INT NOT NULL;
+                   ALTER TABLE dbo.BAlter DROP CONSTRAINT DF_BAlter_Tmp;
+                   ALTER TABLE dbo.BAlter DROP COLUMN TmpCol;
+                   SET @i = @i + 1;
+               END
+               SELECT COUNT(*) FROM dbo.BAlter;";
+    assert_eq!(query_rows(&db, sid, sql), 1);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}

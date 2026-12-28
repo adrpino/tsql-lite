@@ -118,6 +118,24 @@ impl<'a> WindowExecutor<'a> {
             self.collect_window_exprs(&item.expr, &mut window_specs);
         }
 
+        for (spec, exprs) in &window_specs {
+            let nested = spec
+                .partition_by
+                .iter()
+                .any(has_window_function)
+                || spec.order_by.iter().any(|o| has_window_function(&o.expr))
+                || exprs.iter().any(|e| {
+                    matches!(e, Expr::WindowFunction(wf) if wf.args.iter().any(has_window_function))
+                });
+            if nested {
+                return Err(DbError::Custom {
+                    class: 15,
+                    number: 4109,
+                    message: "Windowed functions cannot be used in the context of another windowed function or aggregate.".into(),
+                });
+            }
+        }
+
         if rows.is_empty() {
             for (_, exprs) in &window_specs {
                 for expr in exprs {
@@ -508,15 +526,15 @@ impl<'a> WindowExecutor<'a> {
                 let mut out = Vec::with_capacity(n);
                 for (i, w_row) in partition.iter().enumerate() {
                     let n_buckets = if let Some(e) = args.first() {
-                        match eval_expr(e, w_row.row, ctx, self.catalog, self.storage, self.clock) {
-                            Ok(Value::Int(v)) => v as i64,
-                            Ok(Value::BigInt(v)) => v,
-                            Ok(Value::TinyInt(v)) => v as i64,
-                            Ok(Value::SmallInt(v)) => v as i64,
-                            _ => 1,
+                        match eval_expr(e, w_row.row, ctx, self.catalog, self.storage, self.clock)? {
+                            Value::Int(v) => v as i64,
+                            Value::BigInt(v) => v,
+                            Value::TinyInt(v) => v as i64,
+                            Value::SmallInt(v) => v as i64,
+                            _ => 0,
                         }
                     } else {
-                        1
+                        0
                     };
                     if n_buckets <= 0 {
                         return Err(DbError::Custom {

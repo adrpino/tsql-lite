@@ -22,6 +22,7 @@ pub(crate) fn eval_udf_body<'a>(
         storage: storage_owned.as_mut(),
         clock,
     };
+    crate::executor::script::hoist_batch_declarations(stmts, executor.catalog, ctx);
     match executor.execute_batch(stmts, ctx) {
         Ok(StmtOutcome::Return(Some(val))) => Ok(val),
         Ok(StmtOutcome::Return(None)) => Ok(Value::Null),

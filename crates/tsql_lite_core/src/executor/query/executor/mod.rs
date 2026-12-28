@@ -185,6 +185,33 @@ impl<'a> QueryExecutor<'a> {
                 }
             }
         }
+        for o in &order_by {
+            let col_name = match &o.expr {
+                crate::ast::Expr::Identifier(name) => Some(name.as_str()),
+                crate::ast::Expr::QualifiedIdentifier(parts) => parts.last().map(|s| s.as_str()),
+                _ => None,
+            };
+            if let Some(name) = col_name {
+                let in_output = result
+                    .columns
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(name));
+                let in_left_proj = left_proj.iter().any(|item| match &item.expr {
+                    crate::ast::Expr::Identifier(id) => id.eq_ignore_ascii_case(name),
+                    crate::ast::Expr::QualifiedIdentifier(parts) => {
+                        parts.last().is_some_and(|p| p.eq_ignore_ascii_case(name))
+                    }
+                    _ => false,
+                });
+                if !in_output && !in_left_proj {
+                    return Err(DbError::Custom {
+                        class: 15,
+                        number: 104,
+                        message: "ORDER BY items must appear in the select list if the statement contains a UNION, INTERSECT or EXCEPT operator.".into(),
+                    });
+                }
+            }
+        }
         self.apply_set_op_post_order_and_pagination_ref(
             result,
             left_proj,

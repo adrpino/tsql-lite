@@ -397,7 +397,7 @@ pub(crate) fn update_transaction_state<C, S>(
         // an active transaction when XACT_ABORT is OFF (matches SQL Server).
         if !out
             .as_ref()
-            .is_err_and(|e| matches!(e.number(), 515 | 547 | 1222 | 2601 | 2627 | 2628))
+            .is_err_and(|e| matches!(e.number(), 137 | 515 | 547 | 1222 | 2601 | 2627 | 2628))
         {
             tx_manager.xact_state = -1;
         }

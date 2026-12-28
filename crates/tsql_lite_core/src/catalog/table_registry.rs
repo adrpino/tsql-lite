@@ -77,6 +77,29 @@ impl TableRegistry for CatalogImpl {
         }
     }
 
+    fn record_explicit_identity_value(
+        &mut self,
+        table_id: u32,
+        column_name: &str,
+        value: i64,
+    ) -> Result<(), DbError> {
+        let table = self
+            .tables
+            .find_mut_by(|t| t.id == table_id, table_key)
+            .ok_or_else(|| DbError::object_not_found(format!("table ID {}", table_id)))?;
+
+        let col = table
+            .columns
+            .iter_mut()
+            .find(|c| c.name.eq_ignore_ascii_case(column_name))
+            .ok_or_else(|| DbError::column_not_found(column_name))?;
+
+        if let Some(identity) = &mut col.identity {
+            identity.record_explicit_value(value);
+        }
+        Ok(())
+    }
+
     fn reset_table_identities(&mut self, table_id: u32) -> Result<(), DbError> {
         let table = self
             .tables

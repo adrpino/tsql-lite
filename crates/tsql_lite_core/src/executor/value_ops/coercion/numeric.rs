@@ -168,6 +168,24 @@ pub(crate) fn coerce_int_with_width(
             }
             Ok(Value::SmallMoney(raw))
         }
+        DataType::Char { len } if src_width <= 4 => {
+            let s = v.to_string();
+            let target = *len as usize;
+            if target > 0 && s.len() > target {
+                Ok(Value::Char(super::pad_right("*", target)))
+            } else {
+                format_string_for_char_target(s, ty, false, true)
+            }
+        }
+        DataType::VarChar { max_len } if src_width <= 4 => {
+            let s = v.to_string();
+            let limit = *max_len as usize;
+            if *max_len > 0 && *max_len < u16::MAX && s.len() > limit {
+                Ok(Value::VarChar("*".to_string()))
+            } else {
+                format_string_for_char_target(s, ty, false, true)
+            }
+        }
         DataType::Char { .. }
         | DataType::VarChar { .. }
         | DataType::NChar { .. }

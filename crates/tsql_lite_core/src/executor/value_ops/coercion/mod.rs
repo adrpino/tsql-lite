@@ -42,6 +42,16 @@ pub fn coerce_value_to_type_with_dateformat(
     )
 }
 
+pub(crate) fn target_char_overflows(char_len: usize, ty: &DataType) -> bool {
+    match ty {
+        DataType::Char { len } | DataType::NChar { len } => *len > 0 && char_len > *len as usize,
+        DataType::VarChar { max_len } | DataType::NVarChar { max_len } => {
+            *max_len > 0 && *max_len < u16::MAX && char_len > *max_len as usize
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn format_string_for_char_target(
     s: String,
     ty: &DataType,
@@ -49,17 +59,23 @@ pub(crate) fn format_string_for_char_target(
     reject_overflow: bool,
 ) -> Result<Value, DbError> {
     let char_len = s.chars().count();
+    if reject_overflow && target_char_overflows(char_len, ty) {
+        let dst = match ty {
+            DataType::Char { .. } => "char",
+            DataType::NChar { .. } => "nchar",
+            DataType::VarChar { .. } => "varchar",
+            DataType::NVarChar { .. } => "nvarchar",
+            _ => unreachable!("format_string_for_char_target only handles string targets"),
+        };
+        return Err(DbError::Custom {
+            class: 16,
+            number: 8115,
+            message: format!("Arithmetic overflow error converting expression to data type {dst}."),
+        });
+    }
     match ty {
         DataType::Char { len } => {
             let target = *len as usize;
-            if reject_overflow && target > 0 && char_len > target {
-                return Err(DbError::Custom {
-                    class: 16,
-                    number: 8115,
-                    message: "Arithmetic overflow error converting expression to data type char."
-                        .into(),
-                });
-            }
             let out = if right_align && char_len < target {
                 format!("{}{}", " ".repeat(target - char_len), s)
             } else {
@@ -69,14 +85,6 @@ pub(crate) fn format_string_for_char_target(
         }
         DataType::NChar { len } => {
             let target = *len as usize;
-            if reject_overflow && target > 0 && char_len > target {
-                return Err(DbError::Custom {
-                    class: 16,
-                    number: 8115,
-                    message: "Arithmetic overflow error converting expression to data type nchar."
-                        .into(),
-                });
-            }
             let out = if right_align && char_len < target {
                 format!("{}{}", " ".repeat(target - char_len), s)
             } else {
@@ -84,32 +92,8 @@ pub(crate) fn format_string_for_char_target(
             };
             Ok(Value::NChar(out))
         }
-        DataType::VarChar { max_len } => {
-            let limit = *max_len as usize;
-            if reject_overflow && *max_len > 0 && *max_len < u16::MAX && char_len > limit {
-                return Err(DbError::Custom {
-                    class: 16,
-                    number: 8115,
-                    message:
-                        "Arithmetic overflow error converting expression to data type varchar."
-                            .into(),
-                });
-            }
-            Ok(Value::VarChar(s))
-        }
-        DataType::NVarChar { max_len } => {
-            let limit = *max_len as usize;
-            if reject_overflow && *max_len > 0 && *max_len < u16::MAX && char_len > limit {
-                return Err(DbError::Custom {
-                    class: 16,
-                    number: 8115,
-                    message:
-                        "Arithmetic overflow error converting expression to data type nvarchar."
-                            .into(),
-                });
-            }
-            Ok(Value::NVarChar(s))
-        }
+        DataType::VarChar { .. } => Ok(Value::VarChar(s)),
+        DataType::NVarChar { .. } => Ok(Value::NVarChar(s)),
         _ => unreachable!("format_string_for_char_target only handles string targets"),
     }
 }

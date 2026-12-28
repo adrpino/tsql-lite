@@ -1,5 +1,5 @@
 use super::datetime::round_smalldatetime;
-use super::format_string_for_char_target;
+use super::{format_string_for_char_target, target_char_overflows};
 use super::xml::xml_conversion_not_allowed;
 use crate::error::DbError;
 use crate::executor::value_helpers::{pad_binary_right, rescale_raw};
@@ -429,23 +429,9 @@ pub(crate) fn coerce_float(bits: u64, ty: &DataType) -> Result<Value, DbError> {
             let raw = (f * 10000.0) as i64;
             Ok(Value::SmallMoney(raw))
         }
-        DataType::Char { len } => {
+        DataType::Char { .. } | DataType::VarChar { .. } => {
             let formatted = crate::types::format_float(f);
-            let target = *len as usize;
-            if target > 0 && formatted.chars().count() > target {
-                Err(DbError::Custom {
-                    class: 16,
-                    number: 232,
-                    message: format!("Arithmetic overflow error for type varchar, value = {f:.6}."),
-                })
-            } else {
-                format_string_for_char_target(formatted, ty, false, true)
-            }
-        }
-        DataType::VarChar { max_len } => {
-            let formatted = crate::types::format_float(f);
-            let limit = *max_len as usize;
-            if *max_len > 0 && *max_len < u16::MAX && formatted.chars().count() > limit {
+            if target_char_overflows(formatted.chars().count(), ty) {
                 Err(DbError::Custom {
                     class: 16,
                     number: 232,
@@ -542,16 +528,7 @@ pub(crate) fn coerce_money_with_width(
             // SQL Server right-aligns MONEY/SMALLMONEY into fixed-width CHAR(N)/NCHAR(N),
             // and raises Msg 234 (money) / Msg 292 (smallmoney) when target length is too small.
             let formatted = crate::types::format_money_varchar(raw);
-            let overflows = match ty {
-                DataType::Char { len } | DataType::NChar { len } => {
-                    *len > 0 && formatted.chars().count() > *len as usize
-                }
-                DataType::VarChar { max_len } | DataType::NVarChar { max_len } => {
-                    *max_len > 0 && *max_len < u16::MAX && formatted.chars().count() > *max_len as usize
-                }
-                _ => false,
-            };
-            if overflows {
+            if target_char_overflows(formatted.chars().count(), ty) {
                 let (num, src_name) = if src_width <= 4 {
                     (292, "smallmoney")
                 } else {
@@ -769,11 +746,14 @@ where
                 ),
             }
         } else {
-            DbError::Execution(format!(
-                "Arithmetic overflow error converting value {} to {}",
-                v,
-                type_name.to_ascii_uppercase()
-            ))
+            DbError::Custom {
+                class: 16,
+                number: 220,
+                message: format!(
+                    "Arithmetic overflow error for data type {}, value = {}.",
+                    type_name, v
+                ),
+            }
         }
     })
 }

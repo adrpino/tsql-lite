@@ -206,6 +206,124 @@ fn translate_dotnet_datetime_format(fmt: &str) -> String {
     out
 }
 
+/// Lexical implementation of SQL Server's `ISNUMERIC` predicate (collation-compatible
+/// with standard US/Latin1 SQL Server currency symbols).
+fn is_sqlserver_numeric(s: &str) -> bool {
+    let trimmed_spaces = s.trim_matches(' ');
+    if trimmed_spaces.is_empty() {
+        return false;
+    }
+    if trimmed_spaces
+        .bytes()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r'))
+    {
+        // SQL Server treats tab/LF/VT/FF/CR-only strings (optionally padded with spaces)
+        // as numeric 0, while '' and space-only strings return 0.
+        return true;
+    }
+
+    let has_ctrl_ws = trimmed_spaces
+        .bytes()
+        .any(|b| matches!(b, b'\t' | b'\n' | 0x0B | 0x0C | b'\r'));
+    let t = s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r'));
+    if t == "\\" {
+        return true;
+    }
+    // Reject mixed tab/newline+comma strings like CHAR(9) + ', ' + CHAR(10) while
+    // accepting pure comma runs like ',' or ',,,,' (optionally space-padded).
+    if t.bytes().all(|b| b == b',') {
+        return !has_ctrl_ws;
+    }
+
+    let is_currency = |c: char| matches!(c, '$' | '¢' | '£' | '¤' | '¥' | '€');
+    let is_ws = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r');
+
+    let mut chars = t.chars().peekable();
+    let mut sign: Option<char> = None;
+    let mut saw_currency = false;
+
+    // Optional prefix: at most one sign (+/-) and at most one currency symbol,
+    // in either order, separated by optional ASCII whitespace.
+    while let Some(&c) = chars.peek() {
+        if is_ws(c) {
+            chars.next();
+        } else if sign.is_none() && matches!(c, '+' | '-') {
+            sign = Some(c);
+            chars.next();
+        } else if !saw_currency && is_currency(c) {
+            saw_currency = true;
+            chars.next();
+        } else {
+            break;
+        }
+    }
+
+    let body: String = chars.collect();
+    if body.is_empty() {
+        return sign.is_some() || saw_currency;
+    }
+
+    // Scan mantissa + optional exponent; build an ASCII float representation to verify
+    // finite IEEE-754 range (SQL Server rejects '1e309', '1d309', 'inf', 'NaN', 'infinity').
+    let mut has_digit = false;
+    let mut dot_count = 0u32;
+    let mut has_comma = false;
+    let mut float_buf = String::with_capacity(body.len() + 1);
+    if let Some(s) = sign {
+        float_buf.push(s);
+    }
+
+    let bchars: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    while i < bchars.len() {
+        let c = bchars[i];
+        if c.is_ascii_digit() {
+            has_digit = true;
+            float_buf.push(c);
+            i += 1;
+        } else if c == '.' {
+            dot_count += 1;
+            if dot_count > 1 {
+                return false;
+            }
+            float_buf.push(c);
+            i += 1;
+        } else if c == ',' {
+            has_comma = true;
+            i += 1;
+        } else if matches!(c, 'e' | 'E' | 'd' | 'D') {
+            if !has_digit {
+                return false;
+            }
+            float_buf.push('e');
+            i += 1;
+            if i < bchars.len() && matches!(bchars[i], '+' | '-') {
+                float_buf.push(bchars[i]);
+                i += 1;
+            }
+            let mut exp_digits = false;
+            while i < bchars.len() && bchars[i].is_ascii_digit() {
+                exp_digits = true;
+                float_buf.push(bchars[i]);
+                i += 1;
+            }
+            if !exp_digits || i != bchars.len() {
+                return false;
+            }
+            break;
+        } else {
+            return false;
+        }
+    }
+
+    if !has_digit {
+        // Standalone '.', '-.', '$.', ',.' etc. return 1; '..' was rejected above.
+        return dot_count == 1 || has_comma;
+    }
+
+    float_buf.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
 pub(crate) fn eval_isnumeric(
     args: &[Expr],
     row: &[ContextTable],
@@ -230,45 +348,7 @@ pub(crate) fn eval_isnumeric(
         | Value::Money(_)
         | Value::SmallMoney(_) => true,
         Value::Char(s) | Value::VarChar(s) | Value::NChar(s) | Value::NVarChar(s) => {
-            let trimmed_spaces = s.trim_matches(' ');
-            if trimmed_spaces.is_empty() {
-                false
-            } else if trimmed_spaces.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
-                // SQL Server ISNUMERIC returns 1 for CHAR(9)/CHAR(10)/CHAR(13) (and mixes
-                // with spaces), but 0 for '' and ' '.
-                true
-            } else {
-                let t = s.trim();
-                if matches!(t, "." | "+" | "-" | "," | "\\" | "$" | "€" | "£" | "¥") {
-                    true
-                } else {
-                    let no_commas = t.replace(',', "");
-                    let stripped = no_commas
-                        .trim_start_matches(['$', '€', '£', '¥'])
-                        .trim_start_matches(['+', '-'])
-                        .trim_start_matches(['$', '€', '£', '¥']);
-                    let num_candidate = no_commas
-                        .strip_prefix(['$', '€', '£', '¥'])
-                        .map(|rest| rest.to_string())
-                        .or_else(|| {
-                            no_commas.strip_prefix(['+', '-']).and_then(|after_sign| {
-                                let sign = &no_commas[..1];
-                                after_sign
-                                    .strip_prefix(['$', '€', '£', '¥'])
-                                    .map(|rest| format!("{sign}{rest}"))
-                            })
-                        });
-                    !stripped.is_empty()
-                        && (no_commas.parse::<f64>().is_ok()
-                            || no_commas.replace(['d', 'D'], "e").parse::<f64>().is_ok()
-                            || num_candidate.as_deref().is_some_and(|c| {
-                                c.parse::<f64>().is_ok()
-                                    || c.replace(['d', 'D'], "e").parse::<f64>().is_ok()
-                            })
-                            || crate::executor::value_ops::coercion::numeric::parse_money_string(t)
-                                .is_ok())
-                }
-            }
+            is_sqlserver_numeric(&s)
         }
         _ => false,
     };

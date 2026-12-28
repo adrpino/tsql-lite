@@ -6052,17 +6052,18 @@ const LIVE_PARITY_V0379_CASES: &[MegaCase] = &[
                   BEGIN TRAN;
                   INSERT INTO dbo.LpProcT VALUES (1);
                   ROLLBACK TRAN;
+                  RETURN 7;
               END;
               GO
-              DECLARE @err INT = 0;
+              DECLARE @err INT = 0, @rc INT = -1;
               BEGIN TRAN;
               BEGIN TRY
-                  EXEC dbo.LpRbProc;
+                  EXEC @rc = dbo.LpRbProc;
               END TRY
               BEGIN CATCH
                   SET @err = ERROR_NUMBER();
               END CATCH;
-              SELECT @err AS err, @@TRANCOUNT AS tc, (SELECT COUNT(*) FROM dbo.LpProcT) AS cnt;",
+              SELECT @rc AS rc, @err AS err, @@TRANCOUNT AS tc, (SELECT COUNT(*) FROM dbo.LpProcT) AS cnt;",
         ordered: true,
     },
     MegaCase {

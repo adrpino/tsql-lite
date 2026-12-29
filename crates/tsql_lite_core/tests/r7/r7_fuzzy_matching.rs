@@ -1,5 +1,5 @@
 use tsql_lite_core::types::Value;
-use tsql_lite_core::{parse_sql, Engine};
+use tsql_lite_core::{parse_sql, Engine, SqlServerVersion};
 
 fn query(engine: &mut Engine, sql: &str) -> tsql_lite_core::QueryResult {
     engine
@@ -10,42 +10,42 @@ fn query(engine: &mut Engine, sql: &str) -> tsql_lite_core::QueryResult {
 
 #[test]
 fn test_edit_distance_identical() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT EDIT_DISTANCE('hello', 'hello')");
     assert_eq!(result.rows[0][0], Value::Int(0));
 }
 
 #[test]
 fn test_edit_distance_insertions() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT EDIT_DISTANCE('abc', 'abcde')");
     assert_eq!(result.rows[0][0], Value::Int(2));
 }
 
 #[test]
 fn test_edit_distance_deletions() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT EDIT_DISTANCE('abcde', 'abc')");
     assert_eq!(result.rows[0][0], Value::Int(2));
 }
 
 #[test]
 fn test_edit_distance_substitutions() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT EDIT_DISTANCE('kitten', 'sitting')");
     assert_eq!(result.rows[0][0], Value::Int(3));
 }
 
 #[test]
 fn test_edit_distance_empty() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT EDIT_DISTANCE('', 'abc')");
     assert_eq!(result.rows[0][0], Value::Int(3));
 }
 
 #[test]
 fn test_edit_distance_similarity_identical() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT EDIT_DISTANCE_SIMILARITY('hello', 'hello')");
     match &result.rows[0][0] {
         Value::Decimal(v, _) => assert!(*v > 999_000_000), // ~1.0
@@ -55,7 +55,7 @@ fn test_edit_distance_similarity_identical() {
 
 #[test]
 fn test_edit_distance_similarity_different() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT EDIT_DISTANCE_SIMILARITY('abc', 'xyz')");
     match &result.rows[0][0] {
         Value::Decimal(v, _) => assert!(*v < 100_000_000), // < 0.1
@@ -65,7 +65,7 @@ fn test_edit_distance_similarity_different() {
 
 #[test]
 fn test_jaro_winkler_similarity_identical() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT JARO_WINKLER_SIMILARITY('hello', 'hello')");
     match &result.rows[0][0] {
         Value::Decimal(v, _) => assert!(*v > 999_000_000), // ~1.0
@@ -75,7 +75,7 @@ fn test_jaro_winkler_similarity_identical() {
 
 #[test]
 fn test_jaro_winkler_similarity_similar() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT JARO_WINKLER_SIMILARITY('MARTHA', 'MARHTA')");
     match &result.rows[0][0] {
         Value::Decimal(v, _) => assert!(*v > 900_000_000), // > 0.9
@@ -85,7 +85,7 @@ fn test_jaro_winkler_similarity_similar() {
 
 #[test]
 fn test_jaro_winkler_distance_identical() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT JARO_WINKLER_DISTANCE('hello', 'hello')");
     match &result.rows[0][0] {
         Value::Decimal(v, _) => assert!(*v < 1_000_000), // ~0.0
@@ -95,7 +95,7 @@ fn test_jaro_winkler_distance_identical() {
 
 #[test]
 fn test_fuzzy_in_where() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     engine.execute(parse_sql("CREATE TABLE names (id INT, name NVARCHAR(100))").unwrap()).unwrap();
     engine.execute(parse_sql("INSERT INTO names (id, name) VALUES (1, 'John Smith'), (2, 'Jon Smyth'), (3, 'Jane Doe')").unwrap()).unwrap();
     
@@ -105,7 +105,7 @@ fn test_fuzzy_in_where() {
 
 #[test]
 fn test_fuzzy_join() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     engine.execute(parse_sql("CREATE TABLE customers (id INT, name NVARCHAR(100))").unwrap()).unwrap();
     engine.execute(parse_sql("CREATE TABLE orders (id INT, customer_name NVARCHAR(100))").unwrap()).unwrap();
     engine.execute(parse_sql("INSERT INTO customers (id, name) VALUES (1, 'John Smith')").unwrap()).unwrap();

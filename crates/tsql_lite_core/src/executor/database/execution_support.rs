@@ -120,6 +120,7 @@ where
         host_name.clone(),
     );
     ctx.options = options.clone();
+    ctx.metadata.sql_version = state.sql_version;
     ctx.frame.result_set_sink = diagnostics.result_set_sink.clone();
     ctx.frame.insert_exec_depth = diagnostics.insert_exec_depth;
     (ctx, tx_manager, journal, workspace, clock, options)

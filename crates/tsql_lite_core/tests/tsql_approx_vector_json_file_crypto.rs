@@ -1,5 +1,5 @@
 use tsql_lite_core::types::Value;
-use tsql_lite_core::{Engine, QueryResult};
+use tsql_lite_core::{Engine, QueryResult, SqlServerVersion};
 
 fn run_sql(engine: &Engine, sql: &str) -> QueryResult {
     let stmts = tsql_lite_core::parse_batch(sql).expect("parse batch");
@@ -80,7 +80,7 @@ fn approx_aggregates_count_distinct_and_percentiles() {
 
 #[test]
 fn sql2025_json_contains_and_vector_functions() {
-    let engine = Engine::new();
+    let engine = Engine::with_version(SqlServerVersion::Sql2025);
 
     // JSON_CONTAINS: equality, wildcards, LIKE search_mode=1, missing path -> NULL
     let jc = run_sql(

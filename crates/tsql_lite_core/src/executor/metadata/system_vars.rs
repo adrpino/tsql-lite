@@ -86,11 +86,7 @@ static SYSTEM_VARIABLES: &[SystemVariable] = &[
     },
     SystemVariable {
         name: "@@VERSION",
-        handler: |_| {
-            Value::NVarChar(
-                "Microsoft SQL Server 2022 (RTM) - 16.0.1000.6 (tsql_lite emulator)".into(),
-            )
-        },
+        handler: |ctx| Value::NVarChar(ctx.sql_version().version_string().into()),
     },
     SystemVariable {
         name: "@@OPTIONS",

@@ -2,7 +2,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tsql_lite_core::{Database, PersistentDatabase};
+use tsql_lite_core::{Database, PersistentDatabase, SqlServerVersion};
 use tsql_lite_server::{playground, Credentials, ServerConfig, TdsServer};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -99,6 +99,17 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(v) = std::env::var("TSQL_LITE_INIT_SQL") {
         if !v.trim().is_empty() {
             init_sql_path = Some(PathBuf::from(v));
+        }
+    }
+    if let Ok(v) = std::env::var("TSQL_LITE_SQL_VERSION") {
+        if !v.trim().is_empty() {
+            match v.parse::<SqlServerVersion>() {
+                Ok(ver) => config.sql_version = ver,
+                Err(e) => {
+                    eprintln!("Error: TSQL_LITE_SQL_VERSION: {}", e);
+                    std::process::exit(1);
+                }
+            }
         }
     }
     let env_user = std::env::var("TSQL_LITE_USER")
@@ -224,6 +235,21 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(1);
                 }
             }
+            "--sql-version" => {
+                i += 1;
+                if let Some(raw) = args.get(i) {
+                    match raw.parse::<SqlServerVersion>() {
+                        Ok(ver) => config.sql_version = ver,
+                        Err(e) => {
+                            eprintln!("Error: --sql-version: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    eprintln!("Error: --sql-version requires 2019, 2022, or 2025.");
+                    std::process::exit(1);
+                }
+            }
             "--help" => {
                 print_help();
                 return Ok(());
@@ -275,6 +301,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
     );
     log::info!("Database: {}", config.database);
+    log::info!(
+        "SQL Server version: {} ({}, max compat {})",
+        config.sql_version,
+        config.sql_version.product_version(),
+        config.sql_version.max_compat_level()
+    );
     let storage_description = if memory_mode {
         "memory (ephemeral)".to_string()
     } else {
@@ -289,7 +321,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let server = if memory_mode {
-        let db = Database::new();
+        let db = Database::with_version(config.sql_version);
         if playground_mode {
             log::info!("Starting in PLAYGROUND mode...");
             log::info!("Seeding database with sample tables, views, and data...");
@@ -306,7 +338,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
         TdsServer::new_with_database(db, config)
     } else {
-        let db = PersistentDatabase::new_persistent(&config.resolved_data_dir())?;
+        let db = PersistentDatabase::new_persistent_with_version(
+            &config.resolved_data_dir(),
+            config.sql_version,
+        )?;
         if playground_mode {
             log::info!("Starting in PLAYGROUND mode...");
             log::info!("Seeding database with sample tables, views, and data...");
@@ -356,6 +391,7 @@ fn print_help() {
     println!("  --playground            Start with sample tables, views, and data");
     println!("  --memory                Use ephemeral in-memory storage instead of disk");
     println!("  --init-sql <PATH>       Run a .sql file or directory of *.sql files at startup");
+    println!("  --sql-version <VER>     SQL Server version to emulate: 2019, 2022, 2025 (default: 2022)");
     println!("  --healthcheck           Probe TCP connectivity to --host/--port and exit 0/1");
     println!("  --help                  Show this help message");
     println!();
@@ -363,7 +399,7 @@ fn print_help() {
     println!("  TSQL_LITE_HOST, TSQL_LITE_PORT, TSQL_LITE_USER, TSQL_LITE_PASSWORD,");
     println!("  MSSQL_SA_PASSWORD (password alias; defaults user to 'sa'),");
     println!("  TSQL_LITE_DB, TSQL_LITE_DATA_DIR, TSQL_LITE_MEMORY, TSQL_LITE_NO_TLS,");
-    println!("  TSQL_LITE_INIT_SQL");
+    println!("  TSQL_LITE_INIT_SQL, TSQL_LITE_SQL_VERSION");
     println!();
     println!("EXAMPLES:");
     println!("  tsql-lite-server                         # TLS enabled, no auth");

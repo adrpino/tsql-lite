@@ -1163,7 +1163,13 @@ impl<'a> ScriptExecutor<'a> {
                         }
                     }
                 } else {
-                    self.catalog.create_database(name)?;
+                    self.catalog.create_database(name.clone())?;
+                    let _ = self.catalog.set_database_option(
+                        &name,
+                        &crate::ast::DatabaseOptionChange::CompatibilityLevel(
+                            ctx.sql_version().max_compat_level(),
+                        ),
+                    );
                 }
             }
             CatalogMetadataAction::AlterDatabase { name, options, .. } => {
@@ -1177,6 +1183,11 @@ impl<'a> ScriptExecutor<'a> {
                     name
                 };
                 for opt in &options {
+                    if let crate::ast::DatabaseOptionChange::CompatibilityLevel(lvl) = opt {
+                        if !ctx.sql_version().is_valid_compat_level(*lvl) {
+                            return Err(ctx.sql_version().msg_15048());
+                        }
+                    }
                     self.catalog.set_database_option(&target_db, opt)?;
                 }
             }

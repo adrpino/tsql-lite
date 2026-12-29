@@ -31,7 +31,7 @@ use super::clock::Clock;
 use super::context::ExecutionContext;
 use super::model::ContextTable;
 use super::string_norm::normalize_identifier;
-use builtin_registry::{lookup_builtin_handler, lookup_system_variable};
+use builtin_registry::{lookup_builtin_entry, lookup_system_variable};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_function(
@@ -114,7 +114,10 @@ pub(crate) fn eval_function(
     }
 
     // Check built-in functions first
-    if let Some(handler) = lookup_builtin_handler(upper_str) {
+    if let Some((handler, min_version)) = lookup_builtin_entry(upper_str) {
+        if ctx.sql_version() < min_version {
+            return Err(crate::version::SqlServerVersion::msg_195(name));
+        }
         return handler(args, row, ctx, catalog, storage, clock);
     }
 

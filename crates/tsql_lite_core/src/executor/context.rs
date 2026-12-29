@@ -56,6 +56,7 @@ pub struct SessionMetadata {
     pub(crate) host_name: Option<String>,
     pub(crate) ansi_nulls: bool,
     pub(crate) datefirst: i32,
+    pub(crate) sql_version: crate::version::SqlServerVersion,
 }
 
 #[derive(Debug, Clone, Default)]

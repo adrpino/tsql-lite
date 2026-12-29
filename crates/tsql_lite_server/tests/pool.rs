@@ -22,6 +22,7 @@ async fn test_session_pool_reuse_resets_session_state() {
         pool_max_size: 1,
         pool_idle_timeout_secs: 300,
         data_dir: None,
+        sql_version: tsql_lite_core::SqlServerVersion::default(),
     };
 
     let port = start_server_with_config(config).await;
@@ -61,6 +62,7 @@ async fn test_session_pool_max_size_enforced() {
         pool_max_size: 1,
         pool_idle_timeout_secs: 300,
         data_dir: None,
+        sql_version: tsql_lite_core::SqlServerVersion::default(),
     };
 
     let port = start_server_with_config(config).await;

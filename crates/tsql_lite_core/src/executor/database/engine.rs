@@ -44,12 +44,20 @@ impl Default for EngineInner<CatalogImpl, InMemoryStorage> {
 
 impl EngineInner<CatalogImpl, InMemoryStorage> {
     pub fn new() -> Self {
-        let db = DatabaseInner::new();
+        Self::with_version(crate::version::SqlServerVersion::default())
+    }
+
+    pub fn with_version(version: crate::version::SqlServerVersion) -> Self {
+        let db = DatabaseInner::with_version(version);
         let default_session = db.session_manager().create_session();
         Self {
             db,
             default_session,
         }
+    }
+
+    pub fn sql_version(&self) -> crate::version::SqlServerVersion {
+        self.db.sql_version()
     }
 
     #[cfg(feature = "checkpoint")]

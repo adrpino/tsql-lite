@@ -10,7 +10,7 @@ pub mod tds;
 pub mod tds_tls_io;
 pub mod tls;
 
-use tsql_lite_core::{SessionManager, SqlAnalyzer, StatementExecutor};
+use tsql_lite_core::{SessionManager, SqlAnalyzer, SqlServerVersion, StatementExecutor};
 
 pub use server::TdsServer;
 
@@ -38,6 +38,7 @@ pub struct ServerConfig {
     pub pool_max_size: usize,
     pub pool_idle_timeout_secs: u64,
     pub data_dir: Option<PathBuf>,
+    pub sql_version: SqlServerVersion,
 }
 
 impl Default for ServerConfig {
@@ -55,6 +56,7 @@ impl Default for ServerConfig {
             pool_max_size: 50,
             pool_idle_timeout_secs: 300,
             data_dir: None,
+            sql_version: SqlServerVersion::default(),
         }
     }
 }

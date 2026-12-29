@@ -86,7 +86,9 @@ pub(crate) fn execute_sp_databases() -> Result<QueryResult, DbError> {
     })
 }
 
-pub(crate) fn execute_sp_server_info() -> Result<QueryResult, DbError> {
+pub(crate) fn execute_sp_server_info(
+    sql_version: crate::version::SqlServerVersion,
+) -> Result<QueryResult, DbError> {
     let rows = vec![
         vec![
             Value::Int(1),
@@ -96,7 +98,7 @@ pub(crate) fn execute_sp_server_info() -> Result<QueryResult, DbError> {
         vec![
             Value::Int(2),
             Value::VarChar("DBMS_VER".into()),
-            Value::VarChar("Microsoft SQL Server 2025 - 17.0.1000.0".into()),
+            Value::VarChar(sql_version.dbms_ver().into()),
         ],
         vec![
             Value::Int(10),

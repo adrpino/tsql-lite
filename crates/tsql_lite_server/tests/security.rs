@@ -32,6 +32,7 @@ async fn test_auth_reject() {
         pool_max_size: 50,
         pool_idle_timeout_secs: 300,
         data_dir: None,
+        sql_version: tsql_lite_core::SqlServerVersion::default(),
     };
 
     let mut server = TdsServer::new_with_database(Database::new(), config);
@@ -78,6 +79,7 @@ async fn test_auth_accept() {
         pool_max_size: 50,
         pool_idle_timeout_secs: 300,
         data_dir: None,
+        sql_version: tsql_lite_core::SqlServerVersion::default(),
     };
 
     let mut server = TdsServer::new_with_database(Database::new(), config);
@@ -196,6 +198,7 @@ async fn test_tls_required_handshake_and_query() {
         pool_max_size: 50,
         pool_idle_timeout_secs: 300,
         data_dir: None,
+        sql_version: tsql_lite_core::SqlServerVersion::default(),
     };
 
     let port = start_server_with_config(config).await;
@@ -244,6 +247,7 @@ async fn test_tls_enabled_accepts_encryption_off() {
         pool_max_size: 50,
         pool_idle_timeout_secs: 300,
         data_dir: None,
+        sql_version: tsql_lite_core::SqlServerVersion::default(),
     };
 
     let port = start_server_with_config(config).await;
@@ -346,6 +350,7 @@ async fn test_auth_reject_returns_sql_error_18456() {
         pool_max_size: 50,
         pool_idle_timeout_secs: 300,
         data_dir: None,
+        sql_version: tsql_lite_core::SqlServerVersion::default(),
     };
 
     let mut server = TdsServer::new_with_database(Database::new(), config);
@@ -461,6 +466,7 @@ async fn test_mars_over_tls_roundtrip_emits_atomic_smp_record() {
         pool_max_size: 50,
         pool_idle_timeout_secs: 300,
         data_dir: None,
+        sql_version: tsql_lite_core::SqlServerVersion::default(),
     };
     let port = start_server_with_config(config).await;
 
@@ -611,6 +617,7 @@ async fn test_tds80_strict_tls_before_prelogin_with_alpn() {
         pool_max_size: 50,
         pool_idle_timeout_secs: 300,
         data_dir: None,
+        sql_version: tsql_lite_core::SqlServerVersion::default(),
     };
     let port = start_server_with_config(config).await;
 

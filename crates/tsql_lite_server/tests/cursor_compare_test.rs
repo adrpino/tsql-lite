@@ -65,6 +65,7 @@ async fn start_local_server() -> u16 {
         pool_max_size: 50,
         pool_idle_timeout_secs: 300,
         data_dir: None,
+        sql_version: tsql_lite_core::SqlServerVersion::default(),
     };
 
     let mut server = TdsServer::new_with_database(Database::new(), config);

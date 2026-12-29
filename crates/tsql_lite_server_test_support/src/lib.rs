@@ -54,6 +54,7 @@ pub async fn start_server() -> u16 {
         pool_max_size: 50,
         pool_idle_timeout_secs: 300,
         data_dir: None,
+        sql_version: tsql_lite_core::SqlServerVersion::default(),
     };
     start_server_with_config(config).await
 }
@@ -61,7 +62,7 @@ pub async fn start_server() -> u16 {
 pub async fn start_server_with_config(config: ServerConfig) -> u16 {
     init_test_logger();
 
-    let mut server = TdsServer::new_with_database(Database::new(), config);
+    let mut server = TdsServer::new_with_database(Database::with_version(config.sql_version), config);
     let addr = server.bind().await.unwrap();
     let port = addr.port();
 

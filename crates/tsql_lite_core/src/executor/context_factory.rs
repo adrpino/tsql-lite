@@ -44,6 +44,7 @@ pub(crate) fn from_session<'a, C, S>(
             host_name: session.host_name.clone(),
             ansi_nulls: session.options.ansi_nulls,
             datefirst: session.options.datefirst,
+            sql_version: crate::version::SqlServerVersion::default(),
         },
         options: session.options.clone(),
         frame: FrameState {
@@ -138,6 +139,7 @@ pub(crate) fn legacy_new<'a>(
             host_name,
             ansi_nulls,
             datefirst,
+            sql_version: crate::version::SqlServerVersion::default(),
         },
         options: super::tooling::SessionOptions::default(),
         frame: FrameState {

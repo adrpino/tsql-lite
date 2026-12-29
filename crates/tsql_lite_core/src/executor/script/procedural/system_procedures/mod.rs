@@ -148,7 +148,7 @@ pub(crate) fn execute_system_procedure(
     } else if name.eq_ignore_ascii_case("sp_helpdb") {
         execute_sp_helpdb(exec, &args)?
     } else if name.eq_ignore_ascii_case("sp_server_info") {
-        execute_sp_server_info()?
+        execute_sp_server_info(ctx.sql_version())?
     } else if name.eq_ignore_ascii_case("sp_monitor") {
         execute_sp_monitor(exec)?
     } else if name.eq_ignore_ascii_case("sp_helpuser") {

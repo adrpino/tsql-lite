@@ -1,0 +1,178 @@
+use tsql_lite_core::types::Value;
+use tsql_lite_core::{parse_batch, Engine, QueryResult, SqlServerVersion};
+
+fn query(engine: &Engine, sql: &str) -> QueryResult {
+    let stmts = parse_batch(sql).expect("parse batch");
+    engine
+        .execute_batch(stmts)
+        .expect("exec batch")
+        .expect("result")
+}
+
+fn err_number(engine: &Engine, sql: &str) -> i32 {
+    let stmts = parse_batch(sql).expect("parse batch");
+    engine
+        .execute_batch(stmts)
+        .expect_err("expected error")
+        .number()
+}
+
+#[test]
+fn unified_version_identity_across_surfaces() {
+    for (ver, expected_major, expected_prod, expected_build, expected_year) in [
+        (SqlServerVersion::Sql2019, "15", "15.0.2000.5", "2000", "2019"),
+        (SqlServerVersion::Sql2022, "16", "16.0.1000.6", "1000", "2022"),
+        (SqlServerVersion::Sql2025, "17", "17.0.1000.0", "1000", "2025"),
+    ] {
+        let engine = Engine::with_version(ver);
+        let r = query(
+            &engine,
+            "SELECT @@VERSION,
+                    SERVERPROPERTY('PRODUCTVERSION'),
+                    SERVERPROPERTY('PRODUCTMAJORVERSION'),
+                    SERVERPROPERTY('PRODUCTBUILD');",
+        );
+        let v_str = r.rows[0][0].to_string_value();
+        assert!(v_str.contains(expected_year), "expected {expected_year} in {v_str}");
+        assert!(v_str.contains(expected_prod), "expected {expected_prod} in {v_str}");
+        assert_eq!(r.rows[0][1], Value::NVarChar(expected_prod.into()));
+        assert_eq!(r.rows[0][2], Value::NVarChar(expected_major.into()));
+        assert_eq!(r.rows[0][3], Value::NVarChar(expected_build.into()));
+
+        let info = query(&engine, "EXEC sp_server_info;");
+        let dbms_ver = info
+            .rows
+            .iter()
+            .find(|row| row[1].to_string_value() == "DBMS_VER")
+            .expect("DBMS_VER row");
+        assert!(
+            dbms_ver[2].to_string_value().contains(expected_year),
+            "DBMS_VER mismatch: {:?}",
+            dbms_ver[2]
+        );
+        assert!(
+            dbms_ver[2].to_string_value().contains(expected_prod),
+            "DBMS_VER product mismatch: {:?}",
+            dbms_ver[2]
+        );
+    }
+}
+
+#[test]
+fn compatibility_level_validated_with_msg_15048() {
+    let e19 = Engine::with_version(SqlServerVersion::Sql2019);
+    query(&e19, "CREATE DATABASE AppDb; SELECT 1;");
+    let r = query(
+        &e19,
+        "SELECT compatibility_level FROM sys.databases WHERE name = 'AppDb';",
+    );
+    assert_eq!(r.rows[0][0], Value::TinyInt(150));
+    query(&e19, "ALTER DATABASE AppDb SET COMPATIBILITY_LEVEL = 140; SELECT 1;");
+    assert_eq!(
+        err_number(&e19, "ALTER DATABASE AppDb SET COMPATIBILITY_LEVEL = 160;"),
+        15048
+    );
+
+    let forked = e19.fork_isolated();
+    assert_eq!(forked.sql_version(), SqlServerVersion::Sql2019);
+    assert_eq!(
+        err_number(&forked, "ALTER DATABASE AppDb SET COMPATIBILITY_LEVEL = 160;"),
+        15048
+    );
+
+    let e22 = Engine::with_version(SqlServerVersion::Sql2022);
+    assert_eq!(e22.sql_version(), SqlServerVersion::Sql2022);
+    query(&e22, "CREATE DATABASE AppDb; ALTER DATABASE AppDb SET COMPATIBILITY_LEVEL = 160; SELECT 1;");
+    assert_eq!(
+        err_number(&e22, "ALTER DATABASE AppDb SET COMPATIBILITY_LEVEL = 170;"),
+        15048
+    );
+
+    let e25 = Engine::with_version(SqlServerVersion::Sql2025);
+    query(&e25, "CREATE DATABASE AppDb; ALTER DATABASE AppDb SET COMPATIBILITY_LEVEL = 170; SELECT 1;");
+    let r25 = query(
+        &e25,
+        "SELECT compatibility_level FROM sys.databases WHERE name = 'AppDb';",
+    );
+    assert_eq!(r25.rows[0][0], Value::TinyInt(170));
+}
+
+#[test]
+fn version_gating_2019_2022_2025() {
+    let e19 = Engine::with_version(SqlServerVersion::Sql2019);
+    for sql in [
+        "SELECT DATETRUNC(day, GETDATE());",
+        "SELECT DATE_BUCKET(day, 1, GETDATE());",
+        "SELECT BIT_COUNT(7);",
+        "SELECT GET_BIT(7, 0);",
+        "SELECT SET_BIT(0, 1);",
+        "SELECT LEFT_SHIFT(1, 2);",
+        "SELECT RIGHT_SHIFT(4, 1);",
+        "SELECT GREATEST(1, 2);",
+        "SELECT LEAST(1, 2);",
+        "SELECT JSON_PATH_EXISTS('{\"a\":1}', '$.a');",
+        "SELECT JSON_ARRAY(1, 2);",
+        "SELECT JSON_OBJECT('a': 1);",
+        "SELECT CURRENT_TIMEZONE_ID();",
+        "SELECT REGEXP_LIKE('a', 'a');",
+        "SELECT EDIT_DISTANCE('a', 'b');",
+        "SELECT UNISTR(N'A');",
+        "SELECT JSON_CONTAINS('{\"a\":1}', 1, '$.a');",
+        "SELECT VECTOR_DISTANCE('cosine', '[1]', '[1]');",
+        "SELECT CURRENT_DATE;",
+        "SELECT CURRENT_TIME;",
+    ] {
+        assert_eq!(err_number(&e19, sql), 195, "expected Msg 195 for {sql}");
+    }
+    assert_eq!(err_number(&e19, "SELECT ISJSON('{}', 'OBJECT');"), 174);
+    assert_eq!(err_number(&e19, "SELECT LTRIM('xxa', 'x');"), 174);
+    assert_eq!(err_number(&e19, "SELECT RTRIM('axx', 'x');"), 174);
+    assert_eq!(err_number(&e19, "SELECT * FROM GENERATE_SERIES(1, 3);"), 208);
+    assert_eq!(
+        err_number(&e19, "SELECT * FROM STRING_SPLIT('a,b', ',', 1);"),
+        8144
+    );
+    // 2019-supported forms still succeed.
+    assert_eq!(query(&e19, "SELECT ISJSON('{}');").rows[0][0], Value::Int(1));
+    assert_eq!(
+        query(&e19, "SELECT LTRIM('  a');").rows[0][0],
+        Value::VarChar("a".into())
+    );
+    assert_eq!(
+        query(&e19, "SELECT * FROM STRING_SPLIT('a,b', ',');").rows.len(),
+        2
+    );
+
+    // Default engine is Sql2022: 2022 features pass, 2025-only built-ins raise Msg 195.
+    let e22 = Engine::new();
+    assert_eq!(e22.sql_version(), SqlServerVersion::Sql2022);
+    assert_eq!(query(&e22, "SELECT GREATEST(1, 5, 2);").rows[0][0], Value::Int(5));
+    assert_eq!(
+        query(&e22, "SELECT * FROM GENERATE_SERIES(1, 3);").rows.len(),
+        3
+    );
+    assert_eq!(
+        query(&e22, "SELECT ISJSON('{}', 'OBJECT');").rows[0][0],
+        Value::Int(1)
+    );
+    assert_eq!(
+        query(&e22, "SELECT * FROM STRING_SPLIT('a,b', ',', 1);").rows.len(),
+        2
+    );
+    assert_eq!(err_number(&e22, "SELECT REGEXP_LIKE('a', 'a');"), 195);
+    assert_eq!(err_number(&e22, "SELECT EDIT_DISTANCE('a', 'b');"), 195);
+    assert_eq!(err_number(&e22, "SELECT UNISTR(N'A');"), 195);
+    assert_eq!(err_number(&e22, "SELECT JSON_CONTAINS('{\"a\":1}', 1, '$.a');"), 195);
+    assert_eq!(err_number(&e22, "SELECT VECTOR_DISTANCE('cosine', '[1]', '[1]');"), 195);
+
+    // Sql2025 enables everything.
+    let e25 = Engine::with_version(SqlServerVersion::Sql2025);
+    assert_eq!(
+        query(&e25, "SELECT REGEXP_LIKE('abc', '^a');").rows[0][0],
+        Value::Bit(true)
+    );
+    assert_eq!(
+        query(&e25, "SELECT EDIT_DISTANCE('abc', 'abd');").rows[0][0],
+        Value::Int(1)
+    );
+}

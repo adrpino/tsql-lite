@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PROFILE="${WASM_PROFILE:-release}"
+PROFILE="${WASM_PROFILE:-release-wasm}"
 cd "${REPO_ROOT}"
 
 WB_VER="$(awk '/^name = "wasm-bindgen"$/{f=1; next} f && /^version =/{gsub(/"/,"",$3); print $3; exit}' Cargo.lock)"

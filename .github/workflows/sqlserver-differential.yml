@@ -53,7 +53,8 @@ jobs:
             --test cast_convert_differential_matrix \
             --test negative_grammar_ddl_differential_matrix \
             --test dml_query_fuzz_differential \
-            --test adversarial_fuzz_v2_differential
+            --test adversarial_fuzz_v2_differential \
+            --test sqlserver_differential
 
       - name: Wait for SQL Server readiness
         run: |
@@ -98,6 +99,12 @@ jobs:
         run: |
           cargo test -p tsql-lite-core \
             --test adversarial_fuzz_v2_differential \
+            -- --ignored --nocapture
+
+      - name: Live CDC differential parity (SQL Server 2019 sp_cdc_scan)
+        run: |
+          cargo test -p tsql-lite-core \
+            --test sqlserver_differential live_sqlserver_cdc_differential_parity \
             -- --ignored --nocapture
 
       - name: Stop SQL Server container

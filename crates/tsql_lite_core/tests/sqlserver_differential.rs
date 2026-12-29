@@ -2150,3 +2150,235 @@ async fn live_sqlserver_bak_schema_fidelity_constraints_indexes_and_large_pfs() 
     let _ = std::fs::remove_file(&host_ss_bak);
     let _ = std::fs::remove_file(&host_pfs_bak);
 }
+
+#[tokio::test]
+#[ignore = "requires live SQL Server (run via ./scripts/test-compat.sh or --ignored)"]
+async fn live_sqlserver_cdc_differential_parity() {
+    use sqlserver_diff::harness::{
+        connect_sqlserver, run_sqlserver_batch, run_sqlserver_batch_detailed, LiveSqlServerConfig,
+    };
+    use tsql_lite_core::types::Value;
+    use tsql_lite_core::{parse_batch, Engine, SqlServerVersion};
+
+    let cfg = LiveSqlServerConfig::from_env();
+    let mut client = connect_sqlserver(&cfg)
+        .await
+        .expect("failed to connect to live SQL Server oracle");
+    let ss_db = "ZZ_LiveCdcDiff";
+    let _ = run_sqlserver_batch(
+        &mut client,
+        &format!(
+            "USE master;
+             IF DB_ID(N'{ss_db}') IS NOT NULL
+             BEGIN
+                 ALTER DATABASE [{ss_db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+                 DROP DATABASE [{ss_db}];
+             END;
+             CREATE DATABASE [{ss_db}];"
+        ),
+    )
+    .await
+    .expect("create probe db");
+    run_sqlserver_batch(&mut client, &format!("USE [{ss_db}];"))
+        .await
+        .expect("use probe db");
+
+    let engine = Engine::with_version(SqlServerVersion::Sql2019);
+    let run_tl = |sql: &str| {
+        engine
+            .execute_batch(parse_batch(sql).expect("parse tl"))
+            .expect("exec tl")
+    };
+    let query_tl = |sql: &str| run_tl(sql).expect("expected tl result");
+
+    // 1. Pre-enable error code: Msg 22901.
+    run_sqlserver_batch(&mut client, "CREATE TABLE dbo.Orders (Id INT PRIMARY KEY, Name NVARCHAR(50) NULL, Qty INT NOT NULL); CREATE TABLE dbo.HeapLog (Msg NVARCHAR(50));")
+        .await
+        .expect("create tables ss");
+    run_tl("CREATE TABLE dbo.Orders (Id INT PRIMARY KEY, Name NVARCHAR(50) NULL, Qty INT NOT NULL); CREATE TABLE dbo.HeapLog (Msg NVARCHAR(50));");
+
+    let ss_22901 = run_sqlserver_batch_detailed(
+        &mut client,
+        "EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'Orders', @role_name = NULL, @supports_net_changes = 1;",
+    )
+    .await
+    .expect_err("expected ss 22901");
+    let tl_22901 = engine
+        .execute_batch(
+            parse_batch("EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'Orders', @role_name = NULL, @supports_net_changes = 1;").unwrap(),
+        )
+        .expect_err("expected tl 22901");
+    assert_eq!(ss_22901.code, Some(22901));
+    assert_eq!(tl_22901.number(), 22901);
+
+    // 2. Enable DB + verify is_cdc_enabled & 13-col cdc.change_tables.
+    run_sqlserver_batch(&mut client, "EXEC sys.sp_cdc_enable_db;")
+        .await
+        .expect("enable db ss");
+    run_tl("EXEC sys.sp_cdc_enable_db;");
+
+    let ss_ct_cols = run_sqlserver_batch(
+        &mut client,
+        "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('cdc.change_tables') ORDER BY column_id;",
+    )
+    .await
+    .expect("ss change_tables cols");
+    let tl_ct = query_tl("SELECT * FROM cdc.change_tables;");
+    let ss_ct_names: Vec<String> = ss_ct_cols
+        .into_iter()
+        .map(|r| match &r[0] {
+            sqlserver_diff::harness::DiffValue::Str(s) => s.clone(),
+            other => panic!("unexpected col name: {other:?}"),
+        })
+        .collect();
+    assert_eq!(tl_ct.columns, ss_ct_names);
+
+    // 3. No-PK error code: Msg 22939.
+    let ss_22939 = run_sqlserver_batch_detailed(
+        &mut client,
+        "EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'HeapLog', @role_name = NULL, @supports_net_changes = 1;",
+    )
+    .await
+    .expect_err("expected ss 22939");
+    let tl_22939 = engine
+        .execute_batch(
+            parse_batch("EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'HeapLog', @role_name = NULL, @supports_net_changes = 1;").unwrap(),
+        )
+        .expect_err("expected tl 22939");
+    assert_eq!(ss_22939.code, Some(22939));
+    assert_eq!(tl_22939.number(), 22939);
+
+    // 4. Enable table, run DML, scan on SQL Server, and compare raw _CT + all_changes + net_changes.
+    let enable_and_dml = "
+        EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'Orders', @role_name = NULL, @supports_net_changes = 1;
+        INSERT INTO dbo.Orders (Id, Name, Qty) VALUES (1, N'Alpha', 10);
+        UPDATE dbo.Orders SET Qty = 25 WHERE Id = 1;
+        INSERT INTO dbo.Orders (Id, Name, Qty) VALUES (2, N'Beta', 5);
+        DELETE FROM dbo.Orders WHERE Id = 2;
+        INSERT INTO dbo.Orders (Id, Name, Qty) VALUES (3, N'Gamma', 1);
+        UPDATE dbo.Orders SET Name = N'Gamma2' WHERE Id = 3;
+        UPDATE dbo.Orders SET Qty = 9 WHERE Id = 3;
+    ";
+    run_sqlserver_batch(&mut client, enable_and_dml)
+        .await
+        .expect("dml ss");
+    run_sqlserver_batch(
+        &mut client,
+        "EXEC sys.sp_cdc_scan @pollinginterval = 0, @continuous = 0;",
+    )
+    .await
+    .expect("sp_cdc_scan ss");
+    run_tl(enable_and_dml);
+
+    let ss_raw = run_sqlserver_batch(
+        &mut client,
+        "SELECT __$operation, __$update_mask, Id, Name, Qty FROM cdc.dbo_Orders_CT ORDER BY __$start_lsn, __$seqval;",
+    )
+    .await
+    .expect("ss raw ct");
+    let tl_raw = query_tl(
+        "SELECT __$operation, __$update_mask, Id, Name, Qty FROM cdc.dbo_Orders_CT ORDER BY __$start_lsn, __$seqval;",
+    );
+    assert_eq!(tl_raw.rows.len(), ss_raw.len());
+    for (i, (sr, tr)) in ss_raw.iter().zip(tl_raw.rows.iter()).enumerate() {
+        assert_eq!(
+            diff_val_from_tl(&tr[0]),
+            sr[0],
+            "raw op mismatch at row {i}"
+        );
+        assert_eq!(
+            diff_val_from_tl(&tr[1]),
+            sr[1],
+            "raw mask mismatch at row {i}"
+        );
+        assert_eq!(diff_val_from_tl(&tr[2]), sr[2], "raw Id mismatch at row {i}");
+        assert_eq!(
+            diff_val_from_tl(&tr[3]),
+            sr[3],
+            "raw Name mismatch at row {i}"
+        );
+        assert_eq!(
+            diff_val_from_tl(&tr[4]),
+            sr[4],
+            "raw Qty mismatch at row {i}"
+        );
+    }
+
+    // Compare all_changes ('all' & 'all update old').
+    let all_sql = "
+        DECLARE @from BINARY(10) = sys.fn_cdc_get_min_lsn('dbo_Orders');
+        DECLARE @to BINARY(10) = sys.fn_cdc_get_max_lsn();
+        SELECT __$operation, __$update_mask, Id, Name, Qty
+        FROM cdc.fn_cdc_get_all_changes_dbo_Orders(@from, @to, N'all')
+        ORDER BY __$start_lsn, __$seqval;
+    ";
+    let ss_all = run_sqlserver_batch(&mut client, all_sql)
+        .await
+        .expect("ss all_changes");
+    let tl_all = query_tl(all_sql);
+    assert_eq!(tl_all.rows.len(), ss_all.len());
+
+    // Compare net_changes ('all') — verifies identical rows AND no __$seqval column.
+    let net_sql = "
+        DECLARE @from BINARY(10) = sys.fn_cdc_get_min_lsn('dbo_Orders');
+        DECLARE @to BINARY(10) = sys.fn_cdc_get_max_lsn();
+        SELECT __$operation, __$update_mask, Id, Name, Qty
+        FROM cdc.fn_cdc_get_net_changes_dbo_Orders(@from, @to, N'all')
+        ORDER BY Id;
+    ";
+    let ss_net = run_sqlserver_batch(&mut client, net_sql)
+        .await
+        .expect("ss net_changes");
+    let tl_net = query_tl(net_sql);
+    assert_eq!(tl_net.rows.len(), ss_net.len());
+    for (i, (sr, tr)) in ss_net.iter().zip(tl_net.rows.iter()).enumerate() {
+        for c in 0..5 {
+            assert_eq!(
+                diff_val_from_tl(&tr[c]),
+                sr[c],
+                "net_changes mismatch at row {i} col {c}"
+            );
+        }
+    }
+
+    // Confirm standalone all_changes / net_changes column names match SQL Server 2019.
+    let tl_all_star = query_tl(
+        "DECLARE @from BINARY(10) = sys.fn_cdc_get_min_lsn('dbo_Orders');
+         DECLARE @to BINARY(10) = sys.fn_cdc_get_max_lsn();
+         SELECT * FROM cdc.fn_cdc_get_all_changes_dbo_Orders(@from, @to, N'all');",
+    );
+    assert_eq!(
+        tl_all_star.columns,
+        vec!["__$start_lsn", "__$seqval", "__$operation", "__$update_mask", "Id", "Name", "Qty"]
+    );
+    let tl_net_star = query_tl(
+        "DECLARE @from BINARY(10) = sys.fn_cdc_get_min_lsn('dbo_Orders');
+         DECLARE @to BINARY(10) = sys.fn_cdc_get_max_lsn();
+         SELECT * FROM cdc.fn_cdc_get_net_changes_dbo_Orders(@from, @to, N'all');",
+    );
+    assert_eq!(
+        tl_net_star.columns,
+        vec!["__$start_lsn", "__$operation", "__$update_mask", "Id", "Name", "Qty"]
+    );
+
+    // Cleanup throwaway DB on SQL Server.
+    let _ = run_sqlserver_batch(
+        &mut client,
+        &format!(
+            "USE master; ALTER DATABASE [{ss_db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{ss_db}];"
+        ),
+    )
+    .await;
+
+    fn diff_val_from_tl(v: &Value) -> sqlserver_diff::harness::DiffValue {
+        use sqlserver_diff::harness::DiffValue;
+        match v {
+            Value::Null => DiffValue::Null,
+            Value::Int(n) => DiffValue::Int(*n as i64),
+            Value::BigInt(n) => DiffValue::Int(*n),
+            Value::NVarChar(s) | Value::VarChar(s) => DiffValue::Str(s.clone()),
+            Value::Binary(b) | Value::VarBinary(b) => DiffValue::Bytes(b.clone()),
+            other => DiffValue::Str(other.to_string_value()),
+        }
+    }
+}

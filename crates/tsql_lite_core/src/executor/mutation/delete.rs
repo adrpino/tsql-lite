@@ -301,6 +301,8 @@ impl<'a> MutationExecutor<'a> {
             .get_temporal_config(table_id)
             .is_some_and(|c| c.system_versioning);
         let mut rows_to_archive = Vec::new();
+        let has_cdc = crate::executor::cdc::is_table_tracked_by_cdc(self.catalog, &table);
+        let mut rows_for_cdc = Vec::new();
         let mut deleted_rows_for_fk = Vec::new();
         let mut deleted_values_by_idx: HashMap<usize, Vec<Value>> = HashMap::new();
         let rowcount_limit = rowcount_limit(ctx);
@@ -337,6 +339,9 @@ impl<'a> MutationExecutor<'a> {
                 }
                 if is_temporal {
                     rows_to_archive.push(stored_row.clone());
+                }
+                if has_cdc {
+                    rows_for_cdc.push(stored_row.clone());
                 }
                 if collect_rows {
                     deleted_rows_for_output.push(stored_row.clone());
@@ -378,6 +383,9 @@ impl<'a> MutationExecutor<'a> {
                 self.storage,
                 self.clock,
             )?;
+        }
+        for cdc_row in &rows_for_cdc {
+            crate::executor::cdc::capture_delete(self.catalog, self.storage, &table, cdc_row)?;
         }
         ctx.set_last_rowcount(deleted_count);
 

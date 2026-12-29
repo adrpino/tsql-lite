@@ -323,10 +323,12 @@ impl<'a> MutationExecutor<'a> {
             }
 
             if !collect_rows && table_indexes.is_empty() && !has_dirty {
+                crate::executor::cdc::capture_insert(self.catalog, self.storage, table, &row)?;
                 self.storage.insert_row(table_id, row)?;
                 continue;
             }
 
+            crate::executor::cdc::capture_insert(self.catalog, self.storage, table, &row)?;
             self.storage.insert_row(table_id, row.clone())?;
             let row_index = next_row_index;
             next_row_index += 1;

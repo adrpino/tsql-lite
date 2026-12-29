@@ -113,8 +113,12 @@ pub(crate) fn eval_function(
         );
     }
 
+    let builtin_lookup_key = upper_str
+        .strip_prefix("SYS.")
+        .filter(|s| s.starts_with("FN_CDC_"))
+        .unwrap_or(upper_str);
     // Check built-in functions first
-    if let Some((handler, min_version)) = lookup_builtin_entry(upper_str) {
+    if let Some((handler, min_version)) = lookup_builtin_entry(builtin_lookup_key) {
         if ctx.sql_version() < min_version {
             return Err(if upper_str == "__TRIM_COMMA" {
                 DbError::Custom {

@@ -636,6 +636,13 @@ impl<'a> MutationExecutor<'a> {
                 self.storage,
                 self.clock,
             )?;
+            crate::executor::cdc::capture_update(
+                self.catalog,
+                self.storage,
+                &table,
+                &stored_row,
+                &new_row,
+            )?;
             self.storage.update_row(table_id, idx, new_row.clone())?;
 
             if !table_indexes.is_empty() {

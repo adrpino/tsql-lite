@@ -49,6 +49,10 @@ pub(super) fn bind_builtin_tvf(
         return bind_fn_listextendedproperty(catalog, storage, clock, tref, ctx, name);
     }
 
+    if upper.starts_with("FN_CDC_GET_ALL_CHANGES_") || upper.starts_with("FN_CDC_GET_NET_CHANGES_") {
+        return bind_cdc_changes_tvf(catalog, storage, clock, tref, ctx, name);
+    }
+
     if upper.starts_with("DM_OS_VOLUME_STATS(") {
         return bind_dm_os_volume_stats(catalog, storage, clock, tref, ctx, name);
     }
@@ -1895,4 +1899,83 @@ fn bind_generate_series(
         alias: std::sync::Arc::from(tref.alias.as_deref().unwrap_or("GENERATE_SERIES")),
         virtual_rows: Some(crate::executor::model::wrap_virtual_rows(rows)),
     }))
+}
+
+fn bind_cdc_changes_tvf(
+    catalog: &dyn Catalog,
+    storage: &dyn Storage,
+    clock: &dyn Clock,
+    tref: &TableRef,
+    ctx: &mut ExecutionContext,
+    name: &str,
+) -> Result<Option<BoundTable>, DbError> {
+    let open_idx = name
+        .find('(')
+        .ok_or_else(|| DbError::Parse(format!("Invalid CDC TVF call '{}'", name)))?;
+    if !name.ends_with(')') {
+        return Err(DbError::Parse(format!("Invalid CDC TVF call '{}'", name)));
+    }
+    let fn_name = &name[..open_idx];
+    let fn_upper = fn_name.to_ascii_uppercase();
+    let (is_net, capture_instance) = if let Some(rest) = fn_upper.strip_prefix("FN_CDC_GET_ALL_CHANGES_") {
+        let len = fn_name.len() - rest.len();
+        (false, &fn_name[len..])
+    } else if let Some(rest) = fn_upper.strip_prefix("FN_CDC_GET_NET_CHANGES_") {
+        let len = fn_name.len() - rest.len();
+        (true, &fn_name[len..])
+    } else {
+        return Ok(None);
+    };
+
+    let inner = &name[open_idx + 1..name.len() - 1];
+    let parts = crate::parser::utils::split_csv_top_level(inner);
+    if parts.len() != 3 {
+        return Err(DbError::Execution(format!(
+            "{} expects 3 arguments (from_lsn, to_lsn, row_filter_option)",
+            fn_name
+        )));
+    }
+    let from_expr = parse_expr_subquery_aware(&parts[0])?;
+    let to_expr = parse_expr_subquery_aware(&parts[1])?;
+    let filter_expr = parse_expr_subquery_aware(&parts[2])?;
+    let from_val = eval_expr(&from_expr, &[], ctx, catalog, storage, clock)?;
+    let to_val = eval_expr(&to_expr, &[], ctx, catalog, storage, clock)?;
+    let filter_val = eval_expr(&filter_expr, &[], ctx, catalog, storage, clock)?;
+    let from_bytes = match from_val {
+        Value::Binary(b) | Value::VarBinary(b) => b,
+        Value::Null => vec![0u8; 10],
+        _ => return Err(DbError::Execution("from_lsn must be binary(10)".into())),
+    };
+    let to_bytes = match to_val {
+        Value::Binary(b) | Value::VarBinary(b) => b,
+        Value::Null => vec![0xFFu8; 10],
+        _ => return Err(DbError::Execution("to_lsn must be binary(10)".into())),
+    };
+    let row_filter = filter_val.to_string_value();
+    let db_name = crate::executor::database_catalog::current_database_name(ctx).to_string();
+    let alias = tref.alias.as_deref().unwrap_or(fn_name);
+    let bound = if is_net {
+        crate::executor::cdc::bind_net_changes_tvf(
+            catalog,
+            storage,
+            &db_name,
+            capture_instance,
+            &from_bytes,
+            &to_bytes,
+            &row_filter,
+            alias,
+        )?
+    } else {
+        crate::executor::cdc::bind_all_changes_tvf(
+            catalog,
+            storage,
+            &db_name,
+            capture_instance,
+            &from_bytes,
+            &to_bytes,
+            &row_filter,
+            alias,
+        )?
+    };
+    Ok(Some(bound))
 }

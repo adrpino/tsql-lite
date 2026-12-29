@@ -235,6 +235,62 @@ const SYSTEM_FUNCTIONS: &[BuiltinScalarFunction] = &[
     builtin!("COL_NAME" => tsql_metadata::eval_col_name),
     builtin!("COL_LENGTH" => tsql_metadata::eval_col_length),
     builtin!("DATABASEPROPERTYEX" => tsql_metadata::eval_databasepropertyex),
+    builtin!("FN_CDC_GET_MIN_LSN" => |args, row, ctx, catalog, storage, clock| {
+        if args.len() != 1 {
+            return Err(DbError::Execution("fn_cdc_get_min_lsn expects 1 argument".into()));
+        }
+        let v = crate::executor::evaluator::eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+        if v.is_null() {
+            return Ok(Value::Binary(vec![0u8; 10]));
+        }
+        let db = crate::executor::database_catalog::current_database_name(ctx);
+        Ok(Value::Binary(crate::executor::cdc::get_min_lsn(
+            catalog,
+            storage,
+            db,
+            &v.to_string_value(),
+        )))
+    }),
+    builtin!("FN_CDC_GET_MAX_LSN" => |args, _row, ctx, catalog, storage, _clock| {
+        if !args.is_empty() {
+            return Err(DbError::Execution("fn_cdc_get_max_lsn expects no arguments".into()));
+        }
+        let db = crate::executor::database_catalog::current_database_name(ctx);
+        Ok(match crate::executor::cdc::get_max_lsn(catalog, storage, db) {
+            Some(lsn) => Value::Binary(lsn),
+            None => Value::Null,
+        })
+    }),
+    builtin!("FN_CDC_INCREMENT_LSN" => |args, row, ctx, catalog, storage, clock| {
+        if args.len() != 1 {
+            return Err(DbError::Execution("fn_cdc_increment_lsn expects 1 argument".into()));
+        }
+        let v = crate::executor::evaluator::eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+        match v {
+            Value::Null => Ok(Value::Null),
+            Value::Binary(b) | Value::VarBinary(b) => {
+                Ok(Value::Binary(crate::executor::cdc::increment_lsn(&b)))
+            }
+            _ => Err(DbError::Execution(
+                "fn_cdc_increment_lsn expects binary(10)".into(),
+            )),
+        }
+    }),
+    builtin!("FN_CDC_DECREMENT_LSN" => |args, row, ctx, catalog, storage, clock| {
+        if args.len() != 1 {
+            return Err(DbError::Execution("fn_cdc_decrement_lsn expects 1 argument".into()));
+        }
+        let v = crate::executor::evaluator::eval_expr(&args[0], row, ctx, catalog, storage, clock)?;
+        match v {
+            Value::Null => Ok(Value::Null),
+            Value::Binary(b) | Value::VarBinary(b) => {
+                Ok(Value::Binary(crate::executor::cdc::decrement_lsn(&b)))
+            }
+            _ => Err(DbError::Execution(
+                "fn_cdc_decrement_lsn expects binary(10)".into(),
+            )),
+        }
+    }),
     builtin!("FILEGROUP_ID" => tsql_metadata::eval_filegroup_id),
     builtin!("FILEGROUP_NAME" => tsql_metadata::eval_filegroup_name),
     builtin!("FILEGROUPPROPERTY" => tsql_metadata::eval_filegroupproperty),

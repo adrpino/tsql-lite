@@ -1,5 +1,5 @@
 pub(crate) mod bitwise;
-mod builtin_registry;
+pub(crate) mod builtin_registry;
 pub(crate) mod datetime;
 pub(crate) mod logic;
 pub(crate) mod math;
@@ -31,7 +31,7 @@ use super::clock::Clock;
 use super::context::ExecutionContext;
 use super::model::ContextTable;
 use super::string_norm::normalize_identifier;
-use builtin_registry::{lookup_builtin_handler, lookup_system_variable};
+use builtin_registry::{lookup_builtin_entry, lookup_system_variable};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_function(
@@ -114,7 +114,24 @@ pub(crate) fn eval_function(
     }
 
     // Check built-in functions first
-    if let Some(handler) = lookup_builtin_handler(upper_str) {
+    if let Some((handler, min_version)) = lookup_builtin_entry(upper_str) {
+        if ctx.sql_version() < min_version {
+            return Err(if upper_str == "__TRIM_COMMA" {
+                DbError::Custom {
+                    class: 15,
+                    number: 174,
+                    message: "The trim function requires 1 argument(s).".into(),
+                }
+            } else if upper_str.starts_with("__TRIM_MODE_") {
+                DbError::Custom {
+                    class: 15,
+                    number: 102,
+                    message: "Incorrect syntax near 'TRIM'.".into(),
+                }
+            } else {
+                crate::version::SqlServerVersion::msg_195(name)
+            });
+        }
         return handler(args, row, ctx, catalog, storage, clock);
     }
 

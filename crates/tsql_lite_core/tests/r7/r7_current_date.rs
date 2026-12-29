@@ -1,6 +1,6 @@
 use chrono::Datelike;
 use tsql_lite_core::types::Value;
-use tsql_lite_core::{parse_sql, Engine};
+use tsql_lite_core::{parse_sql, Engine, SqlServerVersion};
 
 fn query(engine: &mut Engine, sql: &str) -> tsql_lite_core::QueryResult {
     engine
@@ -11,7 +11,7 @@ fn query(engine: &mut Engine, sql: &str) -> tsql_lite_core::QueryResult {
 
 #[test]
 fn test_current_date_returns_date() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT CURRENT_DATE");
     match &result.rows[0][0] {
         Value::Date(d) => {
@@ -25,7 +25,7 @@ fn test_current_date_returns_date() {
 
 #[test]
 fn test_current_date_format() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT CURRENT_DATE");
     let date_str = result.rows[0][0].to_string_value();
     // Should be in YYYY-MM-DD format
@@ -36,14 +36,14 @@ fn test_current_date_format() {
 
 #[test]
 fn test_current_date_not_null() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT CURRENT_DATE");
     assert!(!result.rows[0][0].is_null());
 }
 
 #[test]
 fn test_current_date_in_insert() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     engine
         .execute(parse_sql("CREATE TABLE t (id INT, created DATE)").unwrap())
         .unwrap();

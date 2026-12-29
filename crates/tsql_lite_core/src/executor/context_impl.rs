@@ -40,6 +40,11 @@ impl<F: FnOnce()> Drop for ScopeGuard<F> {
 }
 
 impl<'a> ExecutionContext<'a> {
+    #[inline]
+    pub(crate) fn sql_version(&self) -> crate::version::SqlServerVersion {
+        self.metadata.sql_version
+    }
+
     pub(crate) fn set_last_rowcount(&mut self, count: usize) {
         self.session.variables.insert(
             "@@ROWCOUNT".to_string(),

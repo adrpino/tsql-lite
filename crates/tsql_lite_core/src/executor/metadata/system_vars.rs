@@ -86,11 +86,7 @@ static SYSTEM_VARIABLES: &[SystemVariable] = &[
     },
     SystemVariable {
         name: "@@VERSION",
-        handler: |_| {
-            Value::NVarChar(
-                "Microsoft SQL Server 2022 (RTM) - 16.0.1000.6 (tsql_lite emulator)".into(),
-            )
-        },
+        handler: |ctx| Value::NVarChar(ctx.sql_version().version_string().into()),
     },
     SystemVariable {
         name: "@@OPTIONS",
@@ -125,6 +121,12 @@ static SYSTEM_VARIABLES: &[SystemVariable] = &[
         handler: |_| Value::Int(0x10001009),
     },
 ];
+
+pub(crate) fn registered_system_variable_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = SYSTEM_VARIABLES.iter().map(|v| v.name).collect();
+    names.sort_unstable();
+    names
+}
 
 pub fn is_system_variable_registered(name: &str) -> bool {
     SYSTEM_VARIABLES

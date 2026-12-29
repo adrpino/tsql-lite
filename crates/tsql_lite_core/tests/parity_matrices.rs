@@ -865,6 +865,10 @@ const BUILTIN_NULL_MATRIX: &[(&str, NullSpec)] = &[
     ("EVENTDATA", NullSpec::Exempt),
     ("APPLOCK_MODE", NullSpec::Exempt),
     ("APPLOCK_TEST", NullSpec::Exempt),
+    ("__TRIM_COMMA", NullSpec::Exempt),
+    ("__TRIM_MODE_LTRIM", NullSpec::Exempt),
+    ("__TRIM_MODE_RTRIM", NullSpec::Exempt),
+    ("__TRIM_MODE_TRIM", NullSpec::Exempt),
 ];
 
 #[test]
@@ -883,7 +887,7 @@ fn matrix_01_builtin_scalar_null_propagation_and_registry_completeness() {
     );
 
     // 2. Strict NULL propagation across every classified argument position.
-    let engine = Engine::new();
+    let engine = Engine::with_version(tsql_lite_core::SqlServerVersion::Sql2025);
     let mut failures = Vec::new();
     for (name, spec) in BUILTIN_NULL_MATRIX {
         let NullSpec::Strict {

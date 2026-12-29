@@ -197,7 +197,7 @@ fn datetrunc_date_bucket_binary_checksum_and_compress_decompress() {
 
 #[test]
 fn json_objectagg_json_arrayagg_cume_dist_and_ignore_nulls() {
-    let engine = Engine::new();
+    let engine = Engine::with_version(tsql_lite_core::SqlServerVersion::Sql2025);
     run(
         &engine,
         "CREATE TABLE dbo.Metrics (Grp VARCHAR(10), K VARCHAR(10), V INT, Seq INT);

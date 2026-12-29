@@ -124,6 +124,8 @@ pub struct WindowFunctionExpr {
     pub order_by: Vec<OrderByExpr>,
     pub frame: Option<WindowFrame>,
     pub ignore_nulls: bool,
+    pub has_null_treatment: bool,
+    pub used_named_window: bool,
     pub base_window: Option<String>,
 }
 

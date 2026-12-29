@@ -255,8 +255,10 @@ pub fn init_async_stderr_logger(default_level: LevelFilter) {
         let (tx, rx) = mpsc::channel::<LogMsg>();
         thread::spawn(move || {
             let stderr = std::io::stderr();
-            let mut handle = stderr.lock();
             while let Ok(msg) = rx.recv() {
+                // Acquire stderr only for each write/flush so `eprintln!` on other threads
+                // (e.g. CLI flag validation errors) can never deadlock against `rx.recv()`.
+                let mut handle = stderr.lock();
                 match msg {
                     LogMsg::Line(buf) => {
                         if handle.write_all(&buf).is_err() || handle.flush().is_err() {

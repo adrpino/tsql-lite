@@ -244,6 +244,9 @@ impl Database {
     pub fn new() -> Self {
         Self(DatabaseInner::new())
     }
+    pub fn with_version(version: crate::version::SqlServerVersion) -> Self {
+        Self(DatabaseInner::with_version(version))
+    }
     #[cfg(feature = "checkpoint")]
     pub fn from_checkpoint(payload: &str) -> Result<Self, DbError> {
         DatabaseInner::from_checkpoint(payload).map(Self)
@@ -277,6 +280,12 @@ impl PersistentDatabase {
     pub fn new_persistent(path: &std::path::Path) -> Result<Self, DbError> {
         DatabaseInner::new_persistent(path).map(Self)
     }
+    pub fn new_persistent_with_version(
+        path: &std::path::Path,
+        version: crate::version::SqlServerVersion,
+    ) -> Result<Self, DbError> {
+        DatabaseInner::new_persistent_with_version(path, version).map(Self)
+    }
 }
 
 /// Opaque wrapper around `EngineInner` with in-memory storage.
@@ -296,6 +305,14 @@ impl std::ops::DerefMut for Engine {
 impl Engine {
     pub fn new() -> Self {
         Self(EngineInner::new())
+    }
+
+    pub fn with_version(version: crate::version::SqlServerVersion) -> Self {
+        Self(EngineInner::with_version(version))
+    }
+
+    pub fn sql_version(&self) -> crate::version::SqlServerVersion {
+        self.0.sql_version()
     }
 
     #[cfg(feature = "checkpoint")]

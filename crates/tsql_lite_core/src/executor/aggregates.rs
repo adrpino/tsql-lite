@@ -153,6 +153,31 @@ pub fn sort_group_for_within_group(
     })
 }
 
+pub struct RegisteredAggregate {
+    pub name: &'static str,
+    pub min_version: crate::version::SqlServerVersion,
+}
+
+pub const REGISTERED_AGGREGATES: &[RegisteredAggregate] = &[
+    RegisteredAggregate { name: "COUNT", min_version: crate::version::SqlServerVersion::Sql2019 },
+    RegisteredAggregate { name: "COUNT_BIG", min_version: crate::version::SqlServerVersion::Sql2019 },
+    RegisteredAggregate { name: "SUM", min_version: crate::version::SqlServerVersion::Sql2019 },
+    RegisteredAggregate { name: "AVG", min_version: crate::version::SqlServerVersion::Sql2019 },
+    RegisteredAggregate { name: "MIN", min_version: crate::version::SqlServerVersion::Sql2019 },
+    RegisteredAggregate { name: "MAX", min_version: crate::version::SqlServerVersion::Sql2019 },
+    RegisteredAggregate { name: "STDEV", min_version: crate::version::SqlServerVersion::Sql2019 },
+    RegisteredAggregate { name: "STDEVP", min_version: crate::version::SqlServerVersion::Sql2019 },
+    RegisteredAggregate { name: "VAR", min_version: crate::version::SqlServerVersion::Sql2019 },
+    RegisteredAggregate { name: "VARP", min_version: crate::version::SqlServerVersion::Sql2019 },
+    RegisteredAggregate { name: "CHECKSUM_AGG", min_version: crate::version::SqlServerVersion::Sql2019 },
+    RegisteredAggregate { name: "STRING_AGG", min_version: crate::version::SqlServerVersion::Sql2019 },
+    RegisteredAggregate { name: "APPROX_COUNT_DISTINCT", min_version: crate::version::SqlServerVersion::Sql2019 },
+    RegisteredAggregate { name: "APPROX_PERCENTILE_CONT", min_version: crate::version::SqlServerVersion::Sql2022 },
+    RegisteredAggregate { name: "APPROX_PERCENTILE_DISC", min_version: crate::version::SqlServerVersion::Sql2022 },
+    RegisteredAggregate { name: "JSON_OBJECTAGG", min_version: crate::version::SqlServerVersion::Sql2025 },
+    RegisteredAggregate { name: "JSON_ARRAYAGG", min_version: crate::version::SqlServerVersion::Sql2025 },
+];
+
 pub fn is_aggregate_function(name: &str) -> bool {
     AggregateFn::from_name(name).is_some()
 }
@@ -231,38 +256,76 @@ pub fn dispatch_aggregate(
         AggregateFn::StringAgg => Some(eval_aggregate_string_agg(
             args, group, ctx, catalog, storage, clock,
         )),
-        AggregateFn::JsonObjectAggNull => Some(eval_aggregate_json_objectagg(
-            args, false, group, ctx, catalog, storage, clock,
-        )),
-        AggregateFn::JsonObjectAggAbsent => Some(eval_aggregate_json_objectagg(
-            args, true, group, ctx, catalog, storage, clock,
-        )),
-        AggregateFn::JsonArrayAggAbsent => Some(eval_aggregate_json_arrayagg(
-            args, false, group, ctx, catalog, storage, clock,
-        )),
-        AggregateFn::JsonArrayAggNull => Some(eval_aggregate_json_arrayagg(
-            args, true, group, ctx, catalog, storage, clock,
-        )),
-        AggregateFn::ApproxPercentileCont => Some(eval_aggregate_approx_percentile(
-            args,
-            within_group,
-            true,
-            group,
-            ctx,
-            catalog,
-            storage,
-            clock,
-        )),
-        AggregateFn::ApproxPercentileDisc => Some(eval_aggregate_approx_percentile(
-            args,
-            within_group,
-            false,
-            group,
-            ctx,
-            catalog,
-            storage,
-            clock,
-        )),
+        AggregateFn::JsonObjectAggNull => {
+            if ctx.sql_version() < crate::version::SqlServerVersion::Sql2025 {
+                return Some(Err(crate::version::SqlServerVersion::msg_195("JSON_OBJECTAGG")));
+            }
+            Some(eval_aggregate_json_objectagg(
+                args, false, group, ctx, catalog, storage, clock,
+            ))
+        }
+        AggregateFn::JsonObjectAggAbsent => {
+            if ctx.sql_version() < crate::version::SqlServerVersion::Sql2025 {
+                return Some(Err(crate::version::SqlServerVersion::msg_195("JSON_OBJECTAGG")));
+            }
+            Some(eval_aggregate_json_objectagg(
+                args, true, group, ctx, catalog, storage, clock,
+            ))
+        }
+        AggregateFn::JsonArrayAggAbsent => {
+            if ctx.sql_version() < crate::version::SqlServerVersion::Sql2025 {
+                return Some(Err(crate::version::SqlServerVersion::msg_195("JSON_ARRAYAGG")));
+            }
+            Some(eval_aggregate_json_arrayagg(
+                args, false, group, ctx, catalog, storage, clock,
+            ))
+        }
+        AggregateFn::JsonArrayAggNull => {
+            if ctx.sql_version() < crate::version::SqlServerVersion::Sql2025 {
+                return Some(Err(crate::version::SqlServerVersion::msg_195("JSON_ARRAYAGG")));
+            }
+            Some(eval_aggregate_json_arrayagg(
+                args, true, group, ctx, catalog, storage, clock,
+            ))
+        }
+        AggregateFn::ApproxPercentileCont => {
+            if ctx.sql_version() < crate::version::SqlServerVersion::Sql2022 {
+                return Some(Err(DbError::Custom {
+                    class: 15,
+                    number: 10757,
+                    message: "The function 'APPROX_PERCENTILE_CONT' may not have a WITHIN GROUP clause.".into(),
+                }));
+            }
+            Some(eval_aggregate_approx_percentile(
+                args,
+                within_group,
+                true,
+                group,
+                ctx,
+                catalog,
+                storage,
+                clock,
+            ))
+        }
+        AggregateFn::ApproxPercentileDisc => {
+            if ctx.sql_version() < crate::version::SqlServerVersion::Sql2022 {
+                return Some(Err(DbError::Custom {
+                    class: 15,
+                    number: 10757,
+                    message: "The function 'APPROX_PERCENTILE_DISC' may not have a WITHIN GROUP clause.".into(),
+                }));
+            }
+            Some(eval_aggregate_approx_percentile(
+                args,
+                within_group,
+                false,
+                group,
+                ctx,
+                catalog,
+                storage,
+                clock,
+            ))
+        }
     }
 }
 

@@ -476,6 +476,7 @@ pub struct SharedState<C, S> {
     pub(crate) next_session_id: std::sync::atomic::AtomicU64,
     pub(crate) dirty_buffer: std::sync::Arc<parking_lot::Mutex<super::dirty_buffer::DirtyBuffer>>,
     pub(crate) app_locks: super::applock::SharedAppLocks,
+    pub(crate) sql_version: crate::version::SqlServerVersion,
 }
 
 impl<C, S> SharedState<C, S> {
@@ -513,6 +514,7 @@ where
                 super::dirty_buffer::DirtyBuffer::new(),
             )),
             app_locks: super::applock::SharedAppLocks::new(),
+            sql_version: crate::version::SqlServerVersion::default(),
         }
     }
 }

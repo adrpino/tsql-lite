@@ -5,8 +5,12 @@ pub mod executor;
 pub mod parser;
 pub mod storage;
 pub mod types;
+pub mod version;
+#[doc(hidden)]
+pub mod version_matrix;
 
 pub use error::{DbError, ErrorClass, StmtOutcome, StmtResult};
+pub use version::SqlServerVersion;
 pub use executor::database::RandomSeed;
 #[cfg(feature = "checkpoint")]
 pub use executor::database::CheckpointManager;

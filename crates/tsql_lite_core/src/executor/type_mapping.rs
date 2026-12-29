@@ -2,6 +2,29 @@
 use crate::catalog::Catalog;
 use crate::types::DataType;
 
+pub(crate) fn check_type_spec_version(
+    spec: &DataTypeSpec,
+    version: crate::version::SqlServerVersion,
+    is_cast: bool,
+) -> Result<(), crate::error::DbError> {
+    if matches!(spec, DataTypeSpec::Vector(_)) && version < crate::version::SqlServerVersion::Sql2025
+    {
+        if is_cast {
+            return Err(crate::error::DbError::Custom {
+                class: 16,
+                number: 243,
+                message: "Type VECTOR is not a defined system type.".into(),
+            });
+        }
+        return Err(crate::error::DbError::Custom {
+            class: 16,
+            number: 2715,
+            message: "Column, parameter, or variable #1: Cannot find data type VECTOR.".into(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn data_type_spec_to_runtime(spec: &DataTypeSpec) -> DataType {
     match spec {
         DataTypeSpec::Bit => DataType::Bit,

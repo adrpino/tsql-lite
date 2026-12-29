@@ -832,11 +832,11 @@ fn parse_identifier_or_function(parser: &mut Parser, name: String) -> ParseResul
                         && !matches!(next, Token::RParen | Token::Comma) =>
                 {
                     if id.eq_ignore_ascii_case("LEADING") {
-                        Some("LTRIM")
+                        Some("__TRIM_MODE_LTRIM")
                     } else if id.eq_ignore_ascii_case("TRAILING") {
-                        Some("RTRIM")
+                        Some("__TRIM_MODE_RTRIM")
                     } else {
-                        Some("TRIM")
+                        Some("__TRIM_MODE_TRIM")
                     }
                 }
                 _ => None,
@@ -887,8 +887,13 @@ fn parse_identifier_or_function(parser: &mut Parser, name: String) -> ParseResul
                     args.push(parse_expr(parser)?);
                 }
                 parser.expect_rparen()?;
+                let fn_name = if args.len() > 1 {
+                    "__TRIM_COMMA"
+                } else {
+                    "TRIM"
+                };
                 let call_expr = Expr::FunctionCall {
-                    name: "TRIM".to_string(),
+                    name: fn_name.to_string(),
                     args,
                     within_group: None,
                 };
@@ -953,21 +958,24 @@ fn parse_identifier_or_function(parser: &mut Parser, name: String) -> ParseResul
             None
         };
         let mut ignore_nulls = false;
+        let mut has_null_treatment = false;
         if matches!(parser.peek(), Some(Token::Identifier(id)) if id.eq_ignore_ascii_case("IGNORE"))
             && matches!(parser.peek_at(1), Some(Token::Identifier(id)) if id.eq_ignore_ascii_case("NULLS"))
         {
             let _ = parser.next();
             let _ = parser.next();
             ignore_nulls = true;
+            has_null_treatment = true;
         } else if matches!(parser.peek(), Some(Token::Identifier(id)) if id.eq_ignore_ascii_case("RESPECT"))
             && matches!(parser.peek_at(1), Some(Token::Identifier(id)) if id.eq_ignore_ascii_case("NULLS"))
         {
             let _ = parser.next();
             let _ = parser.next();
             ignore_nulls = false;
+            has_null_treatment = true;
         }
         if parser.at_keyword(Keyword::Over) {
-            return parse_window_over(parser, function_name, args, ignore_nulls);
+            return parse_window_over(parser, function_name, args, ignore_nulls, has_null_treatment);
         }
         let call_expr = Expr::FunctionCall {
             name: function_name,

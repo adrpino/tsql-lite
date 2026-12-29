@@ -456,8 +456,24 @@ impl<'a> WindowExecutor<'a> {
             func,
             args,
             ignore_nulls,
+            has_null_treatment,
+            used_named_window,
             ..
         } = wf;
+        if *used_named_window && ctx.sql_version() < crate::version::SqlServerVersion::Sql2022 {
+            return Err(DbError::Custom {
+                class: 15,
+                number: 102,
+                message: "Incorrect syntax near 'WINDOW'.".into(),
+            });
+        }
+        if *has_null_treatment && ctx.sql_version() < crate::version::SqlServerVersion::Sql2022 {
+            return Err(DbError::Custom {
+                class: 15,
+                number: 10753,
+                message: "The IGNORE/RESPECT NULLS clause requires SQL Server 2022 or later.".into(),
+            });
+        }
         let ignore_nulls = *ignore_nulls;
 
         match func {

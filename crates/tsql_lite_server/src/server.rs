@@ -21,7 +21,7 @@ impl TdsServer {
         let data_dir = config.resolved_data_dir();
         Self {
             db: Arc::new(
-                PersistentDatabase::new_persistent(&data_dir)
+                PersistentDatabase::new_persistent_with_version(&data_dir, config.sql_version)
                     .expect("failed to initialize persistent database"),
             ),
             config: Arc::new(config),

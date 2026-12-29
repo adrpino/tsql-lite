@@ -58,6 +58,13 @@ pub(super) fn bind_builtin_tvf(
     }
 
     if upper.starts_with("GENERATE_SERIES(") {
+        if ctx.sql_version() < crate::version::SqlServerVersion::Sql2022 {
+            return Err(DbError::Custom {
+                class: 16,
+                number: 208,
+                message: "Invalid object name 'GENERATE_SERIES'.".into(),
+            });
+        }
         return bind_generate_series(catalog, storage, clock, tref, ctx, name);
     }
 
@@ -77,6 +84,13 @@ pub(super) fn bind_builtin_tvf(
         return Err(DbError::Parse(
             "STRING_SPLIT requires 2 or 3 arguments".into(),
         ));
+    }
+    if parts.len() == 3 && ctx.sql_version() < crate::version::SqlServerVersion::Sql2022 {
+        return Err(DbError::Custom {
+            class: 16,
+            number: 8144,
+            message: "Procedure or function STRING_SPLIT has too many arguments specified.".into(),
+        });
     }
 
     let string_expr = parse_expr_subquery_aware(&parts[0])?;

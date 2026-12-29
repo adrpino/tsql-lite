@@ -97,10 +97,13 @@ fn sql_variant_max_length(val: &Value, expr: &Expr) -> i32 {
     }
 }
 
+use crate::version::SqlServerVersion;
+
 #[derive(Clone, Copy)]
 struct BuiltinScalarFunction {
     name: &'static str,
     handler: ScalarHandler,
+    min_version: SqlServerVersion,
 }
 
 macro_rules! builtin {
@@ -108,6 +111,14 @@ macro_rules! builtin {
         BuiltinScalarFunction {
             name: $name,
             handler: $handler,
+            min_version: SqlServerVersion::Sql2019,
+        }
+    };
+    ($min_version:expr, $name:literal => $handler:expr) => {
+        BuiltinScalarFunction {
+            name: $name,
+            handler: $handler,
+            min_version: $min_version,
         }
     };
 }
@@ -621,8 +632,8 @@ const SYSTEM_FUNCTIONS: &[BuiltinScalarFunction] = &[
 const DATETIME_FUNCTIONS: &[BuiltinScalarFunction] = &[
     builtin!("GETDATE" => datetime::eval_getdate),
     builtin!("CURRENT_TIMESTAMP" => datetime::eval_current_timestamp),
-    builtin!("CURRENT_DATE" => datetime::eval_current_date),
-    builtin!("CURRENT_TIME" => datetime::eval_current_time),
+    builtin!(SqlServerVersion::Sql2025, "CURRENT_DATE" => datetime::eval_current_date),
+    builtin!(SqlServerVersion::Sql2025, "CURRENT_TIME" => datetime::eval_current_time),
     builtin!("GETUTCDATE" => datetime::eval_getutcdate),
     builtin!("SYSDATETIME" => datetime::eval_sysdatetime),
     builtin!("SYSUTCDATETIME" => datetime::eval_sysutcdatetime),
@@ -634,8 +645,8 @@ const DATETIME_FUNCTIONS: &[BuiltinScalarFunction] = &[
     builtin!("DATEDIFF" => datetime::eval_datediff),
     builtin!("DATEDIFF_BIG" => datetime::eval_datediff_big),
     builtin!("DATEADD" => datetime::eval_dateadd),
-    builtin!("DATETRUNC" => datetime::eval_datetrunc),
-    builtin!("DATE_BUCKET" => datetime::eval_date_bucket),
+    builtin!(SqlServerVersion::Sql2022, "DATETRUNC" => datetime::eval_datetrunc),
+    builtin!(SqlServerVersion::Sql2022, "DATE_BUCKET" => datetime::eval_date_bucket),
     builtin!("EOMONTH" => datetime::eval_eomonth),
     builtin!("DATEFROMPARTS" => datetime::eval_datefromparts),
     builtin!("TIMEFROMPARTS" => datetime::eval_timefromparts),
@@ -644,7 +655,7 @@ const DATETIME_FUNCTIONS: &[BuiltinScalarFunction] = &[
     builtin!("DATETIME2FROMPARTS" => datetime::eval_datetime2fromparts),
     builtin!("DATETIMEOFFSETFROMPARTS" => datetime::eval_datetimeoffsetfromparts),
     builtin!("CURRENT_TIMEZONE" => datetime::eval_current_timezone),
-    builtin!("CURRENT_TIMEZONE_ID" => datetime::eval_current_timezone_id),
+    builtin!(SqlServerVersion::Sql2022, "CURRENT_TIMEZONE_ID" => datetime::eval_current_timezone_id),
     builtin!("ISDATE" => datetime::eval_isdate),
     builtin!("YEAR" => datetime::eval_year),
     builtin!("MONTH" => datetime::eval_month),
@@ -658,19 +669,73 @@ const STRING_FUNCTIONS: &[BuiltinScalarFunction] = &[
     builtin!("UPPER" => string::eval_upper),
     builtin!("LOWER" => string::eval_lower),
     builtin!("LTRIM" => |args, row, ctx, catalog, storage, clock| {
+        if args.len() > 1 && ctx.sql_version() < SqlServerVersion::Sql2022 {
+            return Err(DbError::Custom {
+                class: 15,
+                number: 174,
+                message: "The ltrim function requires 1 argument(s).".into(),
+            });
+        }
         string::eval_trim(args, row, ctx, catalog, storage, clock, true, false)
     }),
     builtin!("RTRIM" => |args, row, ctx, catalog, storage, clock| {
+        if args.len() > 1 && ctx.sql_version() < SqlServerVersion::Sql2022 {
+            return Err(DbError::Custom {
+                class: 15,
+                number: 174,
+                message: "The rtrim function requires 1 argument(s).".into(),
+            });
+        }
         string::eval_trim(args, row, ctx, catalog, storage, clock, false, true)
     }),
     builtin!("TRIM" => |args, row, ctx, catalog, storage, clock| {
+        string::eval_trim(args, row, ctx, catalog, storage, clock, true, true)
+    }),
+    builtin!("__TRIM_COMMA" => |args, row, ctx, catalog, storage, clock| {
+        if ctx.sql_version() < SqlServerVersion::Sql2022 {
+            return Err(DbError::Custom {
+                class: 15,
+                number: 174,
+                message: "The trim function requires 1 argument(s).".into(),
+            });
+        }
+        string::eval_trim(args, row, ctx, catalog, storage, clock, true, true)
+    }),
+    builtin!("__TRIM_MODE_LTRIM" => |args, row, ctx, catalog, storage, clock| {
+        if ctx.sql_version() < SqlServerVersion::Sql2022 {
+            return Err(DbError::Custom {
+                class: 15,
+                number: 102,
+                message: "Incorrect syntax near 'LEADING'.".into(),
+            });
+        }
+        string::eval_trim(args, row, ctx, catalog, storage, clock, true, false)
+    }),
+    builtin!("__TRIM_MODE_RTRIM" => |args, row, ctx, catalog, storage, clock| {
+        if ctx.sql_version() < SqlServerVersion::Sql2022 {
+            return Err(DbError::Custom {
+                class: 15,
+                number: 102,
+                message: "Incorrect syntax near 'TRAILING'.".into(),
+            });
+        }
+        string::eval_trim(args, row, ctx, catalog, storage, clock, false, true)
+    }),
+    builtin!("__TRIM_MODE_TRIM" => |args, row, ctx, catalog, storage, clock| {
+        if ctx.sql_version() < SqlServerVersion::Sql2022 {
+            return Err(DbError::Custom {
+                class: 15,
+                number: 102,
+                message: "Incorrect syntax near 'BOTH'.".into(),
+            });
+        }
         string::eval_trim(args, row, ctx, catalog, storage, clock, true, true)
     }),
     builtin!("REPLACE" => string::eval_replace),
     builtin!("LEFT" => string::eval_left),
     builtin!("RIGHT" => string::eval_right),
     builtin!("CHARINDEX" => string::eval_charindex),
-    builtin!("UNISTR" => string::eval_unistr),
+    builtin!(SqlServerVersion::Sql2025, "UNISTR" => string::eval_unistr),
     builtin!("ASCII" => string::eval_ascii),
     builtin!("CHAR" => string::eval_char),
     builtin!("NCHAR" => string::eval_nchar),
@@ -700,10 +765,10 @@ const MATH_FUNCTIONS: &[BuiltinScalarFunction] = &[
     builtin!("SQRT" => math::eval_sqrt),
     builtin!("SQUARE" => math::eval_square),
     builtin!("POWER" => math::eval_power),
-    builtin!("VECTOR_DISTANCE" => vector::eval_vector_distance),
-    builtin!("VECTOR_NORM" => vector::eval_vector_norm),
-    builtin!("VECTOR_NORMALIZE" => vector::eval_vector_normalize),
-    builtin!("VECTORPROPERTY" => vector::eval_vector_property),
+    builtin!(SqlServerVersion::Sql2025, "VECTOR_DISTANCE" => vector::eval_vector_distance),
+    builtin!(SqlServerVersion::Sql2025, "VECTOR_NORM" => vector::eval_vector_norm),
+    builtin!(SqlServerVersion::Sql2025, "VECTOR_NORMALIZE" => vector::eval_vector_normalize),
+    builtin!(SqlServerVersion::Sql2025, "VECTORPROPERTY" => vector::eval_vector_property),
     builtin!("EXP" => math::eval_exp),
     builtin!("LOG" => math::eval_log),
     builtin!("LOG10" => math::eval_log10),
@@ -721,11 +786,11 @@ const MATH_FUNCTIONS: &[BuiltinScalarFunction] = &[
     builtin!("SIGN" => math::eval_sign),
     builtin!("RAND" => math::eval_rand),
     builtin!("CHECKSUM" => math::eval_checksum),
-    builtin!("LEFT_SHIFT" => bitwise::eval_left_shift),
-    builtin!("RIGHT_SHIFT" => bitwise::eval_right_shift),
-    builtin!("BIT_COUNT" => bitwise::eval_bit_count),
-    builtin!("GET_BIT" => bitwise::eval_get_bit),
-    builtin!("SET_BIT" => bitwise::eval_set_bit),
+    builtin!(SqlServerVersion::Sql2022, "LEFT_SHIFT" => bitwise::eval_left_shift),
+    builtin!(SqlServerVersion::Sql2022, "RIGHT_SHIFT" => bitwise::eval_right_shift),
+    builtin!(SqlServerVersion::Sql2022, "BIT_COUNT" => bitwise::eval_bit_count),
+    builtin!(SqlServerVersion::Sql2022, "GET_BIT" => bitwise::eval_get_bit),
+    builtin!(SqlServerVersion::Sql2022, "SET_BIT" => bitwise::eval_set_bit),
 ];
 
 const LOGIC_FUNCTIONS: &[BuiltinScalarFunction] = &[
@@ -734,8 +799,8 @@ const LOGIC_FUNCTIONS: &[BuiltinScalarFunction] = &[
     builtin!("IIF" => logic::eval_iif),
     builtin!("NULLIF" => logic::eval_nullif),
     builtin!("CHOOSE" => logic::eval_choose),
-    builtin!("GREATEST" => logic::eval_greatest),
-    builtin!("LEAST" => logic::eval_least),
+    builtin!(SqlServerVersion::Sql2022, "GREATEST" => logic::eval_greatest),
+    builtin!(SqlServerVersion::Sql2022, "LEAST" => logic::eval_least),
 ];
 
 const JSON_FUNCTIONS: &[BuiltinScalarFunction] = &[
@@ -799,7 +864,7 @@ const JSON_FUNCTIONS: &[BuiltinScalarFunction] = &[
             embed_raw,
         )
     }),
-    builtin!("JSON_PATH_EXISTS" => |args, row, ctx, catalog, storage, clock| {
+    builtin!(SqlServerVersion::Sql2022, "JSON_PATH_EXISTS" => |args, row, ctx, catalog, storage, clock| {
         if args.len() != 2 {
             return Err(DbError::Execution("JSON_PATH_EXISTS expects 2 arguments".into()));
         }
@@ -810,7 +875,7 @@ const JSON_FUNCTIONS: &[BuiltinScalarFunction] = &[
         }
         json::json_path_exists(&json_val.to_string_value(), &path_val.to_string_value())
     }),
-    builtin!("JSON_CONTAINS" => |args, row, ctx, catalog, storage, clock| {
+    builtin!(SqlServerVersion::Sql2025, "JSON_CONTAINS" => |args, row, ctx, catalog, storage, clock| {
         if args.len() < 2 || args.len() > 4 {
             return Err(DbError::Execution("JSON_CONTAINS expects 2 to 4 arguments".into()));
         }
@@ -850,6 +915,13 @@ const JSON_FUNCTIONS: &[BuiltinScalarFunction] = &[
             return Ok(Value::Null);
         }
         if args.len() == 2 {
+            if ctx.sql_version() < SqlServerVersion::Sql2022 {
+                return Err(DbError::Custom {
+                    class: 15,
+                    number: 174,
+                    message: "The isjson function requires 1 argument(s).".into(),
+                });
+            }
             let type_val = crate::executor::evaluator::eval_expr(&args[1], row, ctx, catalog, storage, clock)?;
             if type_val.is_null() {
                 return Ok(Value::Null);
@@ -859,7 +931,7 @@ const JSON_FUNCTIONS: &[BuiltinScalarFunction] = &[
             json::is_json(&json_val.to_string_value())
         }
     }),
-    builtin!("JSON_ARRAY_LENGTH" => |args, row, ctx, catalog, storage, clock| {
+    builtin!(SqlServerVersion::Sql2025, "JSON_ARRAY_LENGTH" => |args, row, ctx, catalog, storage, clock| {
         if args.len() != 1 {
             return Err(DbError::Execution("JSON_ARRAY_LENGTH expects 1 argument".into()));
         }
@@ -869,7 +941,7 @@ const JSON_FUNCTIONS: &[BuiltinScalarFunction] = &[
         }
         json::json_array_length(&json_val.to_string_value())
     }),
-    builtin!("JSON_KEYS" => |args, row, ctx, catalog, storage, clock| {
+    builtin!(SqlServerVersion::Sql2025, "JSON_KEYS" => |args, row, ctx, catalog, storage, clock| {
         if args.is_empty() || args.len() > 2 {
             return Err(DbError::Execution("JSON_KEYS expects 1 or 2 arguments".into()));
         }
@@ -888,22 +960,22 @@ const JSON_FUNCTIONS: &[BuiltinScalarFunction] = &[
         };
         json::json_keys(&json_val.to_string_value(), path.as_deref())
     }),
-    builtin!("__JSON_OBJECT_NULL" => |args, row, ctx, catalog, storage, clock| {
+    builtin!(SqlServerVersion::Sql2022, "__JSON_OBJECT_NULL" => |args, row, ctx, catalog, storage, clock| {
         eval_json_object_fn(args, false, row, ctx, catalog, storage, clock)
     }),
-    builtin!("__JSON_OBJECT_ABSENT" => |args, row, ctx, catalog, storage, clock| {
+    builtin!(SqlServerVersion::Sql2022, "__JSON_OBJECT_ABSENT" => |args, row, ctx, catalog, storage, clock| {
         eval_json_object_fn(args, true, row, ctx, catalog, storage, clock)
     }),
-    builtin!("JSON_OBJECT" => |args, row, ctx, catalog, storage, clock| {
+    builtin!(SqlServerVersion::Sql2022, "JSON_OBJECT" => |args, row, ctx, catalog, storage, clock| {
         eval_json_object_fn(args, false, row, ctx, catalog, storage, clock)
     }),
-    builtin!("__JSON_ARRAY_ABSENT" => |args, row, ctx, catalog, storage, clock| {
+    builtin!(SqlServerVersion::Sql2022, "__JSON_ARRAY_ABSENT" => |args, row, ctx, catalog, storage, clock| {
         eval_json_array_fn(args, false, row, ctx, catalog, storage, clock)
     }),
-    builtin!("__JSON_ARRAY_NULL" => |args, row, ctx, catalog, storage, clock| {
+    builtin!(SqlServerVersion::Sql2022, "__JSON_ARRAY_NULL" => |args, row, ctx, catalog, storage, clock| {
         eval_json_array_fn(args, true, row, ctx, catalog, storage, clock)
     }),
-    builtin!("JSON_ARRAY" => |args, row, ctx, catalog, storage, clock| {
+    builtin!(SqlServerVersion::Sql2022, "JSON_ARRAY" => |args, row, ctx, catalog, storage, clock| {
         eval_json_array_fn(args, false, row, ctx, catalog, storage, clock)
     }),
 ];
@@ -958,22 +1030,23 @@ fn eval_json_array_fn(
 }
 
 const REGEXP_FUNCTIONS: &[BuiltinScalarFunction] = &[
-    builtin!("REGEXP_LIKE" => regexp::eval_regexp_like),
-    builtin!("REGEXP_REPLACE" => regexp::eval_regexp_replace),
-    builtin!("REGEXP_SUBSTR" => regexp::eval_regexp_substr),
-    builtin!("REGEXP_INSTR" => regexp::eval_regexp_instr),
-    builtin!("REGEXP_COUNT" => regexp::eval_regexp_count),
+    builtin!(SqlServerVersion::Sql2025, "REGEXP_LIKE" => regexp::eval_regexp_like),
+    builtin!(SqlServerVersion::Sql2025, "REGEXP_REPLACE" => regexp::eval_regexp_replace),
+    builtin!(SqlServerVersion::Sql2025, "REGEXP_SUBSTR" => regexp::eval_regexp_substr),
+    builtin!(SqlServerVersion::Sql2025, "REGEXP_INSTR" => regexp::eval_regexp_instr),
+    builtin!(SqlServerVersion::Sql2025, "REGEXP_COUNT" => regexp::eval_regexp_count),
 ];
 
 const FUZZY_FUNCTIONS: &[BuiltinScalarFunction] = &[
-    builtin!("EDIT_DISTANCE" => fuzzy::eval_edit_distance),
-    builtin!("EDIT_DISTANCE_SIMILARITY" => fuzzy::eval_edit_distance_similarity),
-    builtin!("JARO_WINKLER_DISTANCE" => fuzzy::eval_jaro_winkler_distance),
-    builtin!("JARO_WINKLER_SIMILARITY" => fuzzy::eval_jaro_winkler_similarity),
+    builtin!(SqlServerVersion::Sql2025, "EDIT_DISTANCE" => fuzzy::eval_edit_distance),
+    builtin!(SqlServerVersion::Sql2025, "EDIT_DISTANCE_SIMILARITY" => fuzzy::eval_edit_distance_similarity),
+    builtin!(SqlServerVersion::Sql2025, "JARO_WINKLER_DISTANCE" => fuzzy::eval_jaro_winkler_distance),
+    builtin!(SqlServerVersion::Sql2025, "JARO_WINKLER_SIMILARITY" => fuzzy::eval_jaro_winkler_similarity),
 ];
 
-fn builtin_handler_map() -> &'static HashMap<&'static str, ScalarHandler> {
-    static HANDLERS: OnceLock<HashMap<&'static str, ScalarHandler>> = OnceLock::new();
+fn builtin_handler_map() -> &'static HashMap<&'static str, (ScalarHandler, SqlServerVersion)> {
+    static HANDLERS: OnceLock<HashMap<&'static str, (ScalarHandler, SqlServerVersion)>> =
+        OnceLock::new();
     HANDLERS.get_or_init(|| {
         let mut handlers = HashMap::new();
         for group in [
@@ -987,15 +1060,31 @@ fn builtin_handler_map() -> &'static HashMap<&'static str, ScalarHandler> {
             FUZZY_FUNCTIONS,
         ] {
             for entry in group {
-                handlers.entry(entry.name).or_insert(entry.handler);
+                handlers
+                    .entry(entry.name)
+                    .or_insert((entry.handler, entry.min_version));
             }
         }
         handlers
     })
 }
 
-pub(crate) fn lookup_builtin_handler(name: &str) -> Option<ScalarHandler> {
+pub(crate) fn lookup_builtin_entry(name: &str) -> Option<(ScalarHandler, SqlServerVersion)> {
     builtin_handler_map().get(name).copied()
+}
+
+pub(crate) fn lookup_builtin_handler(name: &str) -> Option<ScalarHandler> {
+    builtin_handler_map().get(name).map(|(h, _)| *h)
+}
+
+pub(crate) fn registered_builtin_entries() -> Vec<(&'static str, SqlServerVersion)> {
+    let mut entries: Vec<(&'static str, SqlServerVersion)> = builtin_handler_map()
+        .iter()
+        .filter(|(name, _)| !name.starts_with("__"))
+        .map(|(name, (_, min_ver))| (*name, *min_ver))
+        .collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    entries
 }
 
 pub(crate) fn registered_builtin_scalar_names() -> Vec<&'static str> {

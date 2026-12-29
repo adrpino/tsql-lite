@@ -1472,7 +1472,7 @@ fn test_bak_and_bacpac_rowversion_sql_variant_xml_cp1252_and_vector_roundtrip() 
     let bak_sql = sql_str(&bak);
     let bacpac_sql = sql_str(&bacpac);
 
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(tsql_lite_core::SqlServerVersion::Sql2025);
     exec(
         &mut engine,
         "CREATE DATABASE P12Src;

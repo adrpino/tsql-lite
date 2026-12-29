@@ -45,6 +45,13 @@ where
 #[cfg(feature = "persistence")]
 impl DatabaseInner<CatalogImpl, crate::storage::RedbStorage> {
     pub fn new_persistent(path: &std::path::Path) -> Result<Self, DbError> {
+        Self::new_persistent_with_version(path, crate::version::SqlServerVersion::default())
+    }
+
+    pub fn new_persistent_with_version(
+        path: &std::path::Path,
+        version: crate::version::SqlServerVersion,
+    ) -> Result<Self, DbError> {
         std::fs::create_dir_all(path)
             .map_err(|e| DbError::Storage(format!("failed to create database directory: {}", e)))?;
         let storage = crate::storage::RedbStorage::new(path.join("data.redb"))?;
@@ -67,7 +74,7 @@ impl DatabaseInner<CatalogImpl, crate::storage::RedbStorage> {
             }
         }
 
-        let state = if has_checkpoint {
+        let mut state = if has_checkpoint {
             let state = SharedState::from_checkpoint(
                 durability.latest_checkpoint().unwrap(),
                 Box::new(durability),
@@ -81,6 +88,7 @@ impl DatabaseInner<CatalogImpl, crate::storage::RedbStorage> {
             *state.wal.lock() = Some(wal);
             state
         };
+        state.sql_version = version;
         Ok(Self {
             inner: std::sync::Arc::new(state),
         })
@@ -93,12 +101,21 @@ where
     S: EngineStorage,
 {
     pub fn new() -> Self {
+        Self::with_version(crate::version::SqlServerVersion::default())
+    }
+
+    pub fn with_version(version: crate::version::SqlServerVersion) -> Self {
         let mut catalog = C::default();
         let _ = catalog.create_schema("dbo");
-        let state = SharedState::with_initial(catalog, S::default());
+        let mut state = SharedState::with_initial(catalog, S::default());
+        state.sql_version = version;
         Self {
             inner: Arc::new(state),
         }
+    }
+
+    pub fn sql_version(&self) -> crate::version::SqlServerVersion {
+        self.inner.sql_version
     }
 }
 
@@ -143,12 +160,13 @@ where
 
     pub fn fork_isolated(&self) -> Self {
         let guard = self.inner.storage.read();
-        let state = SharedState::from_parts_internal(
+        let mut state = SharedState::from_parts_internal(
             guard.catalog.clone(),
             guard.storage.clone(),
             guard.commit_ts,
             guard.table_versions.clone(),
         );
+        state.sql_version = self.inner.sql_version;
         drop(guard);
         Self {
             inner: Arc::new(state),
@@ -805,6 +823,7 @@ where
                 super::super::dirty_buffer::DirtyBuffer::new(),
             )),
             app_locks: super::super::applock::SharedAppLocks::new(),
+            sql_version: crate::version::SqlServerVersion::default(),
         }
     }
 
@@ -839,6 +858,7 @@ where
                 super::super::dirty_buffer::DirtyBuffer::new(),
             )),
             app_locks: super::super::applock::SharedAppLocks::new(),
+            sql_version: crate::version::SqlServerVersion::default(),
         }
     }
 

@@ -412,6 +412,13 @@ impl<'a> ScriptExecutor<'a> {
         mut stmt: CreateTableStmt,
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<Option<QueryResult>, DbError> {
+        for col in &stmt.columns {
+            crate::executor::type_mapping::check_type_spec_version(
+                &col.data_type,
+                ctx.sql_version(),
+                false,
+            )?;
+        }
         temp_table::map_create_temp_table(&mut stmt, ctx);
         self.schema(ctx).create_table(stmt)?;
         Ok(None)
@@ -588,6 +595,11 @@ impl<'a> ScriptExecutor<'a> {
         let mut add_col_backfill: Option<(crate::ast::Expr, crate::types::DataType)> = None;
         let mut add_col_identity_backfill: Option<(i64, i64)> = None;
         if let crate::ast::AlterTableAction::AddColumn(ref col_spec) = stmt.action {
+            crate::executor::type_mapping::check_type_spec_version(
+                &col_spec.data_type,
+                ctx.sql_version(),
+                false,
+            )?;
             let is_rowversion = matches!(col_spec.data_type, crate::ast::DataTypeSpec::RowVersion);
             let (resolved_dt, udt_nullable) =
                 crate::executor::type_mapping::resolve_data_type_spec_with_nullability(
@@ -1163,7 +1175,13 @@ impl<'a> ScriptExecutor<'a> {
                         }
                     }
                 } else {
-                    self.catalog.create_database(name)?;
+                    self.catalog.create_database(name.clone())?;
+                    let _ = self.catalog.set_database_option(
+                        &name,
+                        &crate::ast::DatabaseOptionChange::CompatibilityLevel(
+                            ctx.sql_version().max_compat_level(),
+                        ),
+                    );
                 }
             }
             CatalogMetadataAction::AlterDatabase { name, options, .. } => {
@@ -1177,6 +1195,11 @@ impl<'a> ScriptExecutor<'a> {
                     name
                 };
                 for opt in &options {
+                    if let crate::ast::DatabaseOptionChange::CompatibilityLevel(lvl) = opt {
+                        if !ctx.sql_version().is_valid_compat_level(*lvl) {
+                            return Err(ctx.sql_version().msg_15048());
+                        }
+                    }
                     self.catalog.set_database_option(&target_db, opt)?;
                 }
             }

@@ -160,6 +160,7 @@ fn resolve_named_windows_in_expr(
     match expr {
         ast::Expr::WindowFunction(wf) => {
             if let Some(base_name) = wf.base_window.take() {
+                wf.used_named_window = true;
                 let (part, ord, frame) = resolve_window_def(&base_name, windows, 0)?;
                 if wf.partition_by.is_empty() {
                     wf.partition_by = part;

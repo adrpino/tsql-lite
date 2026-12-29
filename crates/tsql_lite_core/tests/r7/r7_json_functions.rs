@@ -1,5 +1,5 @@
 use tsql_lite_core::types::Value;
-use tsql_lite_core::{parse_sql, Engine};
+use tsql_lite_core::{parse_sql, Engine, SqlServerVersion};
 
 fn exec(engine: &mut Engine, sql: &str) {
     engine.execute(parse_sql(sql).expect("parse")).expect("exec");
@@ -104,28 +104,28 @@ fn test_json_modify_simple() {
 
 #[test]
 fn test_json_array_length() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT JSON_ARRAY_LENGTH('[1, 2, 3]')");
     assert_eq!(result.rows[0][0], Value::Int(3));
 }
 
 #[test]
 fn test_json_array_length_empty() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT JSON_ARRAY_LENGTH('[]')");
     assert_eq!(result.rows[0][0], Value::Int(0));
 }
 
 #[test]
 fn test_json_array_length_not_array() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT JSON_ARRAY_LENGTH('{}')");
     assert!(result.rows[0][0].is_null());
 }
 
 #[test]
 fn test_json_keys_object() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT JSON_KEYS('{\"a\": 1, \"b\": 2}')");
     assert!(matches!(result.rows[0][0], Value::NVarChar(_)));
     let val = result.rows[0][0].to_string_value();
@@ -135,7 +135,7 @@ fn test_json_keys_object() {
 
 #[test]
 fn test_json_keys_not_object() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let result = query(&mut engine, "SELECT JSON_KEYS('[1, 2, 3]')");
     assert!(result.rows[0][0].is_null());
 }

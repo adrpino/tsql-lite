@@ -2,7 +2,8 @@
 
 An embedded **SQL Server-compatible T-SQL engine** and **TDS 7.4 wire server** written in pure Rust — designed for millisecond local development, CI integration testing, and embedded/WASM workflows without Docker or a full SQL Server installation.
 
-- **Live SQL Server differential parity checks** (`./scripts/test-compat.sh` — 163/163 on SQL Server 2022 before the new `view_columns_metadata_parity` 9-check suite; 194/194 SQL Server 2019-compatible checks verified against live SQL Server 2019)
+- **Live SQL Server 2019 differential parity** (`5,749` CI checks across built-ins, `CAST`/`CONVERT`, grammar/DDL, DML/query/decimal precision, and adversarial suites)
+- **Configurable SQL Server version emulation** (`--sql-version 2019|2022|2025` / `Engine::with_version(...)`; default `2022`, see [Version Matrix](docs/version-matrix.md))
 - **19 / 19** live `.NET` `Microsoft.Data.SqlClient` + Dapper + EF Core 8 differential checks passing (`./scripts/test-drivers.sh`)
 - **Automated Windows ODBC Driver 17 / 18 CI** (`.github/workflows/windows-odbc.yml` — TLS, no-TLS, MARS, typed params/tx, non-ASCII `USE`, `GetSchema`)
 - **Automated Java `mssql-jdbc` 12.x CI** (`.github/workflows/jdbc-compat.yml` — 54/54 across TLS 7.x, TDS 8.0 `encrypt=strict`, `--no-tls`, and `DatabaseMetaData`)
@@ -83,7 +84,7 @@ wasm-pack build crates/tsql_lite_wasm --target web --out-dir crates/tsql_lite_wa
 ## Documentation
 
 - [Compatibility Matrix](docs/compatibility-matrix.md)
-- [T-SQL Function Parity Reference](docs/tsql-function-parity.md)
+- [SQL Server Version Matrix (auto-generated)](docs/version-matrix.md)
 - [SQL Server Error Parity](docs/error-parity.md)
 - [Benchmarks](docs/benchmarks.md)
 - [Docker Guide](docs/docker.md)

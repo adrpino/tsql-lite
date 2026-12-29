@@ -1,4 +1,4 @@
-use tsql_lite_core::{types::Value, Engine};
+use tsql_lite_core::{types::Value, Engine, SqlServerVersion};
 
 fn exec(engine: &mut Engine, sql: &str) {
     engine.exec(sql).expect(sql);
@@ -91,7 +91,7 @@ fn alter_column_updates_metadata_and_retains_values() {
 
 #[test]
 fn vector_cast_round_trips_and_reports_length() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let r = query(
         &mut engine,
         "SELECT CAST('[1,2,3]' AS VECTOR(3)) AS v, DATALENGTH(CAST('[1,2,3]' AS VECTOR(3))) AS bytes",
@@ -103,7 +103,7 @@ fn vector_cast_round_trips_and_reports_length() {
 
 #[test]
 fn vector_distance_metrics_match_expected_values() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
     let r = query(
         &mut engine,
         "SELECT VECTOR_DISTANCE('euclidean', CAST('[1,0]' AS VECTOR(2)), CAST('[0,0]' AS VECTOR(2))) AS e, VECTOR_DISTANCE('cosine', CAST('[1,0]' AS VECTOR(2)), CAST('[0,1]' AS VECTOR(2))) AS c, VECTOR_DISTANCE('dot', CAST('[1,2]' AS VECTOR(2)), CAST('[3,4]' AS VECTOR(2))) AS d",
@@ -116,7 +116,7 @@ fn vector_distance_metrics_match_expected_values() {
 
 #[test]
 fn vector_null_and_dimension_mismatch_handling() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
 
     let null_row = query(&mut engine, "SELECT CAST(NULL AS VECTOR(3)) AS v");
     assert_eq!(null_row.rows[0][0], Value::Null);
@@ -127,7 +127,7 @@ fn vector_null_and_dimension_mismatch_handling() {
 
 #[test]
 fn vector_metadata_is_exposed_through_information_schema_and_sys_columns() {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_version(SqlServerVersion::Sql2025);
 
     exec(
         &mut engine,

@@ -123,6 +123,7 @@ async fn test_database_context_tracks_login_database() {
         pool_max_size: 50,
         pool_idle_timeout_secs: 300,
         data_dir: None,
+        sql_version: tsql_lite_core::SqlServerVersion::default(),
     })
     .await;
     let mut client = connect(port).await;

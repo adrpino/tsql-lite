@@ -6,14 +6,14 @@ on:
     paths:
       - '**'
       - '!**.md'
-      - 'docs/tsql-function-parity.md'
+      - 'docs/version-matrix.md'
       - '!LICENSE'
   pull_request:
     branches: [main]
     paths:
       - '**'
       - '!**.md'
-      - 'docs/tsql-function-parity.md'
+      - 'docs/version-matrix.md'
       - '!LICENSE'
 
 env:

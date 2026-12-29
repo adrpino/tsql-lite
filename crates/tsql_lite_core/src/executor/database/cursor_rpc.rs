@@ -60,6 +60,7 @@ where
         };
 
         let mut ctx = ExecutionContext::from_session(session, session_id, dirty_buffer);
+        ctx.metadata.sql_version = state.sql_version;
 
         let query_result = {
             let storage_guard = state.storage.read();

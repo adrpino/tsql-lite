@@ -203,7 +203,11 @@ pub(crate) fn compare_values_with_collation(
                         }
                         // SQL Server Latin1_General_CS_AS groups letters alphabetically
                         // with lowercase before uppercase (a < A < b < B).
-                        let ci = ca.to_lowercase().cmp(cb.to_lowercase());
+                        let ci = if ca.is_ascii() && cb.is_ascii() {
+                            ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase())
+                        } else {
+                            ca.to_lowercase().cmp(cb.to_lowercase())
+                        };
                         if ci != Ordering::Equal {
                             return ci;
                         }

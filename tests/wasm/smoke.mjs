@@ -317,4 +317,25 @@ test("repeated_reset_cycles", () => {
   db.close_session(sid);
 });
 
+// 10. wasm32-sensitive host APIs (clock, RNG, UUID, crypto, WAITFOR, SERVERPROPERTY('ProcessID'))
+test("wasm32_host_apis_no_panic", () => {
+  const db = new TsqlLiteWasmDb();
+  const r = JSON.parse(
+    db.query(
+      "SELECT SERVERPROPERTY('ProcessID'), GETDATE(), RAND(), NEWID(), CRYPT_GEN_RANDOM(16), HASHBYTES('SHA2_256', 'hello');"
+    )
+  );
+  assert.equal(r.rows[0][0], 1);
+  assert.ok(r.rows[0][1] !== null);
+  assert.ok(Number.isFinite(Number(r.rows[0][2])));
+  assert.ok(String(r.rows[0][3]).length >= 32);
+  assert.ok(String(r.rows[0][4]).toUpperCase().startsWith("0X"));
+  assert.ok(String(r.rows[0][5]).toUpperCase().startsWith("0X"));
+
+  // WAITFOR must be a safe non-blocking no-op on wasm32.
+  db.exec("WAITFOR DELAY '00:00:00.001';");
+  // Unusable filesystem commands must return clean errors, never panic.
+  assert.throws(() => db.exec("BULK INSERT dbo.NoSuchTable FROM '/tmp/nope.csv';"));
+});
+
 console.log(`WASM smoke suite passed ${passed}/${passed} groups in ${(performance.now() - t0).toFixed(1)} ms`);

@@ -10,7 +10,6 @@ use super::value_helpers::value_to_f64;
 use super::value_ops::compare_values;
 use super::window_agg::{eval_window_aggregate_partition, resolve_frame_bounds};
 use std::cmp::Ordering;
-use std::collections::HashMap;
 
 fn parse_lag_lead_offset(arg: Option<&Expr>) -> Result<usize, DbError> {
     let Some(e) = arg else {
@@ -150,8 +149,8 @@ impl<'a> WindowExecutor<'a> {
             }
         }
 
-        // Map to store calculated values: results_map[window_expr_debug_string][row_idx] = value
-        let mut results_map: HashMap<String, Vec<Value>> = HashMap::new();
+        // Calculated values keyed by the AST expression directly (avoids per-row Debug formatting).
+        let mut results_vec: Vec<(Expr, Vec<Value>)> = Vec::new();
 
         // Process each window specification group
         for (spec, win_exprs) in &window_specs {
@@ -176,9 +175,33 @@ impl<'a> WindowExecutor<'a> {
             {
                 let n = rows.len();
                 for win_expr in win_exprs {
-                    let key = format!("{:?}", win_expr);
+                    if let Expr::WindowFunction(wf) = win_expr {
+                        if wf.used_named_window()
+                            && ctx.sql_version() < crate::version::SqlServerVersion::Sql2022
+                        {
+                            return Err(DbError::Custom {
+                                class: 15,
+                                number: 102,
+                                message: "Incorrect syntax near 'WINDOW'.".into(),
+                            });
+                        }
+                        if wf.has_null_treatment()
+                            && ctx.sql_version() < crate::version::SqlServerVersion::Sql2022
+                        {
+                            return Err(DbError::Custom {
+                                class: 15,
+                                number: 10753,
+                                message: "The IGNORE/RESPECT NULLS clause requires SQL Server 2022 or later.".into(),
+                            });
+                        }
+                    }
                     let vals = (1..=n).map(|i| Value::Int(i as i32)).collect();
-                    results_map.insert(key, vals);
+                    if let Some((_, existing)) = results_vec.iter_mut().find(|(k, _)| k == win_expr)
+                    {
+                        *existing = vals;
+                    } else {
+                        results_vec.push((win_expr.clone(), vals));
+                    }
                 }
                 continue;
             }
@@ -278,11 +301,14 @@ impl<'a> WindowExecutor<'a> {
             partition_starts.push(window_rows.len());
 
             // 4. Calculate window functions for each partition
-            let win_keys: Vec<String> = win_exprs.iter().map(|e| format!("{:?}", e)).collect();
-            for key in &win_keys {
-                results_map
-                    .entry(key.clone())
-                    .or_insert_with(|| vec![Value::Null; rows.len()]);
+            let mut slot_indices: Vec<usize> = Vec::with_capacity(win_exprs.len());
+            for win_expr in win_exprs {
+                if let Some(pos) = results_vec.iter().position(|(k, _)| k == win_expr) {
+                    slot_indices.push(pos);
+                } else {
+                    slot_indices.push(results_vec.len());
+                    results_vec.push((win_expr.clone(), vec![Value::Null; rows.len()]));
+                }
             }
 
             for p in 0..partition_starts.len() - 1 {
@@ -302,7 +328,7 @@ impl<'a> WindowExecutor<'a> {
                 };
                 let part_rows: Vec<&JoinedRow> = partition.iter().map(|w| w.row).collect();
 
-                for (win_expr, key) in win_exprs.iter().zip(win_keys.iter()) {
+                for (win_expr, &slot_idx) in win_exprs.iter().zip(slot_indices.iter()) {
                     let part_vals = self.eval_window_expr_for_partition(
                         win_expr,
                         partition,
@@ -311,10 +337,9 @@ impl<'a> WindowExecutor<'a> {
                         spec,
                         ctx,
                     )?;
-                    if let Some(out_col) = results_map.get_mut(key) {
-                        for (w_row, val) in partition.iter().zip(part_vals) {
-                            out_col[w_row.original_idx] = val;
-                        }
+                    let out_col = &mut results_vec[slot_idx].1;
+                    for (w_row, val) in partition.iter().zip(part_vals) {
+                        out_col[w_row.original_idx] = val;
                     }
                 }
             }
@@ -323,7 +348,7 @@ impl<'a> WindowExecutor<'a> {
         // 5. Final pass to evaluate all projected expressions (expanding wildcards)
         let mut final_projected_rows = Vec::with_capacity(rows.len());
         let wc = super::context::WindowContext {
-            results: results_map,
+            results: results_vec,
             row_idx: 0,
         };
         ctx.row.window_context = Some(wc);
@@ -455,26 +480,28 @@ impl<'a> WindowExecutor<'a> {
         let crate::ast::WindowFunctionExpr {
             func,
             args,
-            ignore_nulls,
-            has_null_treatment,
-            used_named_window,
+            window_flags,
             ..
         } = wf;
-        if *used_named_window && ctx.sql_version() < crate::version::SqlServerVersion::Sql2022 {
+        if (*window_flags & crate::ast::WindowFunctionExpr::FLAG_USED_NAMED_WINDOW) != 0
+            && ctx.sql_version() < crate::version::SqlServerVersion::Sql2022
+        {
             return Err(DbError::Custom {
                 class: 15,
                 number: 102,
                 message: "Incorrect syntax near 'WINDOW'.".into(),
             });
         }
-        if *has_null_treatment && ctx.sql_version() < crate::version::SqlServerVersion::Sql2022 {
+        if (*window_flags & crate::ast::WindowFunctionExpr::FLAG_HAS_NULL_TREATMENT) != 0
+            && ctx.sql_version() < crate::version::SqlServerVersion::Sql2022
+        {
             return Err(DbError::Custom {
                 class: 15,
                 number: 10753,
                 message: "The IGNORE/RESPECT NULLS clause requires SQL Server 2022 or later.".into(),
             });
         }
-        let ignore_nulls = *ignore_nulls;
+        let ignore_nulls = (*window_flags & crate::ast::WindowFunctionExpr::FLAG_IGNORE_NULLS) != 0;
 
         match func {
             WindowFunc::RowNumber => {

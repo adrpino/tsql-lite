@@ -194,9 +194,19 @@ pub fn lower_expr(parser_expr: ast::Expr) -> Result<executor_ast::expressions::E
                         .map(lower_order_by_expr)
                         .collect::<Result<Vec<_>, _>>()?,
                     frame: frame.map(lower_window_frame),
-                    ignore_nulls,
-                    has_null_treatment,
-                    used_named_window,
+                    window_flags: (if ignore_nulls {
+                        executor_ast::expressions::WindowFunctionExpr::FLAG_IGNORE_NULLS
+                    } else {
+                        0
+                    }) | (if has_null_treatment {
+                        executor_ast::expressions::WindowFunctionExpr::FLAG_HAS_NULL_TREATMENT
+                    } else {
+                        0
+                    }) | (if used_named_window {
+                        executor_ast::expressions::WindowFunctionExpr::FLAG_USED_NAMED_WINDOW
+                    } else {
+                        0
+                    }),
                 },
             )))
         }

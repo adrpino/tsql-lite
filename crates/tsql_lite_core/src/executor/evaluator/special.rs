@@ -11,8 +11,7 @@ pub(crate) fn eval_special_runtime_expr(
 ) -> Result<Value, DbError> {
     match expr {
         Expr::WindowFunction { .. } => {
-            let key = format!("{:?}", expr);
-            if let Some(val) = ctx.get_window_value(&key) {
+            if let Some(val) = ctx.get_window_value(expr) {
                 Ok(val)
             } else {
                 Err(DbError::Custom {

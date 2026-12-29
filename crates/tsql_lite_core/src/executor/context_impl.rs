@@ -334,7 +334,8 @@ impl<'a> ExecutionContext<'a> {
         self.row.pop_apply_row_owned()
     }
 
-    pub fn get_window_value(&self, key: &str) -> Option<Value> {
-        self.row.get_window_value(key)
+    #[inline]
+    pub fn get_window_value(&self, expr: &crate::ast::Expr) -> Option<Value> {
+        self.row.get_window_value(expr)
     }
 }

@@ -497,10 +497,9 @@ fn execute_subquery_select(
     clock: &dyn Clock,
 ) -> Result<QueryResult, DbError> {
     if is_uncorrelated(stmt) {
-        let key = format!("{:?}", stmt);
         {
             let cache = ctx.subquery_cache.lock();
-            if let Some(cached) = cache.get(&key) {
+            if let Some(cached) = cache.get(stmt) {
                 return Ok(cached.clone());
             }
         }
@@ -514,7 +513,7 @@ fn execute_subquery_select(
 
         {
             let mut cache = ctx.subquery_cache.lock();
-            cache.insert(key, result.clone());
+            cache.insert(stmt.clone(), result.clone());
         }
         return Ok(result);
     }

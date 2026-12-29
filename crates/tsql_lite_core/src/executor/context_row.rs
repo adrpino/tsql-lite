@@ -27,7 +27,8 @@ impl RowContext {
         self.apply_stack.pop()
     }
 
-    pub fn get_window_value(&self, key: &str) -> Option<Value> {
-        self.window_context.as_ref().and_then(|wc| wc.get(key))
+    #[inline]
+    pub fn get_window_value(&self, expr: &crate::ast::Expr) -> Option<Value> {
+        self.window_context.as_ref().and_then(|wc| wc.get(expr))
     }
 }

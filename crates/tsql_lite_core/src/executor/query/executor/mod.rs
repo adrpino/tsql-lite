@@ -397,17 +397,43 @@ impl<'a> QueryExecutor<'a> {
     }
 }
 
+fn push_xml_escaped_text(out: &mut String, s: &str) {
+    let mut last = 0;
+    for (idx, b) in s.bytes().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'\r' => "&#x0D;",
+            _ => continue,
+        };
+        out.push_str(&s[last..idx]);
+        out.push_str(esc);
+        last = idx + 1;
+    }
+    out.push_str(&s[last..]);
+}
+
+fn push_xml_escaped_attr(out: &mut String, s: &str) {
+    let mut last = 0;
+    for (idx, b) in s.bytes().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'"' => "&quot;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => continue,
+        };
+        out.push_str(&s[last..idx]);
+        out.push_str(esc);
+        last = idx + 1;
+    }
+    out.push_str(&s[last..]);
+}
+
 fn xml_escape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\r' => out.push_str("&#x0D;"),
-            _ => out.push(ch),
-        }
-    }
+    push_xml_escaped_text(&mut out, s);
     out
 }
 
@@ -512,15 +538,10 @@ fn format_for_xml_explicit(result: &QueryResult) -> String {
             let text = format_serialized_datetime(val).unwrap_or_else(|| val.to_string_value());
             match &spec.attr {
                 Some(attr) if !spec.is_element => {
-                    let escaped = text
-                        .replace('&', "&amp;")
-                        .replace('"', "&quot;")
-                        .replace('<', "&lt;")
-                        .replace('>', "&gt;");
                     xml.push(' ');
                     xml.push_str(attr);
                     xml.push_str("=\"");
-                    xml.push_str(&escaped);
+                    push_xml_escaped_attr(&mut xml, &text);
                     xml.push('"');
                 }
                 Some(attr) => {
@@ -596,7 +617,7 @@ pub(crate) fn format_for_xml_result(
         None => "",
     };
 
-    let mut xml = String::new();
+    let mut xml = String::with_capacity(result.rows.len().saturating_mul(64));
     if let Some(ref root) = for_xml.root {
         xml.push('<');
         xml.push_str(root);
@@ -605,14 +626,18 @@ pub(crate) fn format_for_xml_result(
         }
         xml.push('>');
     }
+    let mut attrs: Vec<(&str, String)> = Vec::new();
+    let mut children_buf = String::new();
     for row in &result.rows {
-        let mut attrs = Vec::new();
-        let mut children = Vec::new();
+        attrs.clear();
+        children_buf.clear();
         for (i, val) in row.iter().enumerate() {
             let col_name = result.columns.get(i).map(String::as_str).unwrap_or("");
             if matches!(val, crate::types::Value::Null) {
                 if for_xml.xsinil && !col_name.is_empty() && !col_name.starts_with('@') {
-                    children.push(format!("<{col_name} xsi:nil=\"true\"/>"));
+                    children_buf.push('<');
+                    children_buf.push_str(col_name);
+                    children_buf.push_str(" xsi:nil=\"true\"/>");
                 }
                 continue;
             }
@@ -629,27 +654,36 @@ pub(crate) fn format_for_xml_result(
                     )
             });
             if let Some(attr_name) = col_name.strip_prefix('@') {
-                attrs.push((attr_name.to_string(), text));
+                attrs.push((attr_name, text));
             } else if (is_raw_mode || is_auto_mode)
                 && !is_unnamed_expr
                 && !col_name.is_empty()
                 && !is_xml_typed
             {
-                attrs.push((col_name.to_string(), text));
+                attrs.push((col_name, text));
             } else {
                 let is_raw_text = is_unnamed_expr
                     || col_name.is_empty()
                     || col_name == "*"
                     || col_name.eq_ignore_ascii_case("text()");
-                let body = if is_xml_typed {
-                    text
-                } else {
-                    xml_escape_text(&text)
-                };
                 if is_raw_text {
-                    children.push(body);
+                    if is_xml_typed {
+                        children_buf.push_str(&text);
+                    } else {
+                        push_xml_escaped_text(&mut children_buf, &text);
+                    }
                 } else {
-                    children.push(format!("<{col_name}>{body}</{col_name}>"));
+                    children_buf.push('<');
+                    children_buf.push_str(col_name);
+                    children_buf.push('>');
+                    if is_xml_typed {
+                        children_buf.push_str(&text);
+                    } else {
+                        push_xml_escaped_text(&mut children_buf, &text);
+                    }
+                    children_buf.push_str("</");
+                    children_buf.push_str(col_name);
+                    children_buf.push('>');
                 }
             }
         }
@@ -660,32 +694,23 @@ pub(crate) fn format_for_xml_result(
                 xml.push_str(" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"");
             }
             for (k, v) in &attrs {
-                let escaped = v
-                    .replace('&', "&amp;")
-                    .replace('"', "&quot;")
-                    .replace('<', "&lt;")
-                    .replace('>', "&gt;");
                 xml.push(' ');
                 xml.push_str(k);
                 xml.push_str("=\"");
-                xml.push_str(&escaped);
+                push_xml_escaped_attr(&mut xml, v);
                 xml.push('"');
             }
-            if children.is_empty() {
+            if children_buf.is_empty() {
                 xml.push_str("/>");
             } else {
                 xml.push('>');
-                for child in &children {
-                    xml.push_str(child);
-                }
+                xml.push_str(&children_buf);
                 xml.push_str("</");
                 xml.push_str(row_tag);
                 xml.push('>');
             }
         } else {
-            for child in &children {
-                xml.push_str(child);
-            }
+            xml.push_str(&children_buf);
         }
     }
     if let Some(ref root) = for_xml.root {

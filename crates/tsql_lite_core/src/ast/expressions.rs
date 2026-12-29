@@ -99,12 +99,32 @@ pub struct WindowFunctionExpr {
     pub partition_by: Vec<Expr>,
     pub order_by: Vec<OrderByExpr>,
     pub frame: Option<WindowFrame>,
+    /// Packed boolean flags: bit 0 = `ignore_nulls`, bit 1 = `has_null_treatment`,
+    /// bit 2 = `used_named_window`. Kept as a single byte to preserve `WindowFunctionExpr`
+    /// size and `PartialEq`/`Debug` hot-path speed.
     #[cfg_attr(feature = "checkpoint", serde(default))]
-    pub ignore_nulls: bool,
-    #[cfg_attr(feature = "checkpoint", serde(default))]
-    pub has_null_treatment: bool,
-    #[cfg_attr(feature = "checkpoint", serde(default))]
-    pub used_named_window: bool,
+    pub window_flags: u8,
+}
+
+impl WindowFunctionExpr {
+    pub const FLAG_IGNORE_NULLS: u8 = 0x01;
+    pub const FLAG_HAS_NULL_TREATMENT: u8 = 0x02;
+    pub const FLAG_USED_NAMED_WINDOW: u8 = 0x04;
+
+    #[inline]
+    pub const fn ignore_nulls(&self) -> bool {
+        (self.window_flags & Self::FLAG_IGNORE_NULLS) != 0
+    }
+
+    #[inline]
+    pub const fn has_null_treatment(&self) -> bool {
+        (self.window_flags & Self::FLAG_HAS_NULL_TREATMENT) != 0
+    }
+
+    #[inline]
+    pub const fn used_named_window(&self) -> bool {
+        (self.window_flags & Self::FLAG_USED_NAMED_WINDOW) != 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

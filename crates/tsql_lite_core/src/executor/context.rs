@@ -107,7 +107,7 @@ pub struct FrameState {
 
 #[derive(Debug, Clone)]
 pub struct WindowContext {
-    pub(crate) results: HashMap<String, Vec<Value>>,
+    pub(crate) results: Vec<(crate::ast::Expr, Vec<Value>)>,
     pub(crate) row_idx: usize,
 }
 
@@ -126,14 +126,16 @@ pub struct ExecutionContext<'a> {
     pub(crate) options: super::tooling::SessionOptions,
     pub(crate) frame: FrameState,
     pub(crate) row: RowContext,
-    pub(crate) subquery_cache: Arc<Mutex<HashMap<String, super::result::QueryResult>>>,
+    pub(crate) subquery_cache: Arc<Mutex<HashMap<crate::ast::SelectStmt, super::result::QueryResult>>>,
 }
 
 impl WindowContext {
-    pub fn get(&self, key: &str) -> Option<Value> {
+    #[inline]
+    pub fn get(&self, expr: &crate::ast::Expr) -> Option<Value> {
         self.results
-            .get(key)
-            .and_then(|vals| vals.get(self.row_idx))
+            .iter()
+            .find(|(k, _)| k == expr)
+            .and_then(|(_, vals)| vals.get(self.row_idx))
             .cloned()
     }
 }

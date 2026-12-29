@@ -1659,3 +1659,33 @@ fn bench_64_alter_table_add_drop_constraint_drop_col_50_loops(bencher: divan::Be
         black_box(query_rows(&db, sid, sql));
     });
 }
+
+#[divan::bench]
+fn bench_65_float_distinct_group_by_1000_rows(bencher: divan::Bencher) {
+    let (db, sid) = setup_session(
+        "CREATE TABLE dbo.BFlt (Id INT PRIMARY KEY, V FLOAT NOT NULL);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 1000)
+         INSERT INTO dbo.BFlt (Id, V) SELECT n, CAST((n % 125) * 1.375 AS FLOAT) FROM N OPTION (MAXRECURSION 0);",
+    );
+    let sql = "SELECT V, COUNT(*) AS c FROM dbo.BFlt GROUP BY V ORDER BY V;";
+    assert_eq!(query_rows(&db, sid, sql), 125);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}
+
+#[divan::bench]
+fn bench_66_for_xml_path_1000_rows(bencher: divan::Bencher) {
+    let (db, sid) = setup_session(
+        "CREATE TABLE dbo.BXml (Id INT PRIMARY KEY, Name NVARCHAR(32) NOT NULL, Note NVARCHAR(32) NULL, Amt INT NOT NULL);
+         WITH N(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM N WHERE n < 1000)
+         INSERT INTO dbo.BXml (Id, Name, Note, Amt)
+         SELECT n, CONCAT('item_', n), CASE WHEN n % 3 = 0 THEN NULL ELSE CONCAT('a&b<', n) END, n * 10
+         FROM N OPTION (MAXRECURSION 0);",
+    );
+    let sql = "SELECT Id AS [@id], Name, Note, Amt FROM dbo.BXml FOR XML PATH('r'), ROOT('rows');";
+    assert_eq!(query_rows(&db, sid, sql), 1);
+    bencher.bench_local(|| {
+        black_box(query_rows(&db, sid, sql));
+    });
+}

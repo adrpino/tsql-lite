@@ -216,7 +216,17 @@ pub fn value_key(v: &Value) -> String {
         Value::SmallInt(v) => format!("SMALLINT:{}", v),
         Value::Int(v) => format!("INT:{}", v),
         Value::BigInt(v) => format!("BIGINT:{}", v),
-        Value::Float(v) => format!("FLOAT:{:?}", f64::from_bits(*v)),
+        Value::Float(v) => {
+            let f = f64::from_bits(*v);
+            let bits = if f == 0.0 {
+                0u64
+            } else if f.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                *v
+            };
+            format!("FLOAT:{bits}")
+        }
         Value::Decimal(raw, scale) => format!("DECIMAL:{}:{}", raw, scale),
         Value::Money(v) => format!("MONEY:{}", v),
         Value::SmallMoney(v) => format!("SMALLMONEY:{}", v),

@@ -2,7 +2,7 @@ use wasm_bindgen::prelude::*;
 
 use tsql_lite_core::{
     parse_batch, parse_sql, CheckpointManager, Database, SessionId, SessionManager, SqlAnalyzer,
-    StatementExecutor,
+    SqlServerVersion, StatementExecutor,
 };
 
 #[wasm_bindgen]
@@ -25,7 +25,7 @@ impl TsqlLiteWasmDb {
             .executor()
             .execute_session(session_id, stmt)
             .map_err(|e| e.to_string())?;
-        if result.is_some() {
+        if result.is_some_and(|r| !r.columns.is_empty()) {
             return Err("exec() received a query statement; use query()".to_string());
         }
         Ok(())
@@ -38,7 +38,7 @@ impl TsqlLiteWasmDb {
             .executor()
             .execute_session_batch(session_id, stmts)
             .map_err(|e| e.to_string())?;
-        if result.is_some() {
+        if result.is_some_and(|r| !r.columns.is_empty()) {
             return Err(
                 "exec_batch() ended with a query statement; use query() for SELECT".to_string(),
             );
@@ -55,6 +55,21 @@ impl TsqlLiteWasmDb {
             .map_err(|e| e.to_string())?;
         let result = result.ok_or_else(|| "query() expected a SELECT statement".to_string())?;
         serde_json::to_string(&result.to_json_result()).map_err(|e| e.to_string())
+    }
+
+    fn query_batch_session_inner(&mut self, session_id: u64, sql: &str) -> Result<String, String> {
+        let results = self
+            .inner
+            .executor()
+            .execute_session_batch_sql_multi(session_id, sql)
+            .map_err(|e| e.to_string())?;
+        let json_sets: Vec<_> = results
+            .into_iter()
+            .flatten()
+            .filter(|r| !r.columns.is_empty())
+            .map(|r| r.to_json_result())
+            .collect();
+        serde_json::to_string(&json_sets).map_err(|e| e.to_string())
     }
 
     fn explain_sql_inner(&self, sql: &str) -> Result<String, String> {
@@ -94,6 +109,21 @@ impl TsqlLiteWasmDb {
         }
     }
 
+    pub fn with_version(version: &str) -> Result<TsqlLiteWasmDb, JsValue> {
+        console_error_panic_hook::set_once();
+        let ver = version.parse::<SqlServerVersion>().map_err(js_err)?;
+        let inner = Database::with_version(ver);
+        let default_session = inner.session_manager().create_session();
+        Ok(Self {
+            inner,
+            default_session,
+        })
+    }
+
+    pub fn sql_version(&self) -> String {
+        self.inner.sql_version().to_string()
+    }
+
     pub fn exec(&mut self, sql: &str) -> Result<(), JsValue> {
         self.exec_session(self.default_session, sql)
     }
@@ -104,6 +134,15 @@ impl TsqlLiteWasmDb {
 
     pub fn query(&mut self, sql: &str) -> Result<String, JsValue> {
         self.query_session(self.default_session, sql)
+    }
+
+    pub fn query_batch(&mut self, sql: &str) -> Result<String, JsValue> {
+        self.query_batch_session(self.default_session, sql)
+    }
+
+    pub fn query_batch_session(&mut self, session_id: u64, sql: &str) -> Result<String, JsValue> {
+        self.query_batch_session_inner(session_id, sql)
+            .map_err(js_err)
     }
 
     pub fn create_session(&self) -> u64 {
@@ -221,6 +260,37 @@ mod tests {
         restored.reset();
         assert!(restored
             .query_session_inner(rsid, "SELECT * FROM dbo.Items;")
+            .is_err());
+        // default_session MUST remain valid after reset().
+        let after_reset = restored
+            .query_session_inner(restored.default_session, "SELECT 1 AS Ok;")
+            .expect("default_session must work after reset");
+        assert!(after_reset.contains('1'));
+        assert!(restored
+            .query_session_inner(restored.default_session, "SELECT * FROM dbo.Items;")
+            .is_err());
+
+        // exec() accepts non-query EXEC calls (e.g. CDC enable) and rejects SELECT.
+        restored
+            .exec_session_inner(restored.default_session, "EXEC sys.sp_cdc_enable_db;")
+            .expect("exec should accept empty EXEC result");
+        assert!(restored
+            .exec_session_inner(restored.default_session, "SELECT 1;")
+            .is_err());
+
+        // with_version & query_batch.
+        let mut db19 = TsqlLiteWasmDb::with_version("2019").expect("with_version 2019");
+        assert_eq!(db19.sql_version(), "2019");
+        let sets_json = db19
+            .query_batch_session_inner(
+                db19.default_session,
+                "DECLARE @x INT = 10; SELECT @x AS A; SELECT @x + 1 AS B;",
+            )
+            .expect("query_batch");
+        let sets: serde_json::Value = serde_json::from_str(&sets_json).expect("valid JSON array");
+        assert_eq!(sets.as_array().unwrap().len(), 2);
+        assert!(db19
+            .query_session_inner(db19.default_session, "SELECT DATETRUNC(day, GETDATE());")
             .is_err());
     }
 }

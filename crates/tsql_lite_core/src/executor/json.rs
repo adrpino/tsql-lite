@@ -280,9 +280,11 @@ pub fn json_value(json_str: &str, path: &str) -> Result<Value, DbError> {
             )),
             Some(JsonValue::Object(_) | JsonValue::Array(_)) => {
                 if mods.strict {
-                    Err(DbError::Execution(
-                        "Scalar value cannot be found in the specified JSON path.".into(),
-                    ))
+                    Err(DbError::Custom {
+                        class: 16,
+                        number: 13623,
+                        message: "Scalar value cannot be found in the specified JSON path.".into(),
+                    })
                 } else {
                     Ok(Value::Null)
                 }
@@ -363,9 +365,9 @@ pub fn json_modify_value(
     new_val: &Value,
     embed_raw_json: bool,
 ) -> Result<Value, DbError> {
-    let mut json = with_parsed_json(json_str, |dom| Ok(dom.clone()))?;
     let mods = validate_json_path(path)?;
     let normalized_path = normalize_json_path(mods.rest);
+    let mut json = with_parsed_json(json_str, |dom| Ok(dom.clone()))?;
 
     if mods.append {
         let item = sql_value_to_json_value(new_val, embed_raw_json);
@@ -403,9 +405,9 @@ pub fn json_modify_value(
 }
 
 pub fn json_modify(json_str: &str, path: &str, new_value: &str) -> Result<Value, DbError> {
-    let mut json = with_parsed_json(json_str, |dom| Ok(dom.clone()))?;
     let mods = validate_json_path(path)?;
     let normalized_path = normalize_json_path(mods.rest);
+    let mut json = with_parsed_json(json_str, |dom| Ok(dom.clone()))?;
 
     if let Ok(new_json) = parse_json(new_value) {
         set_json_value(&mut json, &normalized_path, new_json);
@@ -835,97 +837,71 @@ fn append_json_value(
             return Ok(());
         }
         return if strict {
-            Err(DbError::Execution(
-                "Array cannot be found in the specified JSON path.".into(),
-            ))
+            Err(DbError::Custom {
+                class: 16,
+                number: 13621,
+                message: "Array cannot be found in the specified JSON path.".into(),
+            })
         } else {
             Ok(())
         };
     }
     let parts: Vec<&str> = path.split('.').collect();
+    let last_idx = parts.len() - 1;
     let mut current = json;
-    for part in &parts {
+    for (seg_idx, part) in parts.iter().enumerate() {
         let (key, index) = parse_path_part(part);
+        let err_13608 = || DbError::Custom {
+            class: 16,
+            number: 13608,
+            message: "Property cannot be found on the specified JSON path.".into(),
+        };
         if let Some(idx) = index {
             if !key.is_empty() {
                 let JsonValue::Object(map) = current else {
-                    return if strict {
-                        Err(DbError::Execution(
-                            "Property cannot be found on the specified JSON path.".into(),
-                        ))
-                    } else {
-                        Ok(())
-                    };
+                    return if strict { Err(err_13608()) } else { Ok(()) };
                 };
                 let Some(JsonValue::Array(arr)) = map.get_mut(&key) else {
-                    return if strict {
-                        Err(DbError::Execution(
-                            "Property cannot be found on the specified JSON path.".into(),
-                        ))
-                    } else {
-                        Ok(())
-                    };
+                    return if strict { Err(err_13608()) } else { Ok(()) };
                 };
                 if idx >= arr.len() {
-                    return if strict {
-                        Err(DbError::Execution(
-                            "Property cannot be found on the specified JSON path.".into(),
-                        ))
-                    } else {
-                        Ok(())
-                    };
+                    return if strict { Err(err_13608()) } else { Ok(()) };
                 }
                 current = &mut arr[idx];
             } else {
                 let JsonValue::Array(arr) = current else {
-                    return if strict {
-                        Err(DbError::Execution(
-                            "Property cannot be found on the specified JSON path.".into(),
-                        ))
-                    } else {
-                        Ok(())
-                    };
+                    return if strict { Err(err_13608()) } else { Ok(()) };
                 };
                 if idx >= arr.len() {
-                    return if strict {
-                        Err(DbError::Execution(
-                            "Property cannot be found on the specified JSON path.".into(),
-                        ))
-                    } else {
-                        Ok(())
-                    };
+                    return if strict { Err(err_13608()) } else { Ok(()) };
                 }
                 current = &mut arr[idx];
             }
         } else {
             let JsonValue::Object(map) = current else {
-                return if strict {
-                    Err(DbError::Execution(
-                        "Property cannot be found on the specified JSON path.".into(),
-                    ))
-                } else {
-                    Ok(())
-                };
+                return if strict { Err(err_13608()) } else { Ok(()) };
             };
-            let Some(next) = map.get_mut(&key) else {
-                return if strict {
-                    Err(DbError::Execution(
-                        "Property cannot be found on the specified JSON path.".into(),
-                    ))
-                } else {
-                    Ok(())
-                };
-            };
-            current = next;
+            if !map.contains_key(&key) {
+                if strict {
+                    return Err(err_13608());
+                }
+                if seg_idx == last_idx {
+                    map.insert(key, JsonValue::Array(vec![item]));
+                }
+                return Ok(());
+            }
+            current = map.get_mut(&key).ok_or_else(err_13608)?;
         }
     }
     if let JsonValue::Array(arr) = current {
         arr.push(item);
         Ok(())
     } else if strict {
-        Err(DbError::Execution(
-            "Array cannot be found in the specified JSON path.".into(),
-        ))
+        Err(DbError::Custom {
+            class: 16,
+            number: 13621,
+            message: "Array cannot be found in the specified JSON path.".into(),
+        })
     } else {
         Ok(())
     }

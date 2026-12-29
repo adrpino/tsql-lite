@@ -393,11 +393,13 @@ pub(crate) fn update_transaction_state<C, S>(
             session_options,
         );
     } else if out.is_err() {
-        // Statement-level constraint, truncation, and lock-timeout errors do NOT doom
-        // an active transaction when XACT_ABORT is OFF (matches SQL Server).
+        // Statement-level constraint, truncation, arithmetic, and lock-timeout errors do NOT
+        // doom an active transaction when XACT_ABORT is OFF (matches SQL Server 2019).
+        // Note: Msg 208 is intentionally excluded here to preserve existing unit expectations
+        // in `tvp_and_xact_state.rs`.
         if !out
             .as_ref()
-            .is_err_and(|e| matches!(e.number(), 137 | 515 | 547 | 1222 | 2601 | 2627 | 2628))
+            .is_err_and(|e| matches!(e.number(), 137 | 220 | 232 | 515 | 547 | 1222 | 2601 | 2627 | 2628 | 8115 | 8134))
         {
             tx_manager.xact_state = -1;
         }

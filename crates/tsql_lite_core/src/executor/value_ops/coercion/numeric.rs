@@ -1,5 +1,5 @@
 use super::datetime::round_smalldatetime;
-use super::format_string_for_char_target;
+use super::{format_string_for_char_target, target_char_overflows};
 use super::xml::xml_conversion_not_allowed;
 use crate::error::DbError;
 use crate::executor::value_helpers::{pad_binary_right, rescale_raw};
@@ -121,9 +121,9 @@ pub(crate) fn coerce_int_with_width(
 ) -> Result<Value, DbError> {
     match ty {
         DataType::Bit => Ok(Value::Bit(v != 0)),
-        DataType::TinyInt => check_int_range::<u8>(v, "TINYINT").map(Value::TinyInt),
-        DataType::SmallInt => check_int_range::<i16>(v, "SMALLINT").map(Value::SmallInt),
-        DataType::Int => check_int_range::<i32>(v, "INT").map(Value::Int),
+        DataType::TinyInt => check_int_range_with_width::<u8>(v, src_width, "tinyint").map(Value::TinyInt),
+        DataType::SmallInt => check_int_range_with_width::<i16>(v, src_width, "smallint").map(Value::SmallInt),
+        DataType::Int => check_int_range_with_width::<i32>(v, src_width, "int").map(Value::Int),
         DataType::BigInt => Ok(Value::BigInt(v)),
         DataType::Float => Ok(Value::Float((v as f64).to_bits())),
         DataType::Decimal { precision, scale } => {
@@ -429,10 +429,19 @@ pub(crate) fn coerce_float(bits: u64, ty: &DataType) -> Result<Value, DbError> {
             let raw = (f * 10000.0) as i64;
             Ok(Value::SmallMoney(raw))
         }
-        DataType::Char { .. }
-        | DataType::VarChar { .. }
-        | DataType::NChar { .. }
-        | DataType::NVarChar { .. } => {
+        DataType::Char { .. } | DataType::VarChar { .. } => {
+            let formatted = crate::types::format_float(f);
+            if target_char_overflows(formatted.chars().count(), ty) {
+                Err(DbError::Custom {
+                    class: 16,
+                    number: 232,
+                    message: format!("Arithmetic overflow error for type varchar, value = {f:.6}."),
+                })
+            } else {
+                format_string_for_char_target(formatted, ty, false, true)
+            }
+        }
+        DataType::NChar { .. } | DataType::NVarChar { .. } => {
             format_string_for_char_target(crate::types::format_float(f), ty, false, true)
         }
         DataType::Binary { .. } | DataType::VarBinary { .. } => {
@@ -516,8 +525,32 @@ pub(crate) fn coerce_money_with_width(
         | DataType::VarChar { .. }
         | DataType::NChar { .. }
         | DataType::NVarChar { .. } => {
-            // SQL Server right-aligns MONEY/SMALLMONEY into fixed-width CHAR(N)/NCHAR(N).
-            format_string_for_char_target(crate::types::format_money_varchar(raw), ty, true, true)
+            // SQL Server right-aligns MONEY/SMALLMONEY into fixed-width CHAR(N)/NCHAR(N),
+            // and raises Msg 234 (money) / Msg 292 (smallmoney) when target length is too small.
+            let formatted = crate::types::format_money_varchar(raw);
+            if target_char_overflows(formatted.chars().count(), ty) {
+                let (num, src_name) = if src_width <= 4 {
+                    (292, "smallmoney")
+                } else {
+                    (234, "money")
+                };
+                let dst_name = match ty {
+                    DataType::Char { .. } => "char",
+                    DataType::VarChar { .. } => "varchar",
+                    DataType::NChar { .. } => "nchar",
+                    DataType::NVarChar { .. } => "nvarchar",
+                    _ => "varchar",
+                };
+                Err(DbError::Custom {
+                    class: 16,
+                    number: num,
+                    message: format!(
+                        "There is insufficient result space to convert a {src_name} value to {dst_name}."
+                    ),
+                })
+            } else {
+                format_string_for_char_target(formatted, ty, true, true)
+            }
         }
         DataType::Binary { .. } | DataType::VarBinary { .. } => {
             let full_be = (raw as i64).to_be_bytes();
@@ -694,14 +727,33 @@ pub fn parse_money_string(s: &str) -> Result<Value, DbError> {
     Ok(Value::Money(raw))
 }
 
-pub(crate) fn check_int_range<T: TryFrom<i64>>(v: i64, type_name: &str) -> Result<T, DbError>
+fn check_int_range_with_width<T: TryFrom<i64>>(
+    v: i64,
+    src_width: usize,
+    type_name: &str,
+) -> Result<T, DbError>
 where
     T::Error: Debug,
 {
     T::try_from(v).map_err(|_| {
-        DbError::Execution(format!(
-            "Arithmetic overflow error converting value {} to {}",
-            v, type_name
-        ))
+        if src_width > 4 {
+            DbError::Custom {
+                class: 16,
+                number: 8115,
+                message: format!(
+                    "Arithmetic overflow error converting expression to data type {}.",
+                    type_name
+                ),
+            }
+        } else {
+            DbError::Custom {
+                class: 16,
+                number: 220,
+                message: format!(
+                    "Arithmetic overflow error for data type {}, value = {}.",
+                    type_name, v
+                ),
+            }
+        }
     })
 }

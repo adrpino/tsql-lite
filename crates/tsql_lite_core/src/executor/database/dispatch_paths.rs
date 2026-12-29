@@ -456,7 +456,7 @@ where
 
     if session_options.showplan_xml {
         if let Statement::Dml(DmlStatement::Select(_)) = stmt {
-            return execute_showplan_xml(stmt);
+            return execute_showplan_xml(stmt, ctx);
         }
     }
 
@@ -926,7 +926,11 @@ where
     Ok(StmtOutcome::Ok(Some(result)))
 }
 
-fn showplan_xml_for_stmt(_stmt: &Statement, include_stats: bool) -> String {
+fn showplan_xml_for_stmt(
+    _stmt: &Statement,
+    include_stats: bool,
+    sql_version: crate::version::SqlServerVersion,
+) -> String {
     let stmt_id = 1u32;
     let estimated_rows = 1u64;
     let estimated_io = 0.0;
@@ -934,14 +938,18 @@ fn showplan_xml_for_stmt(_stmt: &Statement, include_stats: bool) -> String {
     let estimated_subtree_cost = 0.001;
     let _ = include_stats;
     let elapsed = 0.0;
+    let major = sql_version.major_version();
 
     format!(
-        r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Version="1.2" Build="16.0.0.0"><BatchSequence><Batch><CompiledPlan><QueryPlan CachedPlanSize="8" CompileTime="0" CompileCPU="0" CompileMemory="0"><RelOp NodeId="0" PhysicalOp="TableScan" LogicalOp="Table Scan" EstimateRows="{estimated_rows}" EstimateIO="{estimated_io}" EstimateCPU="{estimated_cpu}" AvgRowSize="0" EstimatedTotalSubtreeCost="{estimated_subtree_cost}" EstimatedExecutionMode="Row" Parallel="0" EstimateRebinds="0"><OutputList><ColumnReference Database="" Schema="" Table="" Column="*" /></OutputList><RunTimeInformation><RunTimeCountersPerThread Thread="0" ActualRows="0" Batches="0" ActualExecutionTimems="{elapsed}" /></RunTimeInformation></RelOp></QueryPlan></CompiledPlan><Statements><StmtSimple StatementText="" StatementId="{stmt_id}" StatementType="SELECT" StatementSubTreeCost="{estimated_subtree_cost}" StatementEstRows="{estimated_rows}" /></Statements></Batch></BatchSequence></ShowPlanXML>"#
+        r#"<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Version="1.2" Build="{major}.0.0.0"><BatchSequence><Batch><CompiledPlan><QueryPlan CachedPlanSize="8" CompileTime="0" CompileCPU="0" CompileMemory="0"><RelOp NodeId="0" PhysicalOp="TableScan" LogicalOp="Table Scan" EstimateRows="{estimated_rows}" EstimateIO="{estimated_io}" EstimateCPU="{estimated_cpu}" AvgRowSize="0" EstimatedTotalSubtreeCost="{estimated_subtree_cost}" EstimatedExecutionMode="Row" Parallel="0" EstimateRebinds="0"><OutputList><ColumnReference Database="" Schema="" Table="" Column="*" /></OutputList><RunTimeInformation><RunTimeCountersPerThread Thread="0" ActualRows="0" Batches="0" ActualExecutionTimems="{elapsed}" /></RunTimeInformation></RelOp></QueryPlan></CompiledPlan><Statements><StmtSimple StatementText="" StatementId="{stmt_id}" StatementType="SELECT" StatementSubTreeCost="{estimated_subtree_cost}" StatementEstRows="{estimated_rows}" /></Statements></Batch></BatchSequence></ShowPlanXML>"#
     )
 }
 
-fn execute_showplan_xml(stmt: &Statement) -> StmtResult<Option<QueryResult>> {
-    let xml = showplan_xml_for_stmt(stmt, false);
+fn execute_showplan_xml(
+    stmt: &Statement,
+    ctx: &ExecutionContext,
+) -> StmtResult<Option<QueryResult>> {
+    let xml = showplan_xml_for_stmt(stmt, false, ctx.sql_version());
     Ok(StmtOutcome::Ok(Some(QueryResult {
         columns: vec!["Microsoft SQL Server 2005 XML Showplan".to_string()],
         column_types: vec![DataType::NVarChar { max_len: u16::MAX }],
@@ -954,9 +962,9 @@ fn execute_showplan_xml(stmt: &Statement) -> StmtResult<Option<QueryResult>> {
 
 fn execute_statistics_xml(
     stmt: &Statement,
-    _ctx: &ExecutionContext,
+    ctx: &ExecutionContext,
 ) -> StmtResult<Option<QueryResult>> {
-    let xml = showplan_xml_for_stmt(stmt, true);
+    let xml = showplan_xml_for_stmt(stmt, true, ctx.sql_version());
     Ok(StmtOutcome::Ok(Some(QueryResult {
         columns: vec!["Microsoft SQL Server 2005 XML Statistics".to_string()],
         column_types: vec![DataType::NVarChar { max_len: u16::MAX }],

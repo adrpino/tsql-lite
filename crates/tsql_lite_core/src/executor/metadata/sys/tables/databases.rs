@@ -185,13 +185,14 @@ impl VirtualTable for SysSysDatabases {
         )
     }
 
-    fn rows(&self, catalog: &dyn Catalog, _ctx: &ExecutionContext) -> Vec<StoredRow> {
+    fn rows(&self, catalog: &dyn Catalog, ctx: &ExecutionContext) -> Vec<StoredRow> {
         let created = Value::DateTime(
             chrono::NaiveDate::from_ymd_opt(2026, 1, 1)
                 .unwrap()
                 .and_hms_opt(0, 0, 0)
                 .unwrap(),
         );
+        let db_version = ctx.sql_version().internal_db_version();
         all_databases(catalog)
             .into_iter()
             .map(|db| StoredRow {
@@ -205,7 +206,7 @@ impl VirtualTable for SysSysDatabases {
                     created.clone(),
                     Value::TinyInt(db.compatibility_level),
                     Value::Null,
-                    Value::Int(0),
+                    Value::Int(db_version),
                 ],
                 deleted: false,
             })

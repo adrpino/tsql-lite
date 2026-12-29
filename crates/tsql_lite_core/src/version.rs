@@ -28,6 +28,80 @@ impl SqlServerVersion {
     }
 
     #[inline]
+    pub const fn major_num(self) -> u8 {
+        match self {
+            Self::Sql2019 => 15,
+            Self::Sql2022 => 16,
+            Self::Sql2025 => 17,
+        }
+    }
+
+    #[inline]
+    pub const fn minor_num(self) -> u8 {
+        0
+    }
+
+    #[inline]
+    pub const fn build_num(self) -> u16 {
+        match self {
+            Self::Sql2019 => 2000,
+            Self::Sql2022 | Self::Sql2025 => 1000,
+        }
+    }
+
+    #[inline]
+    pub const fn revision_num(self) -> u8 {
+        match self {
+            Self::Sql2019 => 5,
+            Self::Sql2022 => 6,
+            Self::Sql2025 => 0,
+        }
+    }
+
+    /// Packed integer returned by `@@MICROSOFTVERSION`: `(major << 24) | (minor << 16) | build`.
+    #[inline]
+    pub const fn microsoft_version(self) -> i32 {
+        (((self.major_num() as u32) << 24)
+            | ((self.minor_num() as u32) << 16)
+            | (self.build_num() as u32)) as i32
+    }
+
+    /// Packed integer returned by `xp_msver` `ProductVersion` `Internal_Value`: `(major << 16) | minor`.
+    #[inline]
+    pub const fn msver_internal_product_version(self) -> i32 {
+        (((self.major_num() as u32) << 16) | (self.minor_num() as u32)) as i32
+    }
+
+    /// Internal database version reported by `DATABASEPROPERTYEX(db, 'Version')`,
+    /// `sys.sysdatabases.version`, and `sp_helpdb`.
+    #[inline]
+    pub const fn internal_db_version(self) -> i32 {
+        match self {
+            Self::Sql2019 => 904,
+            Self::Sql2022 => 957,
+            Self::Sql2025 => 998,
+        }
+    }
+
+    #[inline]
+    pub const fn resource_version(self) -> &'static str {
+        match self {
+            Self::Sql2019 => "15.00.2000",
+            Self::Sql2022 => "16.00.1000",
+            Self::Sql2025 => "17.00.1000",
+        }
+    }
+
+    #[inline]
+    pub const fn file_version(self) -> &'static str {
+        match self {
+            Self::Sql2019 => "2019.0150.2000.05",
+            Self::Sql2022 => "2022.0160.1000.06",
+            Self::Sql2025 => "2025.0170.1000.00",
+        }
+    }
+
+    #[inline]
     pub const fn major_version(self) -> &'static str {
         match self {
             Self::Sql2019 => "15",

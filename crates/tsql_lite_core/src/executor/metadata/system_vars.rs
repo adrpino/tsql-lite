@@ -90,19 +90,7 @@ static SYSTEM_VARIABLES: &[SystemVariable] = &[
     },
     SystemVariable {
         name: "@@OPTIONS",
-        handler: |ctx| {
-            let mut bits = 0i32;
-            if ctx.options.implicit_transactions { bits |= 2; }
-            if ctx.options.ansi_warnings { bits |= 8; }
-            if ctx.options.ansi_padding { bits |= 16; }
-            if ctx.options.ansi_nulls { bits |= 32; }
-            if ctx.options.arithabort { bits |= 64; }
-            if ctx.options.quoted_identifier { bits |= 256; }
-            if ctx.options.ansi_null_dflt_on { bits |= 1024; }
-            if ctx.options.concat_null_yields_null { bits |= 4096; }
-            if ctx.options.xact_abort { bits |= 16384; }
-            Value::Int(bits)
-        },
+        handler: |ctx| Value::Int(compute_options_bitmask(ctx)),
     },
     SystemVariable {
         name: "@@NESTLEVEL",
@@ -118,9 +106,41 @@ static SYSTEM_VARIABLES: &[SystemVariable] = &[
     },
     SystemVariable {
         name: "@@MICROSOFTVERSION",
-        handler: |_| Value::Int(0x10001009),
+        handler: |ctx| Value::Int(ctx.sql_version().microsoft_version()),
     },
 ];
+
+pub(crate) fn compute_options_bitmask(ctx: &ExecutionContext) -> i32 {
+    let mut bits = 0i32;
+    if ctx.options.implicit_transactions {
+        bits |= 2;
+    }
+    if ctx.options.ansi_warnings {
+        bits |= 8;
+    }
+    if ctx.options.ansi_padding {
+        bits |= 16;
+    }
+    if ctx.options.ansi_nulls {
+        bits |= 32;
+    }
+    if ctx.options.arithabort {
+        bits |= 64;
+    }
+    if ctx.options.quoted_identifier {
+        bits |= 256;
+    }
+    if ctx.options.ansi_null_dflt_on {
+        bits |= 1024;
+    }
+    if ctx.options.concat_null_yields_null {
+        bits |= 4096;
+    }
+    if ctx.options.xact_abort {
+        bits |= 16384;
+    }
+    bits
+}
 
 pub(crate) fn registered_system_variable_names() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = SYSTEM_VARIABLES.iter().map(|v| v.name).collect();

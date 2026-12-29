@@ -864,6 +864,51 @@ fn catalog_and_metadata_parity() -> DiffSuite {
                       WHERE referencing_id = OBJECT_ID('dbo.vOrdersMeta');",
                 ordered: true,
             },
+            DiffStep::Query {
+                label: "version_microsoftversion_matches_serverproperty",
+                sql: "SELECT CASE WHEN @@MICROSOFTVERSION =
+                        (CAST(SERVERPROPERTY('ProductMajorVersion') AS INT) * 16777216)
+                        + (CAST(SERVERPROPERTY('ProductMinorVersion') AS INT) * 65536)
+                        + CAST(SERVERPROPERTY('ProductBuild') AS INT)
+                      THEN 1 ELSE 0 END;",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "version_resource_version_format",
+                sql: "SELECT CASE WHEN CAST(SERVERPROPERTY('ResourceVersion') AS NVARCHAR(32)) =
+                        CONCAT(
+                            CAST(SERVERPROPERTY('ProductMajorVersion') AS NVARCHAR(8)),
+                            N'.',
+                            RIGHT(N'00' + CAST(SERVERPROPERTY('ProductMinorVersion') AS NVARCHAR(8)), 2),
+                            N'.',
+                            RIGHT(N'0000' + CAST(SERVERPROPERTY('ProductBuild') AS NVARCHAR(8)), 4)
+                        )
+                      THEN 1 ELSE 0 END;",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "version_system_db_recovery_models",
+                sql: "SELECT
+                        CAST(DATABASEPROPERTYEX('master', 'Recovery') AS NVARCHAR(16)),
+                        CAST(DATABASEPROPERTYEX('tempdb', 'Recovery') AS NVARCHAR(16)),
+                        CAST(DATABASEPROPERTYEX('model', 'Recovery') AS NVARCHAR(16)),
+                        CAST(DATABASEPROPERTYEX('msdb', 'Recovery') AS NVARCHAR(16));",
+                ordered: true,
+            },
+            DiffStep::Query {
+                label: "version_db_compat_and_internal_version_consistency",
+                sql: "SELECT
+                        CASE WHEN d.compatibility_level = s.cmptlevel
+                              AND d.compatibility_level = CAST(DATABASEPROPERTYEX('master', 'CompatibilityLevel') AS INT)
+                        THEN 1 ELSE 0 END,
+                        CASE WHEN s.version = CAST(DATABASEPROPERTYEX('master', 'Version') AS INT)
+                              AND s.version >= 904
+                        THEN 1 ELSE 0 END
+                      FROM sys.databases d
+                      JOIN sys.sysdatabases s ON s.dbid = d.database_id
+                      WHERE d.name = 'master';",
+                ordered: true,
+            },
         ],
     }
 }

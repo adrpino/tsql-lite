@@ -280,8 +280,10 @@ const SYSTEM_FUNCTIONS: &[BuiltinScalarFunction] = &[
     builtin!("@@NESTLEVEL" => |_args, _row, ctx, _catalog, _storage, _clock| {
         Ok(Value::Int(ctx.frame.depth as i32))
     }),
-    builtin!("@@OPTIONS" => |_args, _row, _ctx, _catalog, _storage, _clock| {
-        Ok(Value::Int(0))
+    builtin!("@@OPTIONS" => |_args, _row, ctx, _catalog, _storage, _clock| {
+        Ok(Value::Int(
+            crate::executor::metadata::system_vars::compute_options_bitmask(ctx),
+        ))
     }),
     builtin!("@@MAX_PRECISION" => |_args, _row, _ctx, _catalog, _storage, _clock| {
         Ok(Value::TinyInt(38))
@@ -289,8 +291,8 @@ const SYSTEM_FUNCTIONS: &[BuiltinScalarFunction] = &[
     builtin!("@@DATEFIRST" => |_args, _row, ctx, _catalog, _storage, _clock| {
         Ok(Value::TinyInt(ctx.metadata.datefirst as u8))
     }),
-    builtin!("@@MICROSOFTVERSION" => |_args, _row, _ctx, _catalog, _storage, _clock| {
-        Ok(system::properties::eval_microsoft_version())
+    builtin!("@@MICROSOFTVERSION" => |_args, _row, ctx, _catalog, _storage, _clock| {
+        Ok(system::properties::eval_microsoft_version(ctx.sql_version()))
     }),
     builtin!("ERROR_MESSAGE" => |_args, _row, ctx, _catalog, _storage, _clock| {
         system::diagnostics::eval_error_message(ctx)

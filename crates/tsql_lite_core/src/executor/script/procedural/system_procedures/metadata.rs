@@ -241,25 +241,31 @@ pub(crate) fn execute_sp_columns(
 }
 
 pub(crate) fn execute_sp_helpdb(
-    _exec: &mut ScriptExecutor<'_>,
+    exec: &mut ScriptExecutor<'_>,
     args: &[String],
+    sql_version: crate::version::SqlServerVersion,
 ) -> Result<QueryResult, DbError> {
     let mut rows = Vec::new();
     let filter_name = args.first();
+    let db_version = sql_version.internal_db_version();
 
-    for db in crate::executor::database_catalog::builtin_databases() {
+    for db in crate::executor::database_catalog::all_databases(exec.catalog) {
         if let Some(name) = filter_name {
             if !db.name.eq_ignore_ascii_case(name) {
                 continue;
             }
         }
+        let status = format!(
+            "Status=ONLINE, Updateability=READ_WRITE, UserAccess=MULTI_USER, Recovery={}, Version={}, Collation=SQL_Latin1_General_CP1_CI_AS, SQLSortOrder=52, IsAutoCreateStatistics, IsAutoUpdateStatistics",
+            db.recovery_model, db_version
+        );
         rows.push(vec![
-            Value::NVarChar(db.name.to_string()),
+            Value::NVarChar(db.name),
             Value::NVarChar("0 MB".into()), // db_size
             Value::NVarChar("sa".into()),   // owner
-            Value::Int(db.id),             // dbid
+            Value::Int(db.id),              // dbid
             Value::NVarChar("2025-01-01 00:00:00".into()), // created
-            Value::NVarChar("Status=ONLINE, Updateability=READ_WRITE, UserAccess=MULTI_USER, Recovery=FULL, Version=904, Collation=SQL_Latin1_General_CP1_CI_AS, SQLSortOrder=52, IsAutoCreateStatistics, IsAutoUpdateStatistics".into()), // status
+            Value::NVarChar(status),        // status
             Value::TinyInt(db.compatibility_level), // compatibility_level
         ]);
     }

@@ -69,7 +69,7 @@ pub(crate) fn eval_serverproperty(
         "RESOURCELASTMODIFIEDTIME" | "RESOURCELASTUPDATEDATETIME" => {
             Value::NVarChar("2024-01-01 00:00:00.000".to_string())
         }
-        "RESOURCEVERSION" => Value::NVarChar("16.0.1000.6".to_string()),
+        "RESOURCEVERSION" => Value::NVarChar(ctx.sql_version().resource_version().to_string()),
         "FILESTREAMCONFIGUREDLEVEL" | "FILESTREAMLEVEL" => Value::Int(0),
         "FILESTREAMSHAREDFOLDER" | "FILESTREAMEFFECTIVELEVEL" | "FILESTREAMSHARENAME" => {
             Value::Null
@@ -211,8 +211,8 @@ pub(crate) fn eval_collationproperty(
     }
 }
 
-pub(crate) fn eval_microsoft_version() -> Value {
-    Value::Int(0x1000_1009)
+pub(crate) fn eval_microsoft_version(sql_version: crate::version::SqlServerVersion) -> Value {
+    Value::Int(sql_version.microsoft_version())
 }
 
 pub(crate) fn eval_context_info(

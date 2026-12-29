@@ -42,6 +42,19 @@ where
     pub(crate) inner: Arc<SharedState<C, S>>,
 }
 
+fn apply_builtin_compat_defaults<C: EngineCatalog>(
+    catalog: &mut C,
+    version: crate::version::SqlServerVersion,
+) {
+    if version == crate::version::SqlServerVersion::Sql2022 {
+        return;
+    }
+    let opt = crate::ast::DatabaseOptionChange::CompatibilityLevel(version.max_compat_level());
+    for db in crate::executor::database_catalog::builtin_databases() {
+        let _ = catalog.set_database_option(db.name, &opt);
+    }
+}
+
 #[cfg(feature = "persistence")]
 impl DatabaseInner<CatalogImpl, crate::storage::RedbStorage> {
     pub fn new_persistent(path: &std::path::Path) -> Result<Self, DbError> {
@@ -83,7 +96,9 @@ impl DatabaseInner<CatalogImpl, crate::storage::RedbStorage> {
             *state.wal.lock() = Some(wal);
             state
         } else {
-            let mut state = SharedState::with_initial(CatalogImpl::new(), storage);
+            let mut catalog = CatalogImpl::new();
+            apply_builtin_compat_defaults(&mut catalog, version);
+            let mut state = SharedState::with_initial(catalog, storage);
             *state.durability.get_mut() = Box::new(durability);
             *state.wal.lock() = Some(wal);
             state
@@ -107,6 +122,7 @@ where
     pub fn with_version(version: crate::version::SqlServerVersion) -> Self {
         let mut catalog = C::default();
         let _ = catalog.create_schema("dbo");
+        apply_builtin_compat_defaults(&mut catalog, version);
         let mut state = SharedState::with_initial(catalog, S::default());
         state.sql_version = version;
         Self {
@@ -177,6 +193,7 @@ where
         let mut storage = self.inner.storage.write();
         let mut catalog = C::default();
         let _ = catalog.create_schema("dbo");
+        apply_builtin_compat_defaults(&mut catalog, self.inner.sql_version);
         storage.catalog = catalog;
         storage.storage = S::default();
         storage.commit_ts = 0;

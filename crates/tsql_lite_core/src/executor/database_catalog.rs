@@ -112,7 +112,7 @@ const BUILTIN_DATABASES: &[DatabaseDef] = &[
         id: 1,
         name: "master",
         compatibility_level: 160,
-        recovery_model: "FULL",
+        recovery_model: "SIMPLE",
     },
     DatabaseDef {
         id: 2,
@@ -130,7 +130,7 @@ const BUILTIN_DATABASES: &[DatabaseDef] = &[
         id: 4,
         name: "msdb",
         compatibility_level: 160,
-        recovery_model: "FULL",
+        recovery_model: "SIMPLE",
     },
     DatabaseDef {
         id: 5,
@@ -284,12 +284,6 @@ pub(crate) fn database_name_for_id_in(catalog: &dyn Catalog, id: i32) -> Option<
             .find(|u| u.id == id)
             .map(|u| u.name.clone())
     })
-}
-
-pub(crate) fn recovery_model_for_name(name: &str) -> Option<&'static str> {
-    builtin_databases()
-        .find(|db| db.name.eq_ignore_ascii_case(name))
-        .map(|db| db.recovery_model)
 }
 
 pub(crate) fn current_database_name<'a>(ctx: &'a ExecutionContext<'a>) -> &'a str {

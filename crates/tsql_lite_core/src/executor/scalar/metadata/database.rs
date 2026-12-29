@@ -9,7 +9,7 @@ use crate::executor::clock::Clock;
 use crate::executor::context::ExecutionContext;
 use crate::executor::database_catalog::{
     current_database_id_in, current_database_name, database_id_for_name_in,
-    database_name_for_id_in, recovery_model_for_name,
+    database_name_for_id_in,
 };
 use crate::executor::model::ContextTable;
 
@@ -53,11 +53,9 @@ pub(crate) fn eval_databasepropertyex(
         "ISANSINULLDEFAULT" | "ISANSI_NULL_DEFAULT" => {
             Value::Int(if ctx.metadata.ansi_nulls { 1 } else { 0 })
         }
-        "COMPATIBILITYLEVEL" => Value::Int(160),
+        "COMPATIBILITYLEVEL" => Value::Int(catalog.get_database_options(&db_name).compatibility_level as i32),
         "RECOVERY" | "RECOVERYMODEL" => Value::NVarChar(
-            recovery_model_for_name(&db_name)
-                .unwrap_or("FULL")
-                .to_string(),
+            catalog.get_database_options(&db_name).recovery_model,
         ),
         "ISAUTOSHRINK" | "ISAUTO_SHRINK_ON" => Value::Int(0),
         "ISAUTOCLOSE" | "ISAUTO_CLOSE_ON" => Value::Int(0),
@@ -81,7 +79,7 @@ pub(crate) fn eval_databasepropertyex(
         "ISAUTOUPDATESTATISTICSASYNC" | "ISAUTOUPDATESTATISTICSASYNC_ON" => Value::Int(0),
         "ISENCRYPTED" | "ISENCRYPTION_ON" => Value::Int(0),
         "ISPUBLISHED" | "ISSUBSCRIBED" | "ISMERGEPUBLISHED" | "ISDISTRIBUTOR" => Value::Int(0),
-        "VERSION" => Value::Int(957),
+        "VERSION" => Value::Int(ctx.sql_version().internal_db_version()),
         _ => Value::Null,
     })
 }

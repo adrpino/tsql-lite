@@ -123,6 +123,18 @@ pub fn build_prelogin_response(encryption: u8) -> Vec<u8> {
 }
 
 pub fn build_prelogin_response_with_mars(encryption: u8, mars_enabled: bool) -> Vec<u8> {
+    build_prelogin_response_for_version(
+        encryption,
+        mars_enabled,
+        tsql_lite_core::SqlServerVersion::default(),
+    )
+}
+
+pub fn build_prelogin_response_for_version(
+    encryption: u8,
+    mars_enabled: bool,
+    sql_version: tsql_lite_core::SqlServerVersion,
+) -> Vec<u8> {
     // 5 tokens * 5 bytes + 1 terminator = 26
     let token_table_size: u16 = 26;
 
@@ -166,10 +178,10 @@ pub fn build_prelogin_response_with_mars(encryption: u8, mars_enabled: bool) -> 
     b.put_u8(PRELOGIN_TERMINATOR);
 
     // Data section
-    b.put_u8(16); // major
-    b.put_u8(0); // minor
-    b.put_u16_be(0x1009); // build = 4105
-    b.put_u16_be(1); // sub_build = 1
+    b.put_u8(sql_version.major_num()); // major
+    b.put_u8(sql_version.minor_num()); // minor
+    b.put_u16_be(sql_version.build_num()); // build
+    b.put_u16_be(0); // sub_build (matches live SQL Server PRELOGIN responses)
     b.put_u8(encryption); // encryption level
     b.put_u8(0x00); // instance (empty)
     b.put_u32_be(0); // thread id

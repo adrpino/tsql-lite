@@ -288,6 +288,18 @@ pub fn write_info(
 }
 
 pub fn write_loginack(b: &mut PacketBuilder, tds_version: u32) {
+    write_loginack_for_version(
+        b,
+        tds_version,
+        tsql_lite_core::SqlServerVersion::default(),
+    );
+}
+
+pub fn write_loginack_for_version(
+    b: &mut PacketBuilder,
+    tds_version: u32,
+    sql_version: tsql_lite_core::SqlServerVersion,
+) {
     // Build the data portion first
     let mut data_b = PacketBuilder::new();
     data_b.put_u8(0x01); // Interface: SQL_TSQL
@@ -297,10 +309,10 @@ pub fn write_loginack(b: &mut PacketBuilder, tds_version: u32) {
     data_b.put_u8(prog_name.encode_utf16().count() as u8); // ProgNameLen
     data_b.put_utf16le(prog_name); // ProgName
 
-    // Version: 16.0.4105.1 (SQL Server 2022) — BuildNum is big-endian per [MS-TDS] §2.2.7.14.
-    data_b.put_u8(16); // MajorVer
-    data_b.put_u8(0); // MinorVer
-    data_b.put_u16_be(0x1009); // BuildNum (4105)
+    // BuildNum is big-endian per [MS-TDS] §2.2.7.14.
+    data_b.put_u8(sql_version.major_num()); // MajorVer
+    data_b.put_u8(sql_version.minor_num()); // MinorVer
+    data_b.put_u16_be(sql_version.build_num()); // BuildNum
 
     let data_bytes = data_b.as_bytes();
 

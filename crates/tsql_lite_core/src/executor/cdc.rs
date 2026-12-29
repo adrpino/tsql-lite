@@ -20,7 +20,6 @@ pub(crate) const OP_UPDATE_BEFORE: i32 = 3;
 pub(crate) const OP_UPDATE_AFTER: i32 = 4;
 
 const CT_COL_START_LSN: usize = 0;
-const CT_COL_END_LSN: usize = 1;
 const CT_COL_SEQVAL: usize = 2;
 const CT_COL_OPERATION: usize = 3;
 const CT_COL_UPDATE_MASK: usize = 4;
@@ -144,11 +143,7 @@ fn change_tables_def(catalog: &mut dyn Catalog, cdc_schema: &str, schema_id: u32
             make_col(catalog, "index_name", DataType::NVarChar { max_len: 128 }, true),
             make_col(catalog, "filegroup_name", DataType::NVarChar { max_len: 128 }, true),
             make_col(catalog, "create_date", DataType::DateTime, true),
-            make_col(catalog, "index_column_list", DataType::NVarChar { max_len: 4000 }, true),
-            make_col(catalog, "captured_column_list", DataType::NVarChar { max_len: 4000 }, true),
-            make_col(catalog, "source_schema", DataType::NVarChar { max_len: 128 }, false),
-            make_col(catalog, "source_table", DataType::NVarChar { max_len: 128 }, false),
-            make_col(catalog, "ct_table_name", DataType::NVarChar { max_len: 128 }, false),
+            make_col(catalog, "partition_switch", DataType::Bit, true),
         ],
         check_constraints: Vec::new(),
         foreign_keys: Vec::new(),
@@ -193,10 +188,8 @@ pub(crate) fn disable_db(
         .find_table(&cdc_schema, CHANGE_TABLES_TABLE)
         .is_none()
     {
-        return Err(DbError::Execution(format!(
-            "Database '{}' is not enabled for Change Data Capture.",
-            db_name
-        )));
+        // SQL Server prints an informational message (not a TRY/CATCH-caught error).
+        return Ok(());
     }
     let to_drop: Vec<(String, u32)> = catalog
         .get_tables()
@@ -238,7 +231,7 @@ fn read_change_entries(
     let mut out = Vec::new();
     for entry in storage.scan_rows(ct_meta.id)? {
         let row = entry?;
-        if row.deleted || row.values.len() < 17 {
+        if row.deleted || row.values.len() < 13 {
             continue;
         }
         let ct_table_id = row.values[0].to_integer_i64().unwrap_or(0) as u32;
@@ -260,11 +253,38 @@ fn read_change_entries(
             Some(row.values[9].to_string_value())
         };
         let create_date = row.values[11].clone();
-        let index_columns = parse_col_list(&row.values[12].to_string_value());
-        let captured_columns = parse_col_list(&row.values[13].to_string_value());
-        let source_schema = row.values[14].to_string_value();
-        let source_table = row.values[15].to_string_value();
-        let ct_table_name = row.values[16].to_string_value();
+        let ct_table_name = format!("{capture_instance}_CT");
+        let src_table_def = catalog
+            .get_tables()
+            .iter()
+            .find(|t| t.id == source_object_id);
+        let (source_schema, source_table, index_columns) = if let Some(t) = src_table_def {
+            (
+                bare_schema_name(&t.schema_name).to_string(),
+                t.name.clone(),
+                t.columns
+                    .iter()
+                    .filter(|c| c.primary_key)
+                    .map(|c| c.name.clone())
+                    .collect(),
+            )
+        } else {
+            (String::new(), String::new(), Vec::new())
+        };
+        let captured_columns = catalog
+            .find_table(cdc_schema, &ct_table_name)
+            .map(|ct| {
+                let end = ct.columns.len().saturating_sub(1);
+                if end > CT_FIRST_DATA_COL {
+                    ct.columns[CT_FIRST_DATA_COL..end]
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap_or_default();
         out.push(CaptureEntry {
             ct_table_name,
             ct_table_id,
@@ -339,10 +359,14 @@ pub(crate) fn enable_table(
         .find_table(&cdc_schema, CHANGE_TABLES_TABLE)
         .map(|t| t.id)
     else {
-        return Err(DbError::Execution(format!(
-            "Database '{}' is not enabled for Change Data Capture.",
-            db_name
-        )));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 22901,
+            message: format!(
+                "The database '{}' is not enabled for Change Data Capture. Ensure that the correct database context is set and retry the operation. To report on the databases enabled for Change Data Capture, query the is_cdc_enabled column in the sys.databases catalog view.",
+                db_name
+            ),
+        });
     };
     let scoped_src_schema = if crate::executor::database_catalog::is_user_database(catalog, db_name)
         && !source_schema.contains(DB_SCHEMA_SEP)
@@ -380,10 +404,11 @@ pub(crate) fn enable_table(
         .map(|c| c.name.clone())
         .collect();
     if supports_net_changes && pk_cols.is_empty() {
-        return Err(DbError::Execution(format!(
-            "Cannot set @supports_net_changes = 1 for table '{}.{}' because it has no primary key.",
-            source_schema, src_table.name
-        )));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 22939,
+            message: "The parameter @supports_net_changes is set to 1, but the source table does not have a primary key defined and no alternate unique index has been specified.".into(),
+        });
     }
 
     let selected_cols: Vec<ColumnDef> = if let Some(list_raw) = captured_column_list {
@@ -437,16 +462,6 @@ pub(crate) fn enable_table(
     storage.ensure_table(ct_table_id)?;
 
     let start_lsn = lsn_from_u128(next_lsn_in_db(catalog, storage, &cdc_schema)?);
-    let idx_list = pk_cols
-        .iter()
-        .map(|c| format!("[{c}]"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let cap_list = selected_cols
-        .iter()
-        .map(|c| format!("[{}]", c.name))
-        .collect::<Vec<_>>()
-        .join(", ");
     let pk_index_name = if pk_cols.is_empty() {
         Value::Null
     } else {
@@ -468,15 +483,7 @@ pub(crate) fn enable_table(
             pk_index_name,
             Value::Null,
             Value::DateTime(clock.now_datetime_literal()),
-            if idx_list.is_empty() {
-                Value::Null
-            } else {
-                Value::NVarChar(idx_list)
-            },
-            Value::NVarChar(cap_list),
-            Value::NVarChar(source_schema.to_string()),
-            Value::NVarChar(src_table.name),
-            Value::NVarChar(ct_table_name),
+            Value::Bit(false),
         ],
         deleted: false,
     };
@@ -497,10 +504,14 @@ pub(crate) fn disable_table(
         .find_table(&cdc_schema, CHANGE_TABLES_TABLE)
         .map(|t| t.id)
     else {
-        return Err(DbError::Execution(format!(
-            "Database '{}' is not enabled for Change Data Capture.",
-            db_name
-        )));
+        return Err(DbError::Custom {
+            class: 16,
+            number: 22901,
+            message: format!(
+                "The database '{}' is not enabled for Change Data Capture. Ensure that the correct database context is set and retry the operation. To report on the databases enabled for Change Data Capture, query the is_cdc_enabled column in the sys.databases catalog view.",
+                db_name
+            ),
+        });
     };
     let rows: Vec<(usize, StoredRow)> = storage
         .scan_rows(meta_table_id)?
@@ -509,14 +520,19 @@ pub(crate) fn disable_table(
         .collect();
     let mut matched = None;
     for (idx, row) in rows {
+        let src_obj_id = row.values[2].to_integer_i64().unwrap_or(0) as u32;
         let ci = row.values[3].to_string_value();
-        let ss = row.values[14].to_string_value();
-        let st = row.values[15].to_string_value();
+        let (ss, st) = catalog
+            .get_tables()
+            .iter()
+            .find(|t| t.id == src_obj_id)
+            .map(|t| (bare_schema_name(&t.schema_name).to_string(), t.name.clone()))
+            .unwrap_or_default();
         if (capture_instance.eq_ignore_ascii_case("all") || ci.eq_ignore_ascii_case(capture_instance))
             && ss.eq_ignore_ascii_case(source_schema)
             && st.eq_ignore_ascii_case(source_name)
         {
-            matched = Some((idx, row.values[16].to_string_value()));
+            matched = Some((idx, format!("{ci}_CT")));
             break;
         }
     }
@@ -716,6 +732,15 @@ fn push_ct_row(
     Ok(())
 }
 
+fn all_ones_update_mask(col_count: usize) -> Vec<u8> {
+    let byte_len = col_count.div_ceil(8).max(1);
+    let mut mask = vec![0u8; byte_len];
+    for ordinal in 0..col_count {
+        mask[ordinal / 8] |= 1u8 << (ordinal % 8);
+    }
+    mask
+}
+
 pub(crate) fn capture_insert(
     catalog: &dyn Catalog,
     storage: &mut dyn Storage,
@@ -728,10 +753,21 @@ pub(crate) fn capture_insert(
     }
     let cdc_schema = cdc_schema_for_table_schema(&table.schema_name);
     let lsn_num = next_lsn_in_db(catalog, storage, &cdc_schema)?;
-    let lsn = lsn_from_u128(lsn_num);
+    let start_lsn = lsn_from_u128(lsn_num);
+    let seqval = lsn_from_u128(lsn_num + 1);
     for e in captures {
         let positions = captured_col_positions(table, &e.captured_columns);
-        push_ct_row(storage, e.ct_table_id, &lsn, &lsn, OP_INSERT, None, row, &positions)?;
+        let mask = all_ones_update_mask(positions.len());
+        push_ct_row(
+            storage,
+            e.ct_table_id,
+            &start_lsn,
+            &seqval,
+            OP_INSERT,
+            Some(mask),
+            row,
+            &positions,
+        )?;
     }
     Ok(())
 }
@@ -750,7 +786,8 @@ pub(crate) fn capture_update(
     let cdc_schema = cdc_schema_for_table_schema(&table.schema_name);
     let base_lsn = next_lsn_in_db(catalog, storage, &cdc_schema)?;
     let start_lsn = lsn_from_u128(base_lsn);
-    let seq_after = lsn_from_u128(base_lsn + 1);
+    let seq_before = lsn_from_u128(base_lsn + 1);
+    let seq_after = lsn_from_u128(base_lsn + 2);
     for e in captures {
         let positions = captured_col_positions(table, &e.captured_columns);
         let mask = build_update_mask(old_row, new_row, &positions);
@@ -758,7 +795,7 @@ pub(crate) fn capture_update(
             storage,
             e.ct_table_id,
             &start_lsn,
-            &start_lsn,
+            &seq_before,
             OP_UPDATE_BEFORE,
             Some(mask.clone()),
             old_row,
@@ -790,10 +827,21 @@ pub(crate) fn capture_delete(
     }
     let cdc_schema = cdc_schema_for_table_schema(&table.schema_name);
     let lsn_num = next_lsn_in_db(catalog, storage, &cdc_schema)?;
-    let lsn = lsn_from_u128(lsn_num);
+    let start_lsn = lsn_from_u128(lsn_num);
+    let seqval = lsn_from_u128(lsn_num + 1);
     for e in captures {
         let positions = captured_col_positions(table, &e.captured_columns);
-        push_ct_row(storage, e.ct_table_id, &lsn, &lsn, OP_DELETE, None, old_row, &positions)?;
+        let mask = all_ones_update_mask(positions.len());
+        push_ct_row(
+            storage,
+            e.ct_table_id,
+            &start_lsn,
+            &seqval,
+            OP_DELETE,
+            Some(mask),
+            old_row,
+            &positions,
+        )?;
     }
     Ok(())
 }
@@ -877,15 +925,12 @@ fn row_lsn_in_range(row: &StoredRow, from: u128, to: u128) -> bool {
 fn tvf_output_table_def(
     ct_table: &TableDef,
     tvf_name: &str,
-    include_end_lsn: bool,
+    include_seqval: bool,
 ) -> TableDef {
-    let mut columns = vec![
-        ct_table.columns[CT_COL_START_LSN].clone(),
-    ];
-    if include_end_lsn {
-        columns.push(ct_table.columns[CT_COL_END_LSN].clone());
+    let mut columns = vec![ct_table.columns[CT_COL_START_LSN].clone()];
+    if include_seqval {
+        columns.push(ct_table.columns[CT_COL_SEQVAL].clone());
     }
-    columns.push(ct_table.columns[CT_COL_SEQVAL].clone());
     columns.push(ct_table.columns[CT_COL_OPERATION].clone());
     columns.push(ct_table.columns[CT_COL_UPDATE_MASK].clone());
     for c in &ct_table.columns[CT_FIRST_DATA_COL..ct_table.columns.len() - 1] {
@@ -903,14 +948,13 @@ fn tvf_output_table_def(
     }
 }
 
-fn project_ct_row(row: &StoredRow, include_end_lsn: bool) -> StoredRow {
+fn project_ct_row(row: &StoredRow, include_seqval: bool) -> StoredRow {
     let end = row.values.len().saturating_sub(1); // omit __$command_id
     let mut values = Vec::with_capacity(end);
     values.push(row.values[CT_COL_START_LSN].clone());
-    if include_end_lsn {
-        values.push(row.values[CT_COL_END_LSN].clone());
+    if include_seqval {
+        values.push(row.values[CT_COL_SEQVAL].clone());
     }
-    values.push(row.values[CT_COL_SEQVAL].clone());
     values.push(row.values[CT_COL_OPERATION].clone());
     values.push(row.values[CT_COL_UPDATE_MASK].clone());
     for v in &row.values[CT_FIRST_DATA_COL..end] {
@@ -961,7 +1005,7 @@ pub(crate) fn bind_all_changes_tvf(
         if op == OP_UPDATE_BEFORE && !include_update_old {
             continue;
         }
-        rows.push(project_ct_row(&row, false));
+        rows.push(project_ct_row(&row, true));
     }
     rows.sort_by(|a, b| {
         let la = value_as_lsn_u128(&a.values[0]);
@@ -976,7 +1020,7 @@ pub(crate) fn bind_all_changes_tvf(
         table: Arc::new(tvf_output_table_def(
             ct_table,
             &format!("fn_cdc_get_all_changes_{}", capture_instance),
-            false,
+            true,
         )),
         alias: Arc::from(alias),
         virtual_rows: Some(crate::executor::model::wrap_virtual_rows(rows)),
@@ -1125,7 +1169,7 @@ pub(crate) fn bind_net_changes_tvf(
         if let Some(Some((op, mut row))) = per_pk.remove(&k) {
             if filter_mode == "all" {
                 row.values[CT_COL_UPDATE_MASK] = Value::Null;
-            } else if filter_mode == "all with merge" && op == OP_UPDATE_AFTER {
+            } else if filter_mode == "all with merge" && matches!(op, OP_INSERT | OP_UPDATE_AFTER) {
                 row.values[CT_COL_OPERATION] = Value::Int(5);
                 row.values[CT_COL_UPDATE_MASK] = Value::Null;
             }

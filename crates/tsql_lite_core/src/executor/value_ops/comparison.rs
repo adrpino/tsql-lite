@@ -1,6 +1,7 @@
 use super::super::value_helpers::{rescale_raw, value_to_f64};
 use crate::types::{format_vector, Value};
 use chrono::{NaiveDate, NaiveDateTime};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,8 +49,8 @@ pub fn compare_values(a: &Value, b: &Value) -> Ordering {
     let a = unwrap_sql_variant(a);
     let b = unwrap_sql_variant(b);
 
-    let cat_a = categorize(&a);
-    let cat_b = categorize(&b);
+    let cat_a = categorize(a);
+    let cat_b = categorize(b);
 
     match (cat_a, cat_b) {
         (ValueCategory::Null, ValueCategory::Null) => Ordering::Equal,
@@ -67,8 +68,8 @@ pub fn compare_values(a: &Value, b: &Value) -> Ordering {
         | (ValueCategory::Integer, ValueCategory::Float)
         | (ValueCategory::Float, ValueCategory::Decimal)
         | (ValueCategory::Decimal, ValueCategory::Float) => {
-            let af = value_to_f64(&a).unwrap_or(0.0);
-            let bf = value_to_f64(&b).unwrap_or(0.0);
+            let af = value_to_f64(a).unwrap_or(0.0);
+            let bf = value_to_f64(b).unwrap_or(0.0);
             af.partial_cmp(&bf).unwrap_or(Ordering::Equal)
         }
 
@@ -85,46 +86,46 @@ pub fn compare_values(a: &Value, b: &Value) -> Ordering {
         (ValueCategory::Money, ValueCategory::Money)
         | (ValueCategory::Money, ValueCategory::Integer)
         | (ValueCategory::Integer, ValueCategory::Money) => {
-            let am = extract_money_raw(&a);
-            let bm = extract_money_raw(&b);
+            let am = extract_money_raw(a);
+            let bm = extract_money_raw(b);
             am.cmp(&bm)
         }
 
         (ValueCategory::Money, ValueCategory::Float)
         | (ValueCategory::Float, ValueCategory::Money) => {
-            let af = value_to_f64(&a).unwrap_or(0.0);
-            let bf = value_to_f64(&b).unwrap_or(0.0);
+            let af = value_to_f64(a).unwrap_or(0.0);
+            let bf = value_to_f64(b).unwrap_or(0.0);
             af.partial_cmp(&bf).unwrap_or(Ordering::Equal)
         }
 
         (ValueCategory::String, ValueCategory::String) => {
-            compare_sql_strings(&extract_string(&a), &extract_string(&b))
+            compare_sql_strings(&extract_string(a), &extract_string(b))
         }
 
         (ValueCategory::Integer, ValueCategory::String)
         | (ValueCategory::Decimal, ValueCategory::String)
         | (ValueCategory::Float, ValueCategory::String)
-        | (ValueCategory::Money, ValueCategory::String) => compare_numeric_with_string(&a, &b),
+        | (ValueCategory::Money, ValueCategory::String) => compare_numeric_with_string(a, b),
 
         (ValueCategory::String, ValueCategory::Integer)
         | (ValueCategory::String, ValueCategory::Decimal)
         | (ValueCategory::String, ValueCategory::Float)
         | (ValueCategory::String, ValueCategory::Money) => {
-            compare_numeric_with_string(&b, &a).reverse()
+            compare_numeric_with_string(b, a).reverse()
         }
 
         (ValueCategory::DateTime, ValueCategory::DateTime) => {
-            if let (Some(da), Some(db)) = (normalize_datetime(&a), normalize_datetime(&b)) {
+            if let (Some(da), Some(db)) = (normalize_datetime(a), normalize_datetime(b)) {
                 da.cmp(&db)
             } else {
-                extract_string(&a).cmp(&extract_string(&b))
+                extract_string(a).cmp(&extract_string(b))
             }
         }
 
         (ValueCategory::DateTime, ValueCategory::String) => {
             if let (Some(da), Ok(db)) = (
-                normalize_datetime(&a),
-                super::formatting::parse_datetime_string(&extract_string(&b), "mdy"),
+                normalize_datetime(a),
+                super::formatting::parse_datetime_string(&extract_string(b), "mdy"),
             ) {
                 da.cmp(&db)
             } else {
@@ -134,8 +135,8 @@ pub fn compare_values(a: &Value, b: &Value) -> Ordering {
 
         (ValueCategory::String, ValueCategory::DateTime) => {
             if let (Ok(da), Some(db)) = (
-                super::formatting::parse_datetime_string(&extract_string(&a), "mdy"),
-                normalize_datetime(&b),
+                super::formatting::parse_datetime_string(&extract_string(a), "mdy"),
+                normalize_datetime(b),
             ) {
                 da.cmp(&db)
             } else {
@@ -143,42 +144,42 @@ pub fn compare_values(a: &Value, b: &Value) -> Ordering {
             }
         }
 
-        (ValueCategory::Uuid, ValueCategory::Uuid) => match (&a, &b) {
+        (ValueCategory::Uuid, ValueCategory::Uuid) => match (a, b) {
             (Value::UniqueIdentifier(ua), Value::UniqueIdentifier(ub)) => ua.cmp(ub),
-            _ => extract_string(&a).cmp(&extract_string(&b)),
+            _ => extract_string(a).cmp(&extract_string(b)),
         },
 
         (ValueCategory::Uuid, ValueCategory::String) => {
             if let (Value::UniqueIdentifier(ua), Ok(ub)) =
-                (&a, uuid::Uuid::parse_str(extract_string(&b).trim()))
+                (a, uuid::Uuid::parse_str(extract_string(b).trim()))
             {
                 ua.cmp(&ub)
             } else {
-                extract_string(&a)
+                extract_string(a)
                     .to_ascii_lowercase()
-                    .cmp(&extract_string(&b).trim().to_ascii_lowercase())
+                    .cmp(&extract_string(b).trim().to_ascii_lowercase())
             }
         }
 
         (ValueCategory::String, ValueCategory::Uuid) => {
             if let (Ok(ua), Value::UniqueIdentifier(ub)) =
-                (uuid::Uuid::parse_str(extract_string(&a).trim()), &b)
+                (uuid::Uuid::parse_str(extract_string(a).trim()), b)
             {
                 ua.cmp(ub)
             } else {
-                extract_string(&a)
+                extract_string(a)
                     .trim()
                     .to_ascii_lowercase()
-                    .cmp(&extract_string(&b).to_ascii_lowercase())
+                    .cmp(&extract_string(b).to_ascii_lowercase())
             }
         }
 
-        (ValueCategory::Binary, ValueCategory::Binary) => extract_bytes(&a).cmp(extract_bytes(&b)),
+        (ValueCategory::Binary, ValueCategory::Binary) => extract_bytes(a).cmp(extract_bytes(b)),
         (ValueCategory::Vector, ValueCategory::Vector) => {
-            extract_vector(&a).cmp(extract_vector(&b))
+            extract_vector(a).cmp(extract_vector(b))
         }
 
-        _ => value_key(&a).cmp(&value_key(&b)),
+        _ => value_key(a).cmp(&value_key(b)),
     }
 }
 
@@ -251,6 +252,19 @@ pub fn value_key(v: &Value) -> String {
 fn compare_sql_strings(a: &str, b: &str) -> Ordering {
     let a = a.trim_end_matches(' ');
     let b = b.trim_end_matches(' ');
+    if a.is_ascii() && b.is_ascii() {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        let min_len = ab.len().min(bb.len());
+        for i in 0..min_len {
+            let la = ab[i].to_ascii_lowercase();
+            let lb = bb[i].to_ascii_lowercase();
+            if la != lb {
+                return la.cmp(&lb);
+            }
+        }
+        return ab.len().cmp(&bb.len());
+    }
     let mut ai = a.chars();
     let mut bi = b.chars();
     loop {
@@ -262,7 +276,11 @@ fn compare_sql_strings(a: &str, b: &str) -> Ordering {
                 if ca == cb {
                     continue;
                 }
-                let ord = ca.to_lowercase().cmp(cb.to_lowercase());
+                let ord = if ca.is_ascii() && cb.is_ascii() {
+                    ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase())
+                } else {
+                    ca.to_lowercase().cmp(cb.to_lowercase())
+                };
                 if ord != Ordering::Equal {
                     return ord;
                 }
@@ -271,35 +289,45 @@ fn compare_sql_strings(a: &str, b: &str) -> Ordering {
     }
 }
 
-fn unwrap_sql_variant(v: &Value) -> Value {
+fn unwrap_sql_variant(v: &Value) -> &Value {
     match v {
         Value::SqlVariant(inner) => unwrap_sql_variant(inner),
-        other => other.clone(),
+        other => other,
     }
 }
 
 fn compare_numeric_with_string(num: &Value, str_val: &Value) -> Ordering {
-    let num_str = num.to_string_value();
-    if let Some((ar, as_)) = parse_string_as_numeric(&num_str) {
-        let str_parsed = parse_string_as_numeric(&extract_string(str_val));
-        if let Some((br, bs)) = str_parsed {
-            return crate::executor::decimal_precision::compare_decimals_exact(ar, as_, br, bs);
+    let s = extract_string(str_val);
+    if let Some((br, bs)) = parse_string_as_numeric(&s) {
+        match num {
+            Value::Float(_) => {
+                let af = value_to_f64(num).unwrap_or(0.0);
+                let bf = br as f64 / 10_f64.powi(bs as i32);
+                return af.partial_cmp(&bf).unwrap_or(Ordering::Equal);
+            }
+            _ => {
+                let (ar, as_) = num.to_decimal_parts();
+                return crate::executor::decimal_precision::compare_decimals_exact(ar, as_, br, bs);
+            }
         }
     }
+    let num_str = num.to_string_value();
     num_str.cmp(&str_val.to_string_value())
 }
 
-fn extract_string(v: &Value) -> String {
+fn extract_string(v: &Value) -> Cow<'_, str> {
     match v {
-        Value::Char(s) | Value::VarChar(s) | Value::NChar(s) | Value::NVarChar(s) => s.clone(),
-        Value::Date(d) => d.format("%Y-%m-%d").to_string(),
-        Value::Time(t) => t.format("%H:%M:%S%.f").to_string(),
-        Value::DateTime(dt) | Value::DateTime2(dt) | Value::SmallDateTime(dt) => {
-            dt.format("%Y-%m-%d %H:%M:%S%.f").to_string()
+        Value::Char(s) | Value::VarChar(s) | Value::NChar(s) | Value::NVarChar(s) => {
+            Cow::Borrowed(s.as_str())
         }
-        Value::DateTimeOffset(s) => s.clone(),
-        Value::UniqueIdentifier(u) => u.to_string(),
-        _ => String::new(),
+        Value::Date(d) => Cow::Owned(d.format("%Y-%m-%d").to_string()),
+        Value::Time(t) => Cow::Owned(t.format("%H:%M:%S%.f").to_string()),
+        Value::DateTime(dt) | Value::DateTime2(dt) | Value::SmallDateTime(dt) => {
+            Cow::Owned(dt.format("%Y-%m-%d %H:%M:%S%.f").to_string())
+        }
+        Value::DateTimeOffset(s) => Cow::Borrowed(s.as_str()),
+        Value::UniqueIdentifier(u) => Cow::Owned(u.to_string()),
+        _ => Cow::Borrowed(""),
     }
 }
 

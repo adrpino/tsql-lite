@@ -57,6 +57,9 @@ pub(crate) async fn execute_sql_with_outputs<W: AsyncWriteExt + Unpin>(
 ) -> Result<bool, tsql_lite_core::error::DbError> {
     if sql.is_empty() {
         let mut b = PacketBuilder::new();
+        if let Some((new_db, old_db)) = session.pending_envchange_db.take() {
+            tokens::write_envchange_database(&mut b, &new_db, &old_db);
+        }
         tokens::write_done(&mut b, tokens::DONE_FINAL, 1, 0);
         let _ = packet::write_packet(writer, TABULAR_RESULT, b.as_bytes()).await;
         return Ok(true);
@@ -139,6 +142,9 @@ pub(crate) async fn execute_sql_with_outputs<W: AsyncWriteExt + Unpin>(
 
             let count = results.len();
             let mut b = PacketBuilder::with_capacity(4096);
+            if let Some((new_db, old_db)) = session.pending_envchange_db.take() {
+                tokens::write_envchange_database(&mut b, &new_db, &old_db);
+            }
             for msg in &print_messages {
                 tokens::write_info(&mut b, 0, 1, 0, msg, "tsql_lite_server", "", 1);
             }
@@ -186,7 +192,14 @@ pub(crate) async fn execute_sql_with_outputs<W: AsyncWriteExt + Unpin>(
                 e
             );
             let err_resp = build_error_response(&e);
-            let _ = packet::write_packet(writer, TABULAR_RESULT, &err_resp.data).await;
+            if let Some((new_db, old_db)) = session.pending_envchange_db.take() {
+                let mut b = PacketBuilder::with_capacity(err_resp.data.len() + 64);
+                tokens::write_envchange_database(&mut b, &new_db, &old_db);
+                b.put_bytes(&err_resp.data);
+                let _ = packet::write_packet(writer, TABULAR_RESULT, b.as_bytes()).await;
+            } else {
+                let _ = packet::write_packet(writer, TABULAR_RESULT, &err_resp.data).await;
+            }
         }
     }
 

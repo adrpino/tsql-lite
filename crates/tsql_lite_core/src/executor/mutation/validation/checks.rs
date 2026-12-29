@@ -13,10 +13,14 @@ pub(crate) fn validate_row_against_table(
 ) -> Result<(), DbError> {
     for (col, value) in table.columns.iter().zip(values.iter()) {
         if !col.nullable && value.is_null() {
-            return Err(DbError::Execution(format!(
-                "column '{}' does not allow NULL",
-                col.name
-            )));
+            return Err(DbError::Custom {
+                class: 16,
+                number: 515,
+                message: format!(
+                    "Cannot insert the value NULL into column '{}', table '{}'; column does not allow nulls. UPDATE fails.",
+                    col.name, table.name
+                ),
+            });
         }
     }
     Ok(())
@@ -79,17 +83,13 @@ pub(crate) fn validate_check_constraint_on_rows(
     storage: &dyn crate::storage::Storage,
     clock: &dyn Clock,
 ) -> Result<(), DbError> {
-    let rows: Vec<StoredRow> = storage
-        .scan_rows(table.id)?
-        .filter_map(|r| match r {
-            Ok(row) if !row.deleted => Some(Ok(row)),
-            Ok(_) => None,
-            Err(e) => Some(Err(e)),
-        })
-        .collect::<Result<Vec<_>, DbError>>()?;
     let table_arc = std::sync::Arc::new(table.clone());
     let alias_arc: std::sync::Arc<str> = std::sync::Arc::from(table.name.as_str());
-    for row in rows {
+    for entry in storage.scan_rows(table.id)? {
+        let row = entry?;
+        if row.deleted {
+            continue;
+        }
         let joined = super::super::super::model::single_row_context_arc(
             std::sync::Arc::clone(&table_arc),
             std::sync::Arc::clone(&alias_arc),
@@ -98,11 +98,46 @@ pub(crate) fn validate_check_constraint_on_rows(
         let check_val =
             super::super::super::evaluator::eval_expr(expr, &joined, ctx, catalog, storage, clock)?;
         if !check_val.is_null() && !super::super::super::value_ops::truthy(&check_val) {
-            return Err(DbError::Execution(format!(
-                "The ALTER TABLE statement conflicted with the CHECK constraint '{}'.",
-                constraint_name
-            )));
+            return Err(DbError::Custom {
+                class: 16,
+                number: 547,
+                message: format!(
+                    "The ALTER TABLE statement conflicted with the CHECK constraint \"{}\". The conflict occurred in table \"{}\".",
+                    constraint_name, table.name
+                ),
+            });
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{parse_batch, Engine};
+
+    #[test]
+    fn alter_table_check_conflict_returns_547_and_update_null_returns_515() {
+        let engine = Engine::new();
+        engine
+            .execute_batch(
+                parse_batch(
+                    "CREATE TABLE dbo.ChkT (Id INT NOT NULL, Amt INT NOT NULL);
+                     INSERT INTO dbo.ChkT (Id, Amt) VALUES (1, -5);",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let err_547 = engine
+            .execute_batch(
+                parse_batch("ALTER TABLE dbo.ChkT ADD CONSTRAINT CK_Pos CHECK (Amt >= 0);")
+                    .unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(err_547.number(), 547);
+
+        let err_515 = engine
+            .execute_batch(parse_batch("UPDATE dbo.ChkT SET Amt = NULL WHERE Id = 1;").unwrap())
+            .unwrap_err();
+        assert_eq!(err_515.number(), 515);
+    }
 }

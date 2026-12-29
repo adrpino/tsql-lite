@@ -363,9 +363,12 @@ impl<'a> WindowExecutor<'a> {
                     Expr::Wildcard => {
                         for ct in row {
                             if let Some(r) = &ct.row {
-                                projected_row.extend(r.values.clone());
+                                projected_row.extend(r.values.iter().cloned());
                             } else {
-                                projected_row.extend(vec![Value::Null; ct.table.columns.len()]);
+                                projected_row.extend(std::iter::repeat_n(
+                                    Value::Null,
+                                    ct.table.columns.len(),
+                                ));
                             }
                         }
                     }
@@ -377,9 +380,12 @@ impl<'a> WindowExecutor<'a> {
                             if matches {
                                 found_any = true;
                                 if let Some(r) = &ct.row {
-                                    projected_row.extend(r.values.clone());
+                                    projected_row.extend(r.values.iter().cloned());
                                 } else {
-                                    projected_row.extend(vec![Value::Null; ct.table.columns.len()]);
+                                    projected_row.extend(std::iter::repeat_n(
+                                        Value::Null,
+                                        ct.table.columns.len(),
+                                    ));
                                 }
                             }
                         }

@@ -27,6 +27,17 @@ use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let ab = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= (ab ^ bb) as usize;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 /// Negotiates the `[MS-TDS] §2.2.6.5` PRELOGIN encryption byte and whether the
 /// connection upgrades to full-session TLS immediately after PRELOGIN.
 ///
@@ -415,7 +426,9 @@ impl TdsSession {
         );
 
         if let Some(ref creds) = self.config.auth {
-            if login.username != creds.user || login.password != creds.password {
+            let user_ok = login.username.eq_ignore_ascii_case(&creds.user);
+            let pw_ok = ct_eq_bytes(login.password.as_bytes(), creds.password.as_bytes());
+            if !user_ok || !pw_ok {
                 log::warn!(
                     "[conn={}] Login rejected for user={} against configured SQL auth",
                     self.connection_id,
@@ -742,10 +755,14 @@ impl TdsSession {
 
         if header.status & packet::STATUS_RESET != 0 {
             log::debug!("[conn={}] STATUS_RESET connection", self.connection_id);
+            let old_db = self.database.clone();
             self.prepared_stmts.clear();
             self.tx_descriptor = 0;
             self.active_savepoints.clear();
             self.database = self.initial_database.clone();
+            if !old_db.eq_ignore_ascii_case(&self.database) {
+                self.pending_envchange_db = Some((self.database.clone(), old_db));
+            }
             if let Some(sid) = self.session_id {
                 let _ = self.db.reset_session(sid);
                 let _ = self.db.set_session_database(sid, self.database.clone());
@@ -1649,6 +1666,15 @@ impl TdsSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ct_eq_bytes_matches_equality() {
+        assert!(ct_eq_bytes(b"", b""));
+        assert!(ct_eq_bytes(b"secret", b"secret"));
+        assert!(!ct_eq_bytes(b"secret", b"secrex"));
+        assert!(!ct_eq_bytes(b"secret", b"secret1"));
+        assert!(!ct_eq_bytes(b"a", b""));
+    }
 
     #[test]
     fn prelogin_encryption_negotiation_matrix() {

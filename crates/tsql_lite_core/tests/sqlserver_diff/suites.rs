@@ -390,6 +390,15 @@ fn window_functions_sql2022() -> DiffSuite {
         ],
         steps: &[
             DiffStep::Query {
+                label: "approx_aggregates_sql2022",
+                sql: "SELECT
+                        APPROX_COUNT_DISTINCT(v),
+                        APPROX_PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY v),
+                        APPROX_PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY v)
+                      FROM (VALUES (10), (20), (30), (40), (20), (NULL)) AS t(v);",
+                ordered: true,
+            },
+            DiffStep::Query {
                 label: "ignore_nulls_and_respect_nulls",
                 sql: "SELECT
                         Grp,
@@ -1022,15 +1031,6 @@ fn enterprise_result_sets_schemabinding_ddl_triggers_applock_collation() -> Diff
                         (SELECT COUNT(*) FROM dbo.AccentWords WHERE Word COLLATE Latin1_General_CI_AS LIKE N'resume'),
                         (SELECT COUNT(*) FROM (SELECT Word COLLATE Latin1_General_CI_AI AS W FROM dbo.AccentWords GROUP BY Word COLLATE Latin1_General_CI_AI) g1),
                         (SELECT COUNT(*) FROM (SELECT Word COLLATE Latin1_General_CI_AS AS W FROM dbo.AccentWords GROUP BY Word COLLATE Latin1_General_CI_AS) g2);",
-                ordered: true,
-            },
-            DiffStep::Query {
-                label: "approx_aggregates_sql2022",
-                sql: "SELECT
-                        APPROX_COUNT_DISTINCT(v),
-                        APPROX_PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY v),
-                        APPROX_PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY v)
-                      FROM (VALUES (10), (20), (30), (40), (20), (NULL)) AS t(v);",
                 ordered: true,
             },
             DiffStep::Query {

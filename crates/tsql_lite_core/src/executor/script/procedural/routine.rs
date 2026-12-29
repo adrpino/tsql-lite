@@ -13,7 +13,7 @@ pub(crate) fn execute_xp_msver(
             Some(sql_version.msver_internal_product_version()),
             Some(sql_version.product_version()),
         ),
-        (3, "Language", Some(1033), Some("English (United States)")),
+        (3, "Language", Some(1033), Some("English")),
         (4, "Platform", None, Some("NT x64")),
         (5, "Comments", None, Some("SQL")),
         (6, "CompanyName", None, Some("Microsoft Corporation")),

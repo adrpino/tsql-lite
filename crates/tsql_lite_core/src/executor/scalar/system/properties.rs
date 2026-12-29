@@ -30,7 +30,7 @@ pub(crate) fn eval_serverproperty(
 
     let name = property.to_string_value().to_uppercase();
     Ok(match name.as_str() {
-        "EDITION" => Value::NVarChar("Developer Edition (64-bit)".to_string()),
+        "EDITION" => Value::NVarChar(ctx.sql_version().edition().to_string()),
         "ENGINEEDITION" => Value::Int(3),
         "PRODUCTVERSION" => Value::NVarChar(ctx.sql_version().product_version().to_string()),
         "PRODUCTLEVEL" => Value::NVarChar("RTM".to_string()),

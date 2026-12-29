@@ -132,14 +132,23 @@ fn unified_version_identity_across_surfaces() {
             dbms_ver[2]
         );
 
-        // xp_msver ProductVersion & FileVersion.
+        // xp_msver ProductVersion, Language & FileVersion.
         let msver = query(
             &engine,
-            "EXEC master.dbo.xp_msver N'ProductVersion', N'FileVersion';",
+            "EXEC master.dbo.xp_msver N'ProductVersion', N'Language', N'FileVersion';",
         );
         assert_eq!(msver.rows[0][2], Value::Int(expected_msver_int));
         assert_eq!(msver.rows[0][3], Value::NVarChar(expected_prod.into()));
-        assert_eq!(msver.rows[1][3], Value::NVarChar(expected_file_ver.into()));
+        assert_eq!(msver.rows[1][3], Value::NVarChar("English".into()));
+        assert_eq!(msver.rows[2][3], Value::NVarChar(expected_file_ver.into()));
+
+        // SERVERPROPERTY('EDITION') reflects SQL Server 2025 rename.
+        let expected_edition = match ver {
+            SqlServerVersion::Sql2019 | SqlServerVersion::Sql2022 => "Developer Edition (64-bit)",
+            SqlServerVersion::Sql2025 => "Enterprise Developer Edition (64-bit)",
+        };
+        let ed = query(&engine, "SELECT SERVERPROPERTY('EDITION');");
+        assert_eq!(ed.rows[0][0], Value::NVarChar(expected_edition.into()));
 
         // sp_msgetversion returns 3 unnamed columns: (version, 1, 3).
         let msgv = query(&engine, "EXEC master.dbo.sp_msgetversion;");

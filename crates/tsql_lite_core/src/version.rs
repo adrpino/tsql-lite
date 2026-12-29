@@ -84,6 +84,14 @@ impl SqlServerVersion {
     }
 
     #[inline]
+    pub const fn edition(self) -> &'static str {
+        match self {
+            Self::Sql2019 | Self::Sql2022 => "Developer Edition (64-bit)",
+            Self::Sql2025 => "Enterprise Developer Edition (64-bit)",
+        }
+    }
+
+    #[inline]
     pub const fn resource_version(self) -> &'static str {
         match self {
             Self::Sql2019 => "15.00.2000",

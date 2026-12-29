@@ -9,11 +9,11 @@ Generated directly from the live `tsql-lite-core` registries (`builtin_registry.
 
 | Engine Mode | Enabled Features | Gated Out | Known Missing |
 | --- | ---: | ---: | ---: |
-| `2019` (`15.0`, max compat `150`) | 248 | 45 | 12 |
-| `2022` (`16.0`, max compat `160`, **default**) | 271 | 22 | 12 |
-| `2025` (`17.0`, max compat `170`) | 293 | 0 | 12 |
+| `2019` (`15.0`, max compat `150`) | 252 | 45 | 12 |
+| `2022` (`16.0`, max compat `160`, **default**) | 275 | 22 | 12 |
+| `2025` (`17.0`, max compat `170`) | 297 | 0 | 12 |
 
-Breakdown by introduced version: **2019**: 248, **2022-only**: 23, **2025-only / extensions**: 22, **total registered**: 293.
+Breakdown by introduced version: **2019**: 252, **2022-only**: 23, **2025-only / extensions**: 22, **total registered**: 297.
 
 
 > Note: `.bak` / MDF / LDF export always writes SQL Server 2022 format (`DatabaseVersion = 957`). The `2022` vs `2025` split has not yet been verified against a live SQL Server 2022 container; `2019` exclusions are verified live against SQL Server 2019.
@@ -177,6 +177,10 @@ Breakdown by introduced version: **2019**: 248, **2022-only**: 23, **2025-only /
 | `FILE_ID` | `2019` | YES | YES | YES |
 | `FILE_NAME` | `2019` | YES | YES | YES |
 | `FLOOR` | `2019` | YES | YES | YES |
+| `FN_CDC_DECREMENT_LSN` | `2019` | YES | YES | YES |
+| `FN_CDC_GET_MAX_LSN` | `2019` | YES | YES | YES |
+| `FN_CDC_GET_MIN_LSN` | `2019` | YES | YES | YES |
+| `FN_CDC_INCREMENT_LSN` | `2019` | YES | YES | YES |
 | `FORMAT` | `2019` | YES | YES | YES |
 | `FORMATMESSAGE` | `2019` | YES | YES | YES |
 | `FREETEXT` | `2019` | YES | YES | YES |

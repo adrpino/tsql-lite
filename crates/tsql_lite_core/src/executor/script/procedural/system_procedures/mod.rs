@@ -6,12 +6,14 @@ use crate::executor::evaluator::eval_expr;
 use crate::executor::result::QueryResult;
 use crate::types::{DataType, Value};
 pub mod catalog_odbc;
+pub mod cdc;
 pub mod describe;
 pub mod metadata;
 pub mod security;
 pub mod session;
 
 use catalog_odbc::*;
+use cdc::*;
 use describe::*;
 use metadata::*;
 use security::*;
@@ -69,6 +71,11 @@ const SYSTEM_PROCEDURES: &[&str] = &[
     "sp_xml_preparedocument",
     "sp_xml_removedocument",
     "sp_msforeachtable",
+    "sp_cdc_enable_db",
+    "sp_cdc_disable_db",
+    "sp_cdc_enable_table",
+    "sp_cdc_disable_table",
+    "sp_cdc_help_change_data_capture",
     "xp_delete_files",
 ];
 
@@ -163,6 +170,19 @@ pub(crate) fn execute_system_procedure(
         execute_sp_helpsrvrolemember(exec, ctx)?
     } else if name.eq_ignore_ascii_case("sp_helpfile") {
         execute_sp_helpfile(exec, ctx)?
+    } else if name.eq_ignore_ascii_case("sp_cdc_enable_db") {
+        execute_sp_cdc_enable_db(exec, ctx)?
+    } else if name.eq_ignore_ascii_case("sp_cdc_disable_db") {
+        execute_sp_cdc_disable_db(exec, ctx)?
+    } else if name.eq_ignore_ascii_case("sp_cdc_enable_table") {
+        let named = eval_named_args(exec, &stmt.args, ctx)?;
+        execute_sp_cdc_enable_table(exec, &named, ctx)?
+    } else if name.eq_ignore_ascii_case("sp_cdc_disable_table") {
+        let named = eval_named_args(exec, &stmt.args, ctx)?;
+        execute_sp_cdc_disable_table(exec, &named, ctx)?
+    } else if name.eq_ignore_ascii_case("sp_cdc_help_change_data_capture") {
+        let named = eval_named_args(exec, &stmt.args, ctx)?;
+        execute_sp_cdc_help_change_data_capture(exec, &named, ctx)?
     } else if name.eq_ignore_ascii_case("sp_helpfilegroup") {
         execute_sp_helpfilegroup(exec, ctx)?
     } else if name.eq_ignore_ascii_case("xp_instance_regread") {

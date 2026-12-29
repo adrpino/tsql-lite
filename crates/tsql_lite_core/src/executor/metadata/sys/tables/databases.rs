@@ -57,6 +57,7 @@ impl VirtualTable for SysDatabases {
                     false,
                 ),
                 ("is_query_store_on", DataType::Bit, false),
+                ("is_cdc_enabled", DataType::Bit, false),
             ],
         )
     }
@@ -123,6 +124,9 @@ impl VirtualTable for SysDatabases {
                         Value::TinyInt(0),
                         Value::VarChar("DATABASE_DEFAULT".to_string()),
                         Value::Bit(false),
+                        Value::Bit(crate::executor::cdc::is_cdc_enabled_for_db(
+                            catalog, &db.name,
+                        )),
                     ],
                     deleted: false,
                 }

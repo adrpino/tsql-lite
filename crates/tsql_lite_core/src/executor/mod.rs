@@ -1,5 +1,6 @@
 pub(crate) mod aggregates;
 pub(crate) mod applock;
+pub(crate) mod cdc;
 pub mod clock;
 pub(crate) mod collation;
 pub mod conflict;

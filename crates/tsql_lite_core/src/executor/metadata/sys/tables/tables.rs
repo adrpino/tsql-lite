@@ -108,7 +108,7 @@ impl VirtualTable for SysTables {
                     Value::Int(0),                   // max_column_id_used
                     Value::Bit(false),               // lock_on_bulk_load
                     Value::Bit(false),               // uses_ansi_null_defaults
-                    Value::Bit(false),               // is_tracked_by_cdc
+                    Value::Bit(crate::executor::cdc::is_table_tracked_by_cdc(catalog, t)), // is_tracked_by_cdc
                     Value::Bit(false),               // is_merge_published
                     Value::Bit(catalog.is_table_large_value_out_of_row(t.id)), // large_value_types_out_of_row
                 ],

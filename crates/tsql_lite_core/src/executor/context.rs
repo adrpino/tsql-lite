@@ -126,7 +126,7 @@ pub struct ExecutionContext<'a> {
     pub(crate) options: super::tooling::SessionOptions,
     pub(crate) frame: FrameState,
     pub(crate) row: RowContext,
-    pub(crate) subquery_cache: Arc<Mutex<HashMap<String, super::result::QueryResult>>>,
+    pub(crate) subquery_cache: Arc<Mutex<HashMap<crate::ast::SelectStmt, super::result::QueryResult>>>,
 }
 
 impl WindowContext {

@@ -302,7 +302,7 @@ impl<'a> ExecutionContext<'a> {
 
     pub fn register_temp_table(&mut self, logical_name: &str) -> String {
         self.frame
-            .register_temp_table(&mut self.session, logical_name)
+            .register_temp_table(&mut self.session, self.metadata.id, logical_name)
     }
 
     pub fn register_table_var(&mut self, logical_name: &str, physical_name: &str) {

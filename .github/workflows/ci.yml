@@ -45,6 +45,32 @@ jobs:
       - name: Workspace tests
         run: cargo test --workspace
 
+  wasm-runtime:
+    name: WASM Runtime (Node.js + wasm-bindgen)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install locked wasm-bindgen-cli
+        shell: bash
+        run: |
+          set -euo pipefail
+          WB_VER="$(awk '/^name = "wasm-bindgen"$/{f=1; next} f && /^version =/{gsub(/"/,"",$3); print $3; exit}' Cargo.lock)"
+          cargo install wasm-bindgen-cli --version "${WB_VER}" --locked
+
+      - name: Build WASM & run Node.js smoke suite
+        run: ./scripts/test-wasm.sh
+
   bench-regression:
     name: Bench Regression (A/B vs base)
     if: github.event_name == 'pull_request'

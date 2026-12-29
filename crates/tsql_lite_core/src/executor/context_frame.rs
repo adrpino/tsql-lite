@@ -117,10 +117,17 @@ impl FrameState {
     pub fn register_temp_table<'a>(
         &mut self,
         session: &mut SessionStateRefs<'a>,
+        session_id: u64,
         logical_name: &str,
     ) -> String {
         let norm = normalize_identifier(logical_name);
+        let is_global = logical_name.starts_with("##");
         let base = logical_name.trim_start_matches('#');
+        let scoped_base = if is_global {
+            base.to_string()
+        } else {
+            format!("{base}_s{session_id}")
+        };
         if self.scoped_temp_tables.len() > 1 {
             if let Some(scope) = self.scoped_temp_tables.last() {
                 if let Some((_, _, existing_phys)) = scope.iter().rev().find(|(n, _, _)| n == &norm)
@@ -135,7 +142,7 @@ impl FrameState {
                 }
             }
             *session.var_counter += 1;
-            let physical = format!("__temp_{}_{}", base, *session.var_counter);
+            let physical = format!("__temp_{}_{}", scoped_base, *session.var_counter);
             let prev = session.temp_map.insert(norm.clone(), physical.clone());
             if let Some(scope) = self.scoped_temp_tables.last_mut() {
                 scope.push((norm, prev, physical.clone()));
@@ -155,14 +162,14 @@ impl FrameState {
                 }
             }
             *session.var_counter += 1;
-            let physical = format!("__temp_{}_{}", base, *session.var_counter);
+            let physical = format!("__temp_{}_{}", scoped_base, *session.var_counter);
             let prev = session.temp_map.insert(norm.clone(), physical.clone());
             if let Some(scope) = session.extras.host_temp_scopes.last_mut() {
                 scope.push((norm, prev, physical.clone()));
             }
             physical
         } else {
-            let physical = format!("__temp_{}", base);
+            let physical = format!("__temp_{}", scoped_base);
             session.temp_map.insert(norm, physical.clone());
             physical
         }

@@ -78,7 +78,16 @@ pub(crate) fn eval_serverproperty(
         "PATHSEPARATOR" => Value::NVarChar("\\".to_string()),
         "SERVERMANAGEMENTISINSTALLED" => Value::Int(0),
         "ISSTATEDSESSION" => Value::Int(0),
-        "PROCESSID" => Value::Int(std::process::id() as i32),
+        "PROCESSID" => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                Value::Int(std::process::id() as i32)
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                Value::Int(1)
+            }
+        }
         _ => Value::Null,
     })
 }

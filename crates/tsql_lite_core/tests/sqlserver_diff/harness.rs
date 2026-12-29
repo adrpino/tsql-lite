@@ -5,7 +5,15 @@ use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use tsql_lite_core::executor::result::QueryResult;
 use tsql_lite_core::types::Value;
-use tsql_lite_core::{parse_batch, Engine};
+use tsql_lite_core::{parse_batch, Engine, SqlServerVersion};
+
+fn sql_version_for_major(major: u32) -> SqlServerVersion {
+    match major {
+        15 => SqlServerVersion::Sql2019,
+        17.. => SqlServerVersion::Sql2025,
+        _ => SqlServerVersion::Sql2022,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct BatchError {
@@ -614,7 +622,7 @@ pub async fn run_differential_suite(
 
     let mut passed = 0usize;
     let mut failures = Vec::new();
-    let engine = Engine::new();
+    let engine = Engine::with_version(sql_version_for_major(sql_major_version));
 
     if let Err(e) = run_sqlserver_batch(&mut client, &format!("USE [{}];", db_name)).await {
         failures.push(format!("USE {} failed: {}", db_name, e));
@@ -836,7 +844,7 @@ pub async fn run_multi_session_differential_suite(
 
     let mut passed = 0usize;
     let mut failures = Vec::new();
-    let engine = Engine::new();
+    let engine = Engine::with_version(sql_version_for_major(sql_major_version));
     let sid_a = engine.create_session();
     let sid_b = engine.create_session();
 

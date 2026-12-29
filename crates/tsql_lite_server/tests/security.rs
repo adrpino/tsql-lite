@@ -402,9 +402,32 @@ fn test_envchange_collation_and_loginack_odbc18_wire_format() {
     tokens::write_loginack(&mut ack, 0x74000004);
     let ack_bytes = ack.as_bytes();
     assert_eq!(ack_bytes[0], tokens::LOGINACK_TOKEN);
-    // BuildNum at tail must be big-endian 0x1009 (4105)
+    // BuildNum at tail must be big-endian matching default Sql2022 (16.0.1000 = 0x03E8).
     let tail = &ack_bytes[ack_bytes.len() - 4..];
-    assert_eq!(tail, &[16, 0, 0x10, 0x09]);
+    assert_eq!(tail, &[16, 0, 0x03, 0xE8]);
+
+    // Verify PRELOGIN and LOGINACK version bytes across Sql2019 / Sql2022 / Sql2025.
+    for (ver, maj, bld_hi, bld_lo) in [
+        (tsql_lite_core::SqlServerVersion::Sql2019, 15u8, 0x07u8, 0xD0u8),
+        (tsql_lite_core::SqlServerVersion::Sql2022, 16u8, 0x03u8, 0xE8u8),
+        (tsql_lite_core::SqlServerVersion::Sql2025, 17u8, 0x03u8, 0xE8u8),
+    ] {
+        let mut ver_ack = PacketBuilder::new();
+        tokens::write_loginack_for_version(&mut ver_ack, 0x74000004, ver);
+        let ver_ack_bytes = ver_ack.as_bytes();
+        assert_eq!(
+            &ver_ack_bytes[ver_ack_bytes.len() - 4..],
+            &[maj, 0, bld_hi, bld_lo]
+        );
+
+        let pre = tsql_lite_server::tds::prelogin::build_prelogin_response_for_version(
+            ENCRYPT_OFF,
+            false,
+            ver,
+        );
+        let ver_off = u16::from_be_bytes([pre[1], pre[2]]) as usize;
+        assert_eq!(&pre[ver_off..ver_off + 6], &[maj, 0, bld_hi, bld_lo, 0, 0]);
+    }
 }
 
 #[tokio::test]

@@ -107,35 +107,37 @@ pub(crate) fn default_database_files(db_name: &str) -> Vec<crate::catalog::Datab
     ]
 }
 
+const DEFAULT_COMPAT_LEVEL: u8 = crate::version::SqlServerVersion::Sql2022.max_compat_level();
+
 const BUILTIN_DATABASES: &[DatabaseDef] = &[
     DatabaseDef {
         id: 1,
         name: "master",
-        compatibility_level: 160,
-        recovery_model: "FULL",
+        compatibility_level: DEFAULT_COMPAT_LEVEL,
+        recovery_model: "SIMPLE",
     },
     DatabaseDef {
         id: 2,
         name: "tempdb",
-        compatibility_level: 160,
+        compatibility_level: DEFAULT_COMPAT_LEVEL,
         recovery_model: "SIMPLE",
     },
     DatabaseDef {
         id: 3,
         name: "model",
-        compatibility_level: 160,
+        compatibility_level: DEFAULT_COMPAT_LEVEL,
         recovery_model: "FULL",
     },
     DatabaseDef {
         id: 4,
         name: "msdb",
-        compatibility_level: 160,
-        recovery_model: "FULL",
+        compatibility_level: DEFAULT_COMPAT_LEVEL,
+        recovery_model: "SIMPLE",
     },
     DatabaseDef {
         id: 5,
         name: "tsql_lite",
-        compatibility_level: 160,
+        compatibility_level: DEFAULT_COMPAT_LEVEL,
         recovery_model: "FULL",
     },
 ];
@@ -284,12 +286,6 @@ pub(crate) fn database_name_for_id_in(catalog: &dyn Catalog, id: i32) -> Option<
             .find(|u| u.id == id)
             .map(|u| u.name.clone())
     })
-}
-
-pub(crate) fn recovery_model_for_name(name: &str) -> Option<&'static str> {
-    builtin_databases()
-        .find(|db| db.name.eq_ignore_ascii_case(name))
-        .map(|db| db.recovery_model)
 }
 
 pub(crate) fn current_database_name<'a>(ctx: &'a ExecutionContext<'a>) -> &'a str {

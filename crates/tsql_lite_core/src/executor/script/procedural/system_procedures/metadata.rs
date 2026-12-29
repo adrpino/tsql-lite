@@ -240,30 +240,126 @@ pub(crate) fn execute_sp_columns(
     })
 }
 
+pub(crate) fn build_helpfile_result(
+    catalog: &dyn crate::catalog::Catalog,
+    db_name: &str,
+) -> QueryResult {
+    let files = catalog.get_database_files(db_name);
+    let is_master = db_name.eq_ignore_ascii_case("master");
+    let rows = files
+        .into_iter()
+        .map(|f| {
+            let is_log = f.file_type.eq_ignore_ascii_case("L");
+            let filegroup = if is_log {
+                Value::Null
+            } else {
+                Value::NVarChar(f.filegroup_name.unwrap_or_else(|| "PRIMARY".to_string()))
+            };
+            let size = format!("{} KB", f.size_bytes / 1024);
+            let maxsize = if !is_log || f.max_size_bytes <= 0 || f.max_size_bytes >= 35_000_000_000_000
+            {
+                "Unlimited".to_string()
+            } else {
+                format!("{} KB", f.max_size_bytes / 1024)
+            };
+            let growth = if is_master { "10%" } else { "65536 KB" };
+            let usage = if is_log { "log only" } else { "data only" };
+            vec![
+                Value::NVarChar(f.logical_name),
+                Value::SmallInt(f.file_id as i16),
+                Value::NVarChar(f.physical_name),
+                filegroup,
+                Value::NVarChar(size),
+                Value::NVarChar(maxsize),
+                Value::NVarChar(growth.to_string()),
+                Value::VarChar(usage.to_string()),
+            ]
+        })
+        .collect();
+    QueryResult {
+        columns: vec![
+            "name".into(),
+            "fileid".into(),
+            "filename".into(),
+            "filegroup".into(),
+            "size".into(),
+            "maxsize".into(),
+            "growth".into(),
+            "usage".into(),
+        ],
+        column_types: vec![
+            DataType::NVarChar { max_len: 128 },
+            DataType::SmallInt,
+            DataType::NVarChar { max_len: 260 },
+            DataType::NVarChar { max_len: 128 },
+            DataType::NVarChar { max_len: 18 },
+            DataType::NVarChar { max_len: 18 },
+            DataType::NVarChar { max_len: 18 },
+            DataType::VarChar { max_len: 9 },
+        ],
+        column_nullabilities: vec![false, false, false, true, false, false, false, false],
+        rows,
+        ..Default::default()
+    }
+}
+
 pub(crate) fn execute_sp_helpdb(
-    _exec: &mut ScriptExecutor<'_>,
+    exec: &mut ScriptExecutor<'_>,
     args: &[String],
+    ctx: &mut ExecutionContext<'_>,
+    sql_version: crate::version::SqlServerVersion,
 ) -> Result<QueryResult, DbError> {
     let mut rows = Vec::new();
     let filter_name = args.first();
+    let db_version = sql_version.internal_db_version();
 
-    for db in crate::executor::database_catalog::builtin_databases() {
+    let mut dbs = crate::executor::database_catalog::all_databases(exec.catalog);
+    dbs.sort_by_key(|a| a.name.to_ascii_lowercase());
+
+    let mut matched_single_db: Option<String> = None;
+    for db in dbs {
         if let Some(name) = filter_name {
             if !db.name.eq_ignore_ascii_case(name) {
                 continue;
             }
+            matched_single_db = Some(db.name.clone());
         }
+        let total_bytes: i64 = exec
+            .catalog
+            .get_database_files(&db.name)
+            .into_iter()
+            .map(|f| f.size_bytes.max(0))
+            .sum();
+        let db_size = format!("{:>10.2} MB", total_bytes as f64 / (1024.0 * 1024.0));
+        let state_desc = match db.state {
+            1 => "RESTORING",
+            _ => "ONLINE",
+        };
+        let updateability = if db.is_read_only {
+            "READ_ONLY"
+        } else {
+            "READ_WRITE"
+        };
+        let user_access = match db.user_access {
+            1 => "SINGLE_USER",
+            2 => "RESTRICTED_USER",
+            _ => "MULTI_USER",
+        };
+        let status = format!(
+            "Status={state_desc}, Updateability={updateability}, UserAccess={user_access}, Recovery={}, Version={db_version}, Collation=SQL_Latin1_General_CP1_CI_AS, SQLSortOrder=52, IsAutoCreateStatistics, IsAutoUpdateStatistics",
+            db.recovery_model
+        );
         rows.push(vec![
-            Value::NVarChar(db.name.to_string()),
-            Value::NVarChar("0 MB".into()), // db_size
+            Value::NVarChar(db.name),
+            Value::NVarChar(db_size),       // db_size
             Value::NVarChar("sa".into()),   // owner
-            Value::Int(db.id),             // dbid
+            Value::Int(db.id),              // dbid
             Value::NVarChar("2025-01-01 00:00:00".into()), // created
-            Value::NVarChar("Status=ONLINE, Updateability=READ_WRITE, UserAccess=MULTI_USER, Recovery=FULL, Version=904, Collation=SQL_Latin1_General_CP1_CI_AS, SQLSortOrder=52, IsAutoCreateStatistics, IsAutoUpdateStatistics".into()), // status
+            Value::NVarChar(status),        // status
             Value::TinyInt(db.compatibility_level), // compatibility_level
         ]);
     }
-    Ok(QueryResult {
+    let summary = QueryResult {
         columns: vec![
             "name".into(),
             "db_size".into(),
@@ -285,7 +381,19 @@ pub(crate) fn execute_sp_helpdb(
         column_nullabilities: vec![false, true, true, false, false, true, false],
         rows,
         ..Default::default()
-    })
+    };
+
+    // Match SQL Server: single-database `sp_helpdb N'<db>'` also emits `EXEC sys.sp_helpfile`.
+    if let Some(target_db) = matched_single_db {
+        if let Some(ref sink) = ctx.frame.result_set_sink {
+            let files_res = build_helpfile_result(exec.catalog, &target_db);
+            let mut guard = sink.lock();
+            guard.push(summary.clone());
+            guard.push(files_res);
+        }
+    }
+
+    Ok(summary)
 }
 
 pub(crate) fn execute_sp_helpindex(
@@ -555,15 +663,8 @@ pub(crate) fn execute_sp_helpfile(
     exec: &mut ScriptExecutor<'_>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<QueryResult, DbError> {
-    let sql =
-        "SELECT name, file_id, physical_name, type_desc AS usage, size FROM sys.database_files";
-    let batch = crate::parser::parse_batch(sql)?;
-    match exec.execute_batch(&batch, ctx)? {
-        crate::error::StmtOutcome::Ok(Some(res)) => Ok(res),
-        _ => Err(DbError::Execution(
-            "Failed to execute sp_helpfile query".into(),
-        )),
-    }
+    let db_name = crate::executor::database_catalog::current_database_name(ctx);
+    Ok(build_helpfile_result(exec.catalog, db_name))
 }
 
 pub(crate) fn execute_sp_helpfilegroup(

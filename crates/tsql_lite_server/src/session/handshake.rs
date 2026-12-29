@@ -9,7 +9,7 @@ use crate::tds::packet::{
     TDS7_PRELOGIN, TRANSACTION_MANAGER,
 };
 use crate::tds::prelogin::{
-    build_prelogin_response_with_mars, parse_prelogin, ENCRYPT_NOT_SUP, ENCRYPT_OFF, ENCRYPT_ON,
+    build_prelogin_response_for_version, parse_prelogin, ENCRYPT_NOT_SUP, ENCRYPT_OFF, ENCRYPT_ON,
     ENCRYPT_REQUIRED,
 };
 use crate::tds::rpc::{
@@ -264,7 +264,11 @@ impl TdsSession {
                 needs_tls_upgrade = upgrade_tls;
                 self.mars_enabled = prelogin.mars == Some(0x01);
 
-                let response = build_prelogin_response_with_mars(server_encrypt, self.mars_enabled);
+                let response = build_prelogin_response_for_version(
+                    server_encrypt,
+                    self.mars_enabled,
+                    self.config.sql_version,
+                );
                 packet::write_packet(stream, TABULAR_RESULT, &response)
                     .await
                     .map_err(|e| format!("Failed to write PRELOGIN response: {}", e))?;
@@ -532,7 +536,7 @@ impl TdsSession {
         tokens::write_envchange_language(&mut b, "us_english", "");
         tokens::write_envchange_collation(&mut b);
         let loginack_tds_version = negotiate_loginack_tds_version(login.tds_version);
-        tokens::write_loginack(&mut b, loginack_tds_version);
+        tokens::write_loginack_for_version(&mut b, loginack_tds_version, self.config.sql_version);
         tokens::write_info(
             &mut b,
             5701,

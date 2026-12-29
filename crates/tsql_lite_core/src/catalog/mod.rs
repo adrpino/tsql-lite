@@ -1737,7 +1737,7 @@ impl Catalog for CatalogImpl {
         Arc::make_mut(&mut self.user_databases).push(UserDatabaseDef {
             id: next_id,
             name: name.clone(),
-            compatibility_level: 160,
+            compatibility_level: crate::version::SqlServerVersion::default().max_compat_level(),
             recovery_model: "FULL".to_string(),
             user_access: 0,
             is_read_only: false,

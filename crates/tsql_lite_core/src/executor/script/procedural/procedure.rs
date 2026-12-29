@@ -52,7 +52,7 @@ impl<'a> ScriptExecutor<'a> {
                 }
             }
             self.assign_exec_return_value(&stmt.return_variable, Value::Int(0), ctx)?;
-            let mut res = execute_xp_msver(&filters);
+            let mut res = execute_xp_msver(&filters, ctx.sql_version());
             res.return_status = Some(0);
             res.is_procedure = true;
             return Ok(Some(res));

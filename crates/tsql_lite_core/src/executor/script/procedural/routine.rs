@@ -1,11 +1,19 @@
 use crate::executor::result::QueryResult;
 use crate::types::Value;
 
-pub(crate) fn execute_xp_msver(filters: &[String]) -> QueryResult {
+pub(crate) fn execute_xp_msver(
+    filters: &[String],
+    sql_version: crate::version::SqlServerVersion,
+) -> QueryResult {
     let all_rows: &[(i32, &str, Option<i32>, Option<&str>)] = &[
         (1, "ProductName", None, Some("Microsoft SQL Server")),
-        (2, "ProductVersion", Some(1_048_576), Some("16.0.1000.6")),
-        (3, "Language", Some(1033), Some("English (United States)")),
+        (
+            2,
+            "ProductVersion",
+            Some(sql_version.msver_internal_product_version()),
+            Some(sql_version.product_version()),
+        ),
+        (3, "Language", Some(1033), Some("English")),
         (4, "Platform", None, Some("NT x64")),
         (5, "Comments", None, Some("SQL")),
         (6, "CompanyName", None, Some("Microsoft Corporation")),
@@ -15,7 +23,7 @@ pub(crate) fn execute_xp_msver(filters: &[String]) -> QueryResult {
             None,
             Some("SQL Server Windows NT - 64 Bit"),
         ),
-        (8, "FileVersion", None, Some("2022.0160.1000.06")),
+        (8, "FileVersion", None, Some(sql_version.file_version())),
         (9, "InternalName", None, Some("SQLSERVR")),
         (
             10,

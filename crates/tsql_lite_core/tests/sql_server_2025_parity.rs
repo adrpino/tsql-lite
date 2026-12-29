@@ -144,13 +144,14 @@ fn test_new_system_procedures_2025_extended() {
         .iter()
         .any(|r| r[0].to_string_value() == "sysadmin" && r[1].to_string_value() == "sa"));
 
-    // sp_helpfile
+    // sp_helpfile (default session database is `master`)
     let res = engine.query("EXEC sp_helpfile").unwrap();
     assert_eq!(res.columns[0], "name");
+    assert_eq!(res.columns.len(), 8);
     assert!(res
         .rows
         .iter()
-        .any(|r| r[0].to_string_value() == "tsql_lite"));
+        .any(|r| r[0].to_string_value() == "master"));
 
     // sp_helpfilegroup
     let res = engine.query("EXEC sp_helpfilegroup").unwrap();

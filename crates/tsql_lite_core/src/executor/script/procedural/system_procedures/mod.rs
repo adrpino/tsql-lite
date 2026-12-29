@@ -146,7 +146,7 @@ pub(crate) fn execute_system_procedure(
     } else if name.eq_ignore_ascii_case("sp_databases") {
         execute_sp_databases()?
     } else if name.eq_ignore_ascii_case("sp_helpdb") {
-        execute_sp_helpdb(exec, &args)?
+        execute_sp_helpdb(exec, &args, ctx, ctx.sql_version())?
     } else if name.eq_ignore_ascii_case("sp_server_info") {
         execute_sp_server_info(ctx.sql_version())?
     } else if name.eq_ignore_ascii_case("sp_monitor") {
@@ -182,12 +182,20 @@ pub(crate) fn execute_system_procedure(
         }
         QueryResult::default()
     } else if name.eq_ignore_ascii_case("sp_msgetversion") {
-        // Stub for version check
+        // Matches SQL Server's 3-column unnamed result set: (version, 1, 3).
         QueryResult {
-            columns: vec!["Character_Value".into()],
-            column_types: vec![DataType::NVarChar { max_len: 128 }],
-            column_nullabilities: vec![false],
-            rows: vec![vec![Value::NVarChar("16.0.1000.0".into())]],
+            columns: vec![String::new(), String::new(), String::new()],
+            column_types: vec![
+                DataType::NVarChar { max_len: 128 },
+                DataType::Int,
+                DataType::Int,
+            ],
+            column_nullabilities: vec![false, false, false],
+            rows: vec![vec![
+                Value::NVarChar(ctx.sql_version().product_version().into()),
+                Value::Int(1),
+                Value::Int(3),
+            ]],
             ..Default::default()
         }
     } else if name.eq_ignore_ascii_case("sp_describe_first_result_set") {

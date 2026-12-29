@@ -181,6 +181,52 @@ fn unified_version_identity_across_surfaces() {
         let help_app = query(&engine, "EXEC sp_helpdb N'AppDb';");
         assert_eq!(help_app.rows.len(), 1);
         assert_eq!(help_app.rows[0][6], Value::TinyInt(130));
+        assert_eq!(help_app.rows[0][1], Value::NVarChar("     16.00 MB".into()));
+
+        // sp_helpdb with no args sorts by name.
+        let help_all = query(&engine, "EXEC sp_helpdb;");
+        let names: Vec<String> = help_all
+            .rows
+            .iter()
+            .map(|r| r[0].to_string_value().to_ascii_lowercase())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted, "sp_helpdb must order by dbname");
+
+        // sp_helpdb N'master' emits 2 result sets (summary + 8-column sp_helpfile).
+        let help_sets = engine
+            .execute_batch_all_results(parse_batch("EXEC sp_helpdb N'master';").expect("parse"))
+            .expect("collect sp_helpdb");
+        assert_eq!(help_sets.len(), 2);
+        assert_eq!(
+            help_sets[1].columns,
+            vec!["name", "fileid", "filename", "filegroup", "size", "maxsize", "growth", "usage"]
+        );
+        assert_eq!(help_sets[1].rows.len(), 2);
+        assert_eq!(help_sets[1].rows[0][3], Value::NVarChar("PRIMARY".into()));
+        assert_eq!(help_sets[1].rows[0][4], Value::NVarChar("8192 KB".into()));
+        assert_eq!(help_sets[1].rows[0][5], Value::NVarChar("Unlimited".into()));
+        assert_eq!(help_sets[1].rows[0][6], Value::NVarChar("10%".into()));
+        assert_eq!(help_sets[1].rows[0][7], Value::VarChar("data only".into()));
+        assert_eq!(help_sets[1].rows[1][3], Value::Null);
+        assert_eq!(help_sets[1].rows[1][5], Value::NVarChar("2147483648 KB".into()));
+        assert_eq!(help_sets[1].rows[1][7], Value::VarChar("log only".into()));
+
+        // Standalone sp_helpfile uses the same 8-column shape (default session DB is master).
+        let hf = query(&engine, "EXEC sp_helpfile;");
+        assert_eq!(
+            hf.columns,
+            vec!["name", "fileid", "filename", "filegroup", "size", "maxsize", "growth", "usage"]
+        );
+        assert_eq!(hf.rows[0][0], Value::NVarChar("master".into()));
+        assert_eq!(hf.rows[0][6], Value::NVarChar("10%".into()));
+
+        // On a user database, sp_helpfile reports user DB files with 65536 KB growth.
+        let hf_app = query(&engine, "USE AppDb; EXEC sp_helpfile;");
+        assert_eq!(hf_app.rows[0][0], Value::NVarChar("AppDb".into()));
+        assert_eq!(hf_app.rows[0][6], Value::NVarChar("65536 KB".into()));
+        query(&engine, "USE master; SELECT 1;");
 
         // ShowPlanXML Build reflects major version.
         let plan_sid = engine.create_session();

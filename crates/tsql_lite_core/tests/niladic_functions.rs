@@ -2,7 +2,7 @@ use tsql_lite_core::executor::database::Engine;
 
 #[test]
 fn test_niladic_functions_datetime() {
-    let engine = Engine::new();
+    let engine = Engine::with_version(tsql_lite_core::SqlServerVersion::Sql2025);
 
     // CURRENT_TIMESTAMP
     let res = engine.query("SELECT CURRENT_TIMESTAMP").unwrap();

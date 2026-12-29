@@ -174,6 +174,8 @@ pub fn lower_expr(parser_expr: ast::Expr) -> Result<executor_ast::expressions::E
                 order_by,
                 frame,
                 ignore_nulls,
+                has_null_treatment,
+                used_named_window,
                 base_window: _,
             } = *wf;
             Ok(executor_ast::expressions::Expr::WindowFunction(Box::new(
@@ -193,6 +195,8 @@ pub fn lower_expr(parser_expr: ast::Expr) -> Result<executor_ast::expressions::E
                         .collect::<Result<Vec<_>, _>>()?,
                     frame: frame.map(lower_window_frame),
                     ignore_nulls,
+                    has_null_treatment,
+                    used_named_window,
                 },
             )))
         }

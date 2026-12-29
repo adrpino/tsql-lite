@@ -691,6 +691,46 @@ const STRING_FUNCTIONS: &[BuiltinScalarFunction] = &[
     builtin!("TRIM" => |args, row, ctx, catalog, storage, clock| {
         string::eval_trim(args, row, ctx, catalog, storage, clock, true, true)
     }),
+    builtin!("__TRIM_COMMA" => |args, row, ctx, catalog, storage, clock| {
+        if ctx.sql_version() < SqlServerVersion::Sql2022 {
+            return Err(DbError::Custom {
+                class: 15,
+                number: 174,
+                message: "The trim function requires 1 argument(s).".into(),
+            });
+        }
+        string::eval_trim(args, row, ctx, catalog, storage, clock, true, true)
+    }),
+    builtin!("__TRIM_MODE_LTRIM" => |args, row, ctx, catalog, storage, clock| {
+        if ctx.sql_version() < SqlServerVersion::Sql2022 {
+            return Err(DbError::Custom {
+                class: 15,
+                number: 102,
+                message: "Incorrect syntax near 'LEADING'.".into(),
+            });
+        }
+        string::eval_trim(args, row, ctx, catalog, storage, clock, true, false)
+    }),
+    builtin!("__TRIM_MODE_RTRIM" => |args, row, ctx, catalog, storage, clock| {
+        if ctx.sql_version() < SqlServerVersion::Sql2022 {
+            return Err(DbError::Custom {
+                class: 15,
+                number: 102,
+                message: "Incorrect syntax near 'TRAILING'.".into(),
+            });
+        }
+        string::eval_trim(args, row, ctx, catalog, storage, clock, false, true)
+    }),
+    builtin!("__TRIM_MODE_TRIM" => |args, row, ctx, catalog, storage, clock| {
+        if ctx.sql_version() < SqlServerVersion::Sql2022 {
+            return Err(DbError::Custom {
+                class: 15,
+                number: 102,
+                message: "Incorrect syntax near 'BOTH'.".into(),
+            });
+        }
+        string::eval_trim(args, row, ctx, catalog, storage, clock, true, true)
+    }),
     builtin!("REPLACE" => string::eval_replace),
     builtin!("LEFT" => string::eval_left),
     builtin!("RIGHT" => string::eval_right),
@@ -1035,6 +1075,16 @@ pub(crate) fn lookup_builtin_entry(name: &str) -> Option<(ScalarHandler, SqlServ
 
 pub(crate) fn lookup_builtin_handler(name: &str) -> Option<ScalarHandler> {
     builtin_handler_map().get(name).map(|(h, _)| *h)
+}
+
+pub(crate) fn registered_builtin_entries() -> Vec<(&'static str, SqlServerVersion)> {
+    let mut entries: Vec<(&'static str, SqlServerVersion)> = builtin_handler_map()
+        .iter()
+        .filter(|(name, _)| !name.starts_with("__"))
+        .map(|(name, (_, min_ver))| (*name, *min_ver))
+        .collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    entries
 }
 
 pub(crate) fn registered_builtin_scalar_names() -> Vec<&'static str> {

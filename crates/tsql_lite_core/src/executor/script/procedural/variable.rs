@@ -27,6 +27,11 @@ impl<'a> ScriptExecutor<'a> {
             }
         }
         let declared_name = stmt.name.clone();
+        crate::executor::type_mapping::check_type_spec_version(
+            &stmt.data_type,
+            ctx.sql_version(),
+            false,
+        )?;
         let ty = if let Some(ref custom_type) = stmt.custom_type {
             if let Some(scalar_def) = self
                 .catalog

@@ -412,6 +412,13 @@ impl<'a> ScriptExecutor<'a> {
         mut stmt: CreateTableStmt,
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<Option<QueryResult>, DbError> {
+        for col in &stmt.columns {
+            crate::executor::type_mapping::check_type_spec_version(
+                &col.data_type,
+                ctx.sql_version(),
+                false,
+            )?;
+        }
         temp_table::map_create_temp_table(&mut stmt, ctx);
         self.schema(ctx).create_table(stmt)?;
         Ok(None)
@@ -588,6 +595,11 @@ impl<'a> ScriptExecutor<'a> {
         let mut add_col_backfill: Option<(crate::ast::Expr, crate::types::DataType)> = None;
         let mut add_col_identity_backfill: Option<(i64, i64)> = None;
         if let crate::ast::AlterTableAction::AddColumn(ref col_spec) = stmt.action {
+            crate::executor::type_mapping::check_type_spec_version(
+                &col_spec.data_type,
+                ctx.sql_version(),
+                false,
+            )?;
             let is_rowversion = matches!(col_spec.data_type, crate::ast::DataTypeSpec::RowVersion);
             let (resolved_dt, udt_nullable) =
                 crate::executor::type_mapping::resolve_data_type_spec_with_nullability(

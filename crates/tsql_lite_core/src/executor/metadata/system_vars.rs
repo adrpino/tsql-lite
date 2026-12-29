@@ -122,6 +122,12 @@ static SYSTEM_VARIABLES: &[SystemVariable] = &[
     },
 ];
 
+pub(crate) fn registered_system_variable_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = SYSTEM_VARIABLES.iter().map(|v| v.name).collect();
+    names.sort_unstable();
+    names
+}
+
 pub fn is_system_variable_registered(name: &str) -> bool {
     SYSTEM_VARIABLES
         .iter()

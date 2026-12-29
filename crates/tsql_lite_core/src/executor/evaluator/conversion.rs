@@ -100,6 +100,7 @@ pub(crate) fn eval_conversion_expr(
             !eval_expr(inner, row, ctx, catalog, storage, clock)?.is_null(),
         )),
         Expr::Cast { expr, target } => {
+            crate::executor::type_mapping::check_type_spec_version(target, ctx.sql_version(), true)?;
             let value = eval_expr(expr, row, ctx, catalog, storage, clock)?;
             let runtime_ty = resolve_data_type_spec(target, catalog);
             let opts = infer_coercion_options(expr, target, row, ctx);
@@ -107,6 +108,7 @@ pub(crate) fn eval_conversion_expr(
             Ok(truncate_cast_string(coerced, &runtime_ty))
         }
         Expr::TryCast { expr, target } => {
+            crate::executor::type_mapping::check_type_spec_version(target, ctx.sql_version(), true)?;
             let value = eval_expr(expr, row, ctx, catalog, storage, clock)?;
             let runtime_ty = resolve_data_type_spec(target, catalog);
             let opts = infer_coercion_options(expr, target, row, ctx);
@@ -121,6 +123,7 @@ pub(crate) fn eval_conversion_expr(
             expr,
             style,
         } => {
+            crate::executor::type_mapping::check_type_spec_version(target, ctx.sql_version(), true)?;
             let value = eval_expr(expr, row, ctx, catalog, storage, clock)?;
             let runtime_ty = resolve_data_type_spec(target, catalog);
             let coerced = if let Some(style_code) = style {
@@ -136,6 +139,7 @@ pub(crate) fn eval_conversion_expr(
             expr,
             style,
         } => {
+            crate::executor::type_mapping::check_type_spec_version(target, ctx.sql_version(), true)?;
             let value = eval_expr(expr, row, ctx, catalog, storage, clock)?;
             let runtime_ty = resolve_data_type_spec(target, catalog);
             let result = if let Some(style_code) = style {

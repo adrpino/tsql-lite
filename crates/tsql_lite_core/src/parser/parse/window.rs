@@ -106,6 +106,7 @@ pub(crate) fn parse_window_over(
     name: String,
     args: Vec<Expr>,
     ignore_nulls: bool,
+    has_null_treatment: bool,
 ) -> ParseResult<Expr> {
     parser.expect_keyword(Keyword::Over)?;
     let (base_window, partition_by, order_by, frame) =
@@ -126,6 +127,8 @@ pub(crate) fn parse_window_over(
         order_by,
         frame,
         ignore_nulls,
+        has_null_treatment,
+        used_named_window: base_window.is_some(),
         base_window,
     })))
 }

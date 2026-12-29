@@ -102,5 +102,5 @@ cargo test -p tsql_lite_core --tests -- `
 2. Add parser in `tsql_lite_core/src/parser/statements/`
 3. Add executor in `tsql_lite_core/src/executor/`
 4. Update exports in `tsql_lite_core/src/lib.rs`
-5. Update `docs/tsql-function-parity.md` (verified by `tsql_function_parity_doc`) and run `./scripts/test-compat.sh` for live SQL Server differential parity.
+5. Regenerate `docs/version-matrix.md` (`UPDATE_DOCS=1 cargo test -p tsql-lite-core --test version_matrix_doc`) and run `./scripts/test-compat.sh` for live SQL Server differential parity.
 

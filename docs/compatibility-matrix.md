@@ -10,7 +10,7 @@ High-level status scoreboard as of **`v0.3.75`**.
 
 ## Deep References & Verification
 
-- Function-by-function inventory (auto-verified): [`docs/tsql-function-parity.md`](tsql-function-parity.md)
+- Function & version-gating inventory (auto-generated): [`docs/version-matrix.md`](version-matrix.md)
 - SQL Server error codes (`DbError::number()`): [`docs/error-parity.md`](error-parity.md)
 - Live SQL Server differential suite: `./scripts/test-compat.sh`
 - `.NET` (`Microsoft.Data.SqlClient`, Dapper, EF Core 8): `./scripts/test-drivers.sh`

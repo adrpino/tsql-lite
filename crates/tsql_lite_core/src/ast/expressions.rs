@@ -101,6 +101,10 @@ pub struct WindowFunctionExpr {
     pub frame: Option<WindowFrame>,
     #[cfg_attr(feature = "checkpoint", serde(default))]
     pub ignore_nulls: bool,
+    #[cfg_attr(feature = "checkpoint", serde(default))]
+    pub has_null_treatment: bool,
+    #[cfg_attr(feature = "checkpoint", serde(default))]
+    pub used_named_window: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

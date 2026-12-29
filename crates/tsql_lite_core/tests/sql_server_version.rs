@@ -132,8 +132,73 @@ fn version_gating_2019_2022_2025() {
         err_number(&e19, "SELECT * FROM STRING_SPLIT('a,b', ',', 1);"),
         8144
     );
-    // 2019-supported forms still succeed.
+    // Leak 1 & 2: version-gated aggregates.
+    assert_eq!(
+        err_number(
+            &e19,
+            "SELECT JSON_OBJECTAGG(k:v) FROM (VALUES ('a', 1)) t(k, v);"
+        ),
+        195
+    );
+    assert_eq!(
+        err_number(&e19, "SELECT JSON_ARRAYAGG(x) FROM (VALUES (1)) t(x);"),
+        195
+    );
+    assert_eq!(
+        err_number(
+            &e19,
+            "SELECT APPROX_PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (1)) t(x);"
+        ),
+        10757
+    );
+    assert_eq!(
+        err_number(
+            &e19,
+            "SELECT APPROX_PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (1)) t(x);"
+        ),
+        10757
+    );
+    // Leak 3: VECTOR(n) type.
+    assert_eq!(err_number(&e19, "SELECT CAST('[1,2]' AS VECTOR(2));"), 243);
+    assert_eq!(err_number(&e19, "DECLARE @v VECTOR(2);"), 2715);
+    assert_eq!(err_number(&e19, "CREATE TABLE #tv (v VECTOR(2));"), 2715);
+    assert_eq!(
+        err_number(&e19, "CREATE TABLE #t2 (id INT); ALTER TABLE #t2 ADD v VECTOR(2);"),
+        2715
+    );
+    // Leak 4: named WINDOW and IGNORE/RESPECT NULLS.
+    assert_eq!(
+        err_number(
+            &e19,
+            "SELECT ROW_NUMBER() OVER w FROM (VALUES (1)) t(x) WINDOW w AS (ORDER BY x);"
+        ),
+        102
+    );
+    assert_eq!(
+        err_number(
+            &e19,
+            "SELECT FIRST_VALUE(x) IGNORE NULLS OVER (ORDER BY x) FROM (VALUES (1)) t(x);"
+        ),
+        10753
+    );
+    assert_eq!(
+        err_number(
+            &e19,
+            "SELECT FIRST_VALUE(x) RESPECT NULLS OVER (ORDER BY x) FROM (VALUES (1)) t(x);"
+        ),
+        10753
+    );
+    // Leak 5: TRIM comma 2-arg and LEADING/TRAILING/BOTH mode keywords.
+    assert_eq!(err_number(&e19, "SELECT TRIM('xxa', 'x');"), 174);
+    assert_eq!(err_number(&e19, "SELECT TRIM(LEADING 'x' FROM 'xxa');"), 102);
+    assert_eq!(err_number(&e19, "SELECT TRIM(TRAILING 'x' FROM 'axx');"), 102);
+    assert_eq!(err_number(&e19, "SELECT TRIM(BOTH 'x' FROM 'xax');"), 102);
+    // 2019-supported forms still succeed (including TRIM(chars FROM target) from SQL 2017+).
     assert_eq!(query(&e19, "SELECT ISJSON('{}');").rows[0][0], Value::Int(1));
+    assert_eq!(
+        query(&e19, "SELECT TRIM('x' FROM 'xxa');").rows[0][0],
+        Value::VarChar("a".into())
+    );
     assert_eq!(
         query(&e19, "SELECT LTRIM('  a');").rows[0][0],
         Value::VarChar("a".into())
@@ -143,7 +208,7 @@ fn version_gating_2019_2022_2025() {
         2
     );
 
-    // Default engine is Sql2022: 2022 features pass, 2025-only built-ins raise Msg 195.
+    // Default engine is Sql2022: 2022 features pass, 2025-only built-ins/aggs/types fail.
     let e22 = Engine::new();
     assert_eq!(e22.sql_version(), SqlServerVersion::Sql2022);
     assert_eq!(query(&e22, "SELECT GREATEST(1, 5, 2);").rows[0][0], Value::Int(5));
@@ -159,11 +224,36 @@ fn version_gating_2019_2022_2025() {
         query(&e22, "SELECT * FROM STRING_SPLIT('a,b', ',', 1);").rows.len(),
         2
     );
+    assert_eq!(
+        query(&e22, "SELECT TRIM(LEADING 'x' FROM 'xxa');").rows[0][0],
+        Value::VarChar("a".into())
+    );
+    assert_eq!(
+        query(
+            &e22,
+            "SELECT ROW_NUMBER() OVER w FROM (VALUES (1)) t(x) WINDOW w AS (ORDER BY x);"
+        )
+        .rows[0][0],
+        Value::Int(1)
+    );
     assert_eq!(err_number(&e22, "SELECT REGEXP_LIKE('a', 'a');"), 195);
     assert_eq!(err_number(&e22, "SELECT EDIT_DISTANCE('a', 'b');"), 195);
     assert_eq!(err_number(&e22, "SELECT UNISTR(N'A');"), 195);
     assert_eq!(err_number(&e22, "SELECT JSON_CONTAINS('{\"a\":1}', 1, '$.a');"), 195);
     assert_eq!(err_number(&e22, "SELECT VECTOR_DISTANCE('cosine', '[1]', '[1]');"), 195);
+    assert_eq!(
+        err_number(
+            &e22,
+            "SELECT JSON_OBJECTAGG(k:v) FROM (VALUES ('a', 1)) t(k, v);"
+        ),
+        195
+    );
+    assert_eq!(
+        err_number(&e22, "SELECT JSON_ARRAYAGG(x) FROM (VALUES (1)) t(x);"),
+        195
+    );
+    assert_eq!(err_number(&e22, "SELECT CAST('[1,2]' AS VECTOR(2));"), 243);
+    assert_eq!(err_number(&e22, "CREATE TABLE #tv (v VECTOR(2));"), 2715);
 
     // Sql2025 enables everything.
     let e25 = Engine::with_version(SqlServerVersion::Sql2025);
@@ -174,5 +264,18 @@ fn version_gating_2019_2022_2025() {
     assert_eq!(
         query(&e25, "SELECT EDIT_DISTANCE('abc', 'abd');").rows[0][0],
         Value::Int(1)
+    );
+    assert_eq!(
+        query(&e25, "SELECT CAST('[1,2]' AS VECTOR(2));").rows[0][0].to_string_value(),
+        "[1,2]"
+    );
+    assert_eq!(
+        query(
+            &e25,
+            "SELECT JSON_OBJECTAGG(k:v) FROM (VALUES ('a', 1)) t(k, v);"
+        )
+        .rows[0][0]
+        .to_string_value(),
+        "{\"a\":1}"
     );
 }

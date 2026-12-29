@@ -137,7 +137,7 @@ impl Default for DatabaseRuntimeOptions {
             allow_snapshot_isolation: false,
             source_database_id: None,
             recovery_model: "FULL".to_string(),
-            compatibility_level: 160,
+            compatibility_level: crate::version::SqlServerVersion::default().max_compat_level(),
             state: 0,
             last_lsn: 0,
             last_full_checkpoint_lsn: None,

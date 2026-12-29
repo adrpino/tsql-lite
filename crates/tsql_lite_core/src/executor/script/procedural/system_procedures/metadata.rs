@@ -314,7 +314,7 @@ pub(crate) fn execute_sp_helpdb(
     let db_version = sql_version.internal_db_version();
 
     let mut dbs = crate::executor::database_catalog::all_databases(exec.catalog);
-    dbs.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    dbs.sort_by_key(|a| a.name.to_ascii_lowercase());
 
     let mut matched_single_db: Option<String> = None;
     for db in dbs {

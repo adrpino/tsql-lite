@@ -107,35 +107,37 @@ pub(crate) fn default_database_files(db_name: &str) -> Vec<crate::catalog::Datab
     ]
 }
 
+const DEFAULT_COMPAT_LEVEL: u8 = crate::version::SqlServerVersion::Sql2022.max_compat_level();
+
 const BUILTIN_DATABASES: &[DatabaseDef] = &[
     DatabaseDef {
         id: 1,
         name: "master",
-        compatibility_level: 160,
+        compatibility_level: DEFAULT_COMPAT_LEVEL,
         recovery_model: "SIMPLE",
     },
     DatabaseDef {
         id: 2,
         name: "tempdb",
-        compatibility_level: 160,
+        compatibility_level: DEFAULT_COMPAT_LEVEL,
         recovery_model: "SIMPLE",
     },
     DatabaseDef {
         id: 3,
         name: "model",
-        compatibility_level: 160,
+        compatibility_level: DEFAULT_COMPAT_LEVEL,
         recovery_model: "FULL",
     },
     DatabaseDef {
         id: 4,
         name: "msdb",
-        compatibility_level: 160,
+        compatibility_level: DEFAULT_COMPAT_LEVEL,
         recovery_model: "SIMPLE",
     },
     DatabaseDef {
         id: 5,
         name: "tsql_lite",
-        compatibility_level: 160,
+        compatibility_level: DEFAULT_COMPAT_LEVEL,
         recovery_model: "FULL",
     },
 ];
